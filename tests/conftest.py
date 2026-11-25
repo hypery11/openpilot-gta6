@@ -6,6 +6,7 @@ source tree (they are game footage), so the tests skip cleanly when the files ar
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -30,3 +31,19 @@ def require_file(path: Path, why: str) -> Path:
     if not path.exists():
         pytest.skip(f"{why}: {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path} not present")
     return path
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "realtime: real-time performance test (frame rates, latency); "
+                                       "skipped on shared CI runners, run on a Mac with scripts/check.sh")
+
+
+def pytest_collection_modifyitems(config, items):
+    """CI 的共用虛擬機比真的 Mac 慢很多：即時效能測試（影格率、延遲）在那裡只會誤報，跳過；邏輯測試照跑。
+    OPGTA6_REALTIME_TESTS=1 強制在 CI 上也跑。"""
+    if os.environ.get("CI") != "true" or os.environ.get("OPGTA6_REALTIME_TESTS") == "1":
+        return
+    skip = pytest.mark.skip(reason="real-time performance test: CI runners are too slow; run scripts/check.sh on a Mac")
+    for item in items:
+        if "realtime" in item.keywords:
+            item.add_marker(skip)

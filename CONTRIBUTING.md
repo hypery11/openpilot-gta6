@@ -40,7 +40,9 @@ Modelled on openpilot's rules:
   For live runs, attach the `config.json` from the run's log folder so others can reproduce it.
   Stuck-recovery changes also need `uv run python tools/recovery_sim.py` before and after.
 - **Checks pass:** `scripts/check.sh` (lint, every test, the recovery bench and the tree check; CI runs the same).
-  New behaviour comes with a test.
+  Tests marked `realtime` (frame rates, latency) are skipped on CI runners, which are too slow for them, so run
+  `scripts/check.sh` on your Mac. New behaviour comes with a test, and a test that measures time should be marked
+  `realtime` or check an order of events rather than a duration.
 - **Tunables are settings, not constants.** A number someone might want to change goes into the component's
   settings dataclass with a comment saying why it has that value. It then hot reloads, shows up in
   `python -m opbridge.settings template` and is recorded in every run's `config.json`.

@@ -22,6 +22,9 @@ from opgta6.sim.minimap import minimap_geometry
 from opgta6.sim.runner import RealtimeSim
 from opgta6.sim.testing import exclusive_resource
 
+# 即時模擬器上量影格率、延遲、遙測頻率：需要真的 Mac（CI 的共用虛擬機上跳過，見 tests/conftest.py）
+pytestmark = pytest.mark.realtime
+
 SHM = "opgta6_sim_test"
 CMD_PORT, TEL_PORT, GT_PORT = 47201, 47202, 47203
 
