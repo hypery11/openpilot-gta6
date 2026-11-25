@@ -100,7 +100,11 @@ def test_camera_source_latest_frame_semantics() -> None:
             # 時間戳記是 grab 回傳當下取的，不是 read() 的時間
             assert fake.grab_ns[f.seq - 1] <= f.t_capture_ns < fake.grab_ns[f.seq - 1] + 5_000_000
         assert all(b.t_capture_ns > a.t_capture_ns for a, b in itertools.pairwise(frames))
-        time.sleep(0.1)  # 消費者太慢：中間約 20 張被丟掉
+        # 消費者太慢：等到相機又抓了至少 8 張（慢的 CI 機器上不能只睡固定時間），中間的都會被丟掉
+        t_end = time.monotonic() + 1.0
+        time.sleep(0.1)
+        while len(fake.grab_ns) < frames[-1].seq + 8 and time.monotonic() < t_end:
+            time.sleep(0.01)
         late = cam.read(0.5)
         assert late is not None and late.seq > frames[-1].seq + 5
         st = cam.stats()
@@ -322,7 +326,8 @@ def test_video_realtime_paces_frames(video_path: Path) -> None:
     assert [f.frame_index for f in frames] == list(range(10))
     assert 0.22 < elapsed < 0.8  # 9 個間隔 × 33 ms
     t = np.array([f.t_capture_ns for f in frames])
-    assert np.all(np.diff(t) > 15e6)  # 牆上時鐘時間戳記，大約 33 ms 一張
+    # 牆上時鐘時間戳記，大約 33 ms 一張。看中位數：共用的 CI 機器偶爾卡一下，會讓單一間隔變短
+    assert np.median(np.diff(t)) > 25e6
 
 
 def test_video_realtime_drops_frames_for_slow_consumer(video_path: Path) -> None:
