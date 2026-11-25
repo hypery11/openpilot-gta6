@@ -56,6 +56,15 @@ def main() -> int:
             for rx, what in RULES:
                 if rx.search(line):
                     errors.append(f"{rel}:{i}: {what}")
+    # 被 .gitignore 擋掉的原始碼（例如資料夾規則誤傷同名的套件資料夾：models/ 擋掉 opgta6/models/）
+    try:
+        out = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"], cwd=ROOT,
+                             capture_output=True, check=True).stdout
+        for rel in out.decode().split("\0"):
+            if rel.endswith((".py", ".sh", ".toml", ".md")) and not rel.startswith((".venv/", ".cache/", "third_party/")):
+                errors.append(f"{rel}: source file ignored by .gitignore")
+    except (OSError, subprocess.CalledProcessError):
+        pass
     for e in errors:
         print(e)
     print(f"{len(errors)} problems")
