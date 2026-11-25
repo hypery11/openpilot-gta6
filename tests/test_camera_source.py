@@ -317,6 +317,7 @@ def test_video_fast_mode_reads_every_frame_in_order(video_path: Path) -> None:
 
 
 def test_video_realtime_paces_frames(video_path: Path) -> None:
+    t_open = time.monotonic_ns()  # start() 在這之後：第 i 張最早在 t_open + i/30 s 才能放出
     with VideoFileSource(video_path) as src:
         assert src.fps == pytest.approx(30.0) and src.frame_count == N_FRAMES
         t0 = time.monotonic()
@@ -326,8 +327,10 @@ def test_video_realtime_paces_frames(video_path: Path) -> None:
     assert [f.frame_index for f in frames] == list(range(10))
     assert 0.22 < elapsed < 0.8  # 9 個間隔 × 33 ms
     t = np.array([f.t_capture_ns for f in frames])
-    # 牆上時鐘時間戳記，大約 33 ms 一張。看中位數：共用的 CI 機器偶爾卡一下，會讓單一間隔變短
-    assert np.median(np.diff(t)) > 25e6
+    # 牆上時鐘時間戳記：照影片時間軸放出，絕不提早（慢機器上解碼落後時會連續放出來追上，那時間隔會很短，
+    # 所以不檢查每個間隔，只檢查沒有任何一張早於它的時間點）
+    due = t_open + np.arange(len(t)) * (1e9 / 30.0)
+    assert np.all(t >= due - 2e6)
 
 
 def test_video_realtime_drops_frames_for_slow_consumer(video_path: Path) -> None:
