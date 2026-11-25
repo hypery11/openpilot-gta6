@@ -34,7 +34,7 @@ version; `opgta6/protocol.py` and `opgta6/ipc/` speak its protocol.
 | Wrong side of the road | `opbridge/wrongway.py` | `[wrong_way]` | `tests/test_opbridge.py` | replay of a wrong-way recording |
 | Recording, `run.jsonl`, HUD | `opbridge/loop/recorder.py`, `opbridge/hud.py` | | `tests/test_make_clip.py` | `tools/make_clip.py`, `tools/share_drive.py` |
 | Camera geometry per profile | `opbridge/profiles.py` | (restart openpilot) | `tests/test_opbridge.py` | simtest with each profile |
-| Changes inside openpilot | `opbridge/patches/*.patch` | | `tests/test_openpilot_*.py` | `scripts/setup_openpilot.sh` on a fresh checkout |
+| Changes inside openpilot | `opbridge/patches/*.patch` | | `tests/test_openpilot_*.py` | `scripts/check_openpilot_patches.py`, `scripts/setup_openpilot.sh` on a fresh checkout |
 
 ## opgta6: the library
 
