@@ -1,0 +1,101 @@
+"""opbridge/run.py 的命令列參數（全部集中在這裡；每個參數也可以寫在 configs/opbridge*.toml 的 [run] 段）。"""
+
+from __future__ import annotations
+
+import argparse
+from opbridge.engage import BUTTONS as ARM_BUTTONS
+
+
+def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--live", action="store_true", help="rpbridge shared memory")
+    src.add_argument("--replay", type=str, help="logs/drive_* directory with frames.mkv")
+    ap.add_argument("--start-s", type=float, default=0.0, help="replay start offset (s)")
+    ap.add_argument("--drive", action="store_true", help="closed loop: send pad commands to rpbridge")
+    ap.add_argument("--bike", action="store_true",
+                    help="the player rides a motorcycle/bicycle: YOLO often misses the bike behind the rider, so "
+                         "'on foot' needs 15 s of evidence and no ego-car box is needed to count as back on the bike")
+    ap.add_argument("--no-engage", dest="engage", action="store_false", help="never engage openpilot")
+    ap.add_argument("--engage-delay-s", type=float, default=3.0)
+    ap.add_argument("--cruise-kph", type=float, default=None, help="set openpilot cruise speed after engaging")
+    ap.add_argument("--profile", default=None,
+                    help="opbridge profile (opbridge/profiles.py); default = the one openpilot was launched with")
+    ap.add_argument("--pitch-deg", type=float, default=None, help="camera pitch for IMU frames (default: from the profile)")
+    ap.add_argument("--ego-boxes", choices=["profile", "gta", "sim"], default="profile",
+                    help="virtual camera: ego-car occlusion model (gta = pickup-sized, conservative)")
+    ap.add_argument("--arm", choices=["auto", "gesture"], default="auto",
+                    help="auto: engage on start; gesture: stand by until the driver double-presses the arm button")
+    ap.add_argument("--arm-button", choices=sorted(ARM_BUTTONS), default="create",
+                    help="controller button for the engage gesture (create is intercepted by rpbridge: no game effect)")
+    ap.add_argument("--lead-veto", choices=["on", "off"], default="on",
+                    help="drop openpilot vision leads that YOLO does not confirm (virtual-camera seam artifacts)")
+    ap.add_argument("--turn-assist", choices=["on", "off"], default="on",
+                    help="read the game's GPS turn instruction, slow down and use the blinker so openpilot turns")
+    ap.add_argument("--speed-calib", choices=["on", "off"], default="on",
+                    help="learn the flow speed scale from the GPS route distance on the minimap (needs tesseract)")
+    ap.add_argument("--speed-gains", type=float, nargs=3, metavar=("KP", "KI", "BAND"), default=None,
+                    help="SpeedTracker gains override (A/B tests)")
+    ap.add_argument("--aeb", choices=["on", "off"], default="on",
+                    help="vehicle/pedestrian emergency braking from YOLO on the chase camera (the car's own AEB)")
+    ap.add_argument("--ego-mask", choices=["auto", "boxes"], default="auto",
+                    help="virtual camera: measure the ego car in the chase view with YOLO while driving (auto) "
+                         "or always use the 3D boxes")
+    ap.add_argument("--ego-rect", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="virtual camera: fixed normalized ego-car rect in the chase view (skips the YOLO measurement)")
+    ap.add_argument("--no-temporal", action="store_true", help="virtual camera: fill the occluded road with gray only")
+    ap.add_argument("--vcam-height", type=float, default=None, help="virtual camera height above the road (default: profile)")
+    ap.add_argument("--src-pitch", type=float, default=None,
+                    help="virtual camera: starting chase-cam pitch (deg; default: config). Autopitch still corrects it")
+    ap.add_argument("--no-vcam-autopitch", dest="vcam_autopitch", action="store_false",
+                    help="virtual camera: keep the configured chase-cam pitch (no online correction from odometry)")
+    ap.add_argument("--mask", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="normalized source rect to gray out (e.g. ego roof 0.36 0.48 0.64 0.58)")
+    ap.add_argument("--duration-s", type=float, default=0.0)
+    ap.add_argument("--exit-on-foot-s", type=float, default=0.0,
+                    help="end the run after the player has been on foot this long (autonomous testing; exit code 3)")
+    ap.add_argument("--exit-on-wanted-s", type=float, default=0.0,
+                    help="end the run after the HUD has shown a wanted level this long (autonomous testing; exit code 5)")
+    ap.add_argument("--throttle-max", type=float, default=0.5, help="R2 cap (GTA throttle is strong)")
+    ap.add_argument("--lat-min-speed", type=float, default=6.0, help="below this speed (m/s) keep the wheel straight")
+    ap.add_argument("--no-recovery", dest="recovery", action="store_false", help="disable stuck recovery (R3 reverse)")
+    ap.add_argument("--record", nargs="?", const="all", default="off", choices=["off", "all", "drive", "turns"],
+                    help="save the frames sent to openpilot (frames.mp4 + frames.jsonl + hud.jsonl) for replay A/B "
+                         "and tools/make_clip.py; 'drive' = only while openpilot is engaged or the car is moving, "
+                         "'turns' = only while a GPS turn / route following is active")
+    ap.add_argument("--engage-gate", choices=["on", "off"], default="on",
+                    help="only engage when the model sees a lane aligned with the car (and the minimap route, if any)")
+    ap.add_argument("--gate-lane-deg", type=float, default=25.0)
+    ap.add_argument("--gate-route-deg", type=float, default=35.0)
+    ap.add_argument("--shm", default=None, help="frame shared memory name (default rpbridge /rpb_frames; opgta6.sim --shm)")
+    ap.add_argument("--cmd-port", type=int, default=None, help="pad command UDP port (default rpbridge 47001)")
+    ap.add_argument("--gt-port", type=int, default=None, help="opgta6.sim ground-truth UDP port -> gt.jsonl")
+    ap.add_argument("--config", action="append", default=None,
+                    help="opgta6 config files (repeatable); default: the profile's configs")
+    ap.add_argument("--lost-lane-s", type=float, default=2.5,
+                    help="no lane or road edge for this long while moving -> --lost-lane-action (0 = off)")
+    # 2026-11-20 實測：模型的車道角度被鏡頭落後帶偏的斜率 1.06 → 0.29、彎道假偏差 4.7° → 2.3°、車道 p90 0.91 → 0.55 m
+    ap.add_argument("--vcam-yaw", choices=["on", "off"], default="on",
+                    help="virtual camera: turn the view to the car heading (minimap arrow) instead of the chase cam's")
+    # 2026-11-20 錄影 A/B（tools/vcam_ab.py，排隊路段 1200 張）：前車偵測 0.70 → 0.97、假前車 0.22 → 0.28、
+    # 模型的前車距離約為 YOLO 估計的 0.76（跟車較保守）；空路上的車道指標不變
+    ap.add_argument("--lat-gain-adapt", choices=["on", "off"], default="on",
+                    help="learn this vehicle's steering gain per speed band while openpilot steers (actual / requested curvature)")
+    ap.add_argument("--vcam-bb", choices=["on", "off"], default="on",
+                    help="virtual camera: draw YOLO-detected vehicles as upright planes instead of flattening them")
+    ap.add_argument("--lost-lane-action", choices=["limit", "disengage"], default="limit",
+                    help="limit: keep following the model path at --unmarked-kph (like openpilot itself); "
+                         "disengage: hand back (old behaviour; GPS route following takes over if a route is set)")
+    ap.add_argument("--unmarked-kph", type=float, default=25.0, help="speed cap on roads without lane markings")
+    ap.add_argument("--wrong-way", choices=["on", "off"], default="on",
+                    help="yellow line on our right = oncoming lane -> take over and move back right; no left lane "
+                         "changes across a yellow line")
+    ap.add_argument("--gate-lane-prob", type=float, default=0.10,
+                    help="min model lane-line probability to count as a lane (chase view at standstill: ~0.1-0.15)")
+    ap.add_argument("--settings", action="append", default=[], metavar="FILE",
+                    help="extra settings TOML on top of configs/opbridge.toml and configs/opbridge.local.toml "
+                         "(one file per A/B variant)")
+    ap.add_argument("--set", dest="set_", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                    help="override one setting, e.g. --set recovery.reverse_s=4 (repeatable; list them all with "
+                         "'python -m opbridge.settings template')")
+    return ap

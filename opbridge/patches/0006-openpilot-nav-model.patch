@@ -1,0 +1,116 @@
+diff --git a/openpilot/selfdrive/modeld/modeld.py b/openpilot/selfdrive/modeld/modeld.py
+index 87dc16636..54973fd90 100755
+--- a/openpilot/selfdrive/modeld/modeld.py
++++ b/openpilot/selfdrive/modeld/modeld.py
+@@ -36,6 +36,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
+ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+ from openpilot.common.transformations.model import get_warp_matrix
+ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
++from openpilot.selfdrive.navigation.helpers import navigation_input
+ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
+ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+ from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
+@@ -48,6 +49,13 @@ LAT_SMOOTH_SECONDS = 0.0
+ LONG_SMOOTH_SECONDS = 0.3
+ MIN_LAT_CONTROL_SPEED = 0.3
+ BIG_MODEL_TIMEOUT = 60
++# openpilot-gta6: nav models (comma's experimental N16 model, nav-model-integration branch) take two more inputs:
++# `navigation` (next Valhalla maneuver one-hot + distance / 100 m) and `nav_map` (256x256 route map).
++# `navigation` comes from navInstruction.allManeuvers, which opbridge/run.py publishes from the in-game GPS
++# instruction; a message older than OPGTA6_NAV_TIMEOUT seconds counts as no instruction (zeros).
++# `nav_map` stays zeros (no map renderer yet). Models without these inputs run exactly as before.
++NAV_INPUTS = ('nav_map', 'navigation')
++OPGTA6_NAV_TIMEOUT = float(os.getenv('OPGTA6_NAV_TIMEOUT', '1.0'))
+ 
+ 
+ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
+@@ -210,6 +218,9 @@ class ModelState:
+     self.prev_desire[:] = inputs['desire_pulse']
+     self.npy['traffic_convention'][:] = inputs['traffic_convention']
+     self.npy['action_t'][:] = inputs['action_t']
++    for name in NAV_INPUTS:  # only nav models take these; not given -> zeros
++      if name in self.npy:
++        self.npy[name][:] = inputs.get(name, 0)
+ 
+     self.copy_inputs()
+     self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
+@@ -308,6 +319,12 @@ def main(demo=False):
+     model = small_model
+   params.put_bool("ChestnutLoading", False)
+   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
++  nav_model = any(m is not None and 'navigation' in m.input_shapes for m in (model, small_model))
++  if nav_model:
++    # pack_inputs() packs every non-state input as float32
++    assert all(m.input_shapes[n][1] == np.float32 for m in (model, small_model) if m is not None for n in NAV_INPUTS
++               if n in m.input_shapes), "nav model inputs must be float32"
++    cloudlog.warning(f"nav model: navigation from navInstruction (timeout {OPGTA6_NAV_TIMEOUT:.1f} s), nav_map zeros")
+ 
+   config_realtime_process(7, 54)
+ 
+@@ -315,7 +332,7 @@ def main(demo=False):
+   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
+   pm = PubMaster(pub_socks)
+   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
+-                  "carControl", "controlsState", "lateralDelay"])
++                  "carControl", "controlsState", "lateralDelay"] + (["navInstruction"] if nav_model else []))
+ 
+   publish_state = PublishState()
+   params = Params()
+@@ -424,6 +441,9 @@ def main(demo=False):
+       'traffic_convention': traffic_convention,
+       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
+     }
++    # next maneuver, moved ahead by the distance driven since the message (as in the nav-model-integration branch)
++    if nav_model and sm.valid['navInstruction'] and (nav_age := time.monotonic() - sm.recv_time['navInstruction']) < OPGTA6_NAV_TIMEOUT:
++      inputs['navigation'] = navigation_input(sm['navInstruction'].allManeuvers, v_ego * nav_age)
+ 
+     mt1 = time.perf_counter()
+     try:
+diff --git a/openpilot/selfdrive/navigation/helpers.py b/openpilot/selfdrive/navigation/helpers.py
+index a880c79b0..8e310cf63 100644
+--- a/openpilot/selfdrive/navigation/helpers.py
++++ b/openpilot/selfdrive/navigation/helpers.py
+@@ -1,4 +1,7 @@
+ import time
++from typing import Any
++
++import numpy as np
+ 
+ 
+ def latest_gps_source(sm) -> str | None:
+@@ -7,3 +10,35 @@ def latest_gps_source(sm) -> str | None:
+   sources = [s for s in ('gpsLocation', 'gpsLocationExternal')
+              if sm.valid[s] and sm[s].hasFix and 0 <= now - sm.recv_time[s] < 2]
+   return max(sources, key=lambda s: sm.logMonoTime[s]) if sources else None
++
++
++# openpilot-gta6: copied unchanged from openpilot's nav-model-integration branch (head afbf2e54, "n16 nav-wm model").
++# convert mapbox steps to valhalla enums the model was trained on
++VALHALLA_COMMAND_COUNT = 46
++VALHALLA_SIDED_TYPES = {  # (straight, right, left)
++  'depart': (1, 2, 3), 'arrive': (4, 5, 6),
++  'on ramp': (17, 18, 19), 'off ramp': (20, 20, 21), 'fork': (22, 23, 24),
++  'roundabout': (26, 26, 26), 'rotary': (26, 26, 26), 'roundabout turn': (26, 26, 26),
++  'exit roundabout': (27, 27, 27), 'exit rotary': (27, 27, 27), 'notification': (28, 28, 28),
++}
++VALHALLA_TURN_TYPES = {'straight': 8, 'slight right': 9, 'right': 10, 'sharp right': 11, 'uturn': 13,
++                       'sharp left': 14, 'left': 15, 'slight left': 16}  # turn, continue, new name, end of road
++
++
++def valhalla_type(maneuver_type: str, modifier: str) -> int | None:
++  if maneuver_type == 'merge':
++    return None  # Valhalla gives no maneuver at a merge, so the model never saw one
++  if maneuver_type in VALHALLA_SIDED_TYPES:
++    straight, right, left = VALHALLA_SIDED_TYPES[maneuver_type]
++    return right if 'right' in modifier else left if 'left' in modifier else straight
++  return VALHALLA_TURN_TYPES.get(modifier, 8)
++
++
++def navigation_input(maneuvers: Any, traveled: float) -> np.ndarray:
++  navigation = np.zeros(VALHALLA_COMMAND_COUNT + 1, dtype=np.float32)
++  for maneuver in maneuvers:
++    command, distance = valhalla_type(maneuver.type, maneuver.modifier), maneuver.distance - traveled
++    if command is not None and command > 6 and distance >= 0:
++      navigation[command], navigation[-1] = 1, distance / 100
++      break
++  return navigation

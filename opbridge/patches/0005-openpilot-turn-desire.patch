@@ -1,0 +1,27 @@
+diff --git a/openpilot/selfdrive/controls/lib/desire_helper.py b/openpilot/selfdrive/controls/lib/desire_helper.py
+index 3705823b7..275f6ddba 100644
+--- a/openpilot/selfdrive/controls/lib/desire_helper.py
++++ b/openpilot/selfdrive/controls/lib/desire_helper.py
+@@ -1,3 +1,5 @@
++import os
++
+ from openpilot.cereal import log
+ from openpilot.common.constants import CV
+ from openpilot.common.realtime import DT_MDL
+@@ -8,6 +10,10 @@ LaneChangeDirection = log.LaneChangeDirection
+ LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
+ LANE_CHANGE_TIME_MAX = 10.
+ LANE_CHANGE_START_TIME = 0.5
++# openpilot-gta6: one blinker below the lane-change speed -> turnLeft / turnRight desire (like FrogPilot's turn desires),
++# so the model plans the turn at an intersection (the bridge turns the blinker on from the game's GPS instruction).
++# The model sees the desire as a rising-edge pulse and decides itself when the turn is complete. 0 = off.
++OPGTA6_TURN_DESIRE = os.getenv("OPGTA6_TURN_DESIRE", "1") == "1"
+ 
+ class DesireHelper:
+   def __init__(self):
+@@ -76,3 +82,5 @@ class DesireHelper:
+         self.desire = log.Desire.laneChangeLeft
+       elif self.lane_change_direction == LaneChangeDirection.right:
+         self.desire = log.Desire.laneChangeRight
++    elif OPGTA6_TURN_DESIRE and lateral_active and one_blinker and below_lane_change_speed:
++      self.desire = log.Desire.turnLeft if carstate.leftBlinker else log.Desire.turnRight

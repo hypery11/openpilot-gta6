@@ -1,0 +1,20 @@
+diff --git a/openpilot/selfdrive/modeld/SConscript b/openpilot/selfdrive/modeld/SConscript
+index e5cd6617c..597944285 100644
+--- a/openpilot/selfdrive/modeld/SConscript
++++ b/openpilot/selfdrive/modeld/SConscript
+@@ -59,7 +59,7 @@ for cam_w, cam_h in camera_configs:
+   cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
+          f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
+          f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
+-         f'--output {warp_pkl_path}')
++         f'--output "{warp_pkl_path}"')
+   lenv.Command(warp_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+ 
+ dm_w, dm_h = DM_INPUT_SIZE
+@@ -68,5 +68,5 @@ for cam_w, cam_h in camera_configs:
+   stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
+   cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
+          f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
+-         f'--layout luma --border-fill 16 --transform-device NPY --output {dm_pkl_path}')
++         f'--layout luma --border-fill 16 --transform-device NPY --output "{dm_pkl_path}"')
+   lenv.Command(dm_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)

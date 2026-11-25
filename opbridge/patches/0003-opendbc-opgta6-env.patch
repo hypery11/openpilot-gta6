@@ -1,0 +1,22 @@
+diff --git a/opendbc/car/honda/interface.py b/opendbc/car/honda/interface.py
+index 5ad2bea4..b4ad6259 100755
+--- a/opendbc/car/honda/interface.py
++++ b/opendbc/car/honda/interface.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
++import os
+ import numpy as np
+ from opendbc.car import get_safety_config, structs, uds
+ from opendbc.car.common.conversions import Conversions as CV
+@@ -207,6 +208,11 @@ class CarInterface(CarInterfaceBase):
+     ret.steerLimitTimer = 0.8
+     ret.radarDelay = 0.1
+ 
++    # openpilot-gta6: game loop delay (Remote Play + chase camera) is much larger than a real car
++    if os.getenv("OPGTA6_STEER_DELAY"):
++      ret.steerActuatorDelay = float(os.environ["OPGTA6_STEER_DELAY"])
++    if os.getenv("OPGTA6_LONG_DELAY"):
++      ret.longitudinalActuatorDelay = float(os.environ["OPGTA6_LONG_DELAY"])
+     return ret
+ 
+   @staticmethod

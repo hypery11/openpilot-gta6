@@ -1,0 +1,61 @@
+{
+  "roi": [
+    0.0172,
+    0.8194,
+    0.174,
+    0.9731
+  ],
+  "arrow_xy": [
+    0.496,
+    0.781
+  ],
+  "heading_up": true,
+  "corner_radius_frac": 0.09,
+  "color_preset": "gta6_pink",
+  "hsv_ranges": [
+    [
+      70,
+      35,
+      200,
+      96,
+      255,
+      255
+    ]
+  ],
+  "m_per_px": 0.1275,
+  "ref_height": 720,
+  "route_width_frac": 0.0148,
+  "max_work_height": 200,
+  "near_m": 15.0,
+  "far_m": 30.0,
+  "tangent_window_m": 5.0,
+  "turn_angle_deg": 35.0,
+  "turn_search_m": 40.0,
+  "curv_preview_m": 30.0,
+  "curv_window_m": 10.0,
+  "turn_max_radius_m": 40.0,
+  "turn_persist_m": 8.0,
+  "resample_m": 1.0,
+  "min_route_len_m": 8.0,
+  "max_start_gap_m": 10.0,
+  "min_width_ratio": 0.35,
+  "max_width_ratio": 2.6,
+  "open_frac": 0.15,
+  "close_frac": 0.5,
+  "merge_gap_frac": 2.2,
+  "arrow_fill_frac": 0.01,
+  "method": "thin",
+  "arrow_check": false,
+  "arrow_hsv": [
+    0,
+    0,
+    175,
+    179,
+    70,
+    255
+  ],
+  "arrow_radius_frac": 0.07,
+  "arrow_min_frac": 0.06,
+  "persp_horizon_y": -0.482,
+  "persp_ratio": 1.2
+}

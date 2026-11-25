@@ -1,0 +1,41 @@
+name: Bug report
+description: Something does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Single-player only (see SCOPE.md). Never paste registration data, keys, account IDs or your console's address.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: Commands you ran, in order.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `uv run python tools/doctor.py`
+      description: The default output hides your console's name and address.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines or telemetry
+      render: text
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [Simulator, PS5 Remote Play, Camera mode]
+    validations:
+      required: true

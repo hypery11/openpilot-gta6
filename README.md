@@ -1,0 +1,197 @@
+<p align="center">
+  <img src="docs/img/logo.svg" alt="openpilot-gta6 logo" width="96">
+</p>
+
+<h1 align="center">openpilot-gta6</h1>
+
+<p align="center">
+  <b>openpilot drives a console game, from the video alone.</b><br>
+  The open-source driver-assistance software from comma.ai, connected to a PS5 Remote Play stream on an Apple-silicon Mac.<br>
+  No mods, no game files, no memory reading: it sees what you see and moves the stick and the triggers.
+</p>
+
+<p align="center">
+  <a href="https://github.com/hypery11/openpilot-gta6/actions"><img alt="CI" src="https://github.com/hypery11/openpilot-gta6/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="macOS Apple silicon" src="https://img.shields.io/badge/macOS-Apple%20silicon-black">
+  <img alt="openpilot" src="https://img.shields.io/badge/openpilot-pinned%20%2B%20patches-34d399">
+  <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
+  <a href="https://github.com/hypery11/openpilot-gta6/discussions"><img alt="Discussions" src="https://img.shields.io/badge/discussions-join-8b5cf6"></a>
+</p>
+
+<!--
+  HERO VIDEO. Game footage never goes into git. To add it:
+  1. tools/share_drive.py on your best recording -> media/share/<run>/<run>_16x9.mp4 (under 10 MB)
+  2. Edit this README on github.com, drag the mp4 into the editor, and replace this comment with the
+     https://github.com/user-attachments/assets/... line GitHub inserts.
+-->
+
+<p align="center">
+  <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
+  <a href="#status-v01">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+</p>
+
+## What this is
+
+openpilot-gta6 feeds the picture from your own console into openpilot, then turns openpilot's steering and speed commands
+back into controller input. Nothing in the game or on the console is modified, patched or read from memory. Touch the
+controller and you are driving again at once.
+
+The game's camera follows the car from behind, so the stream is re-projected into a virtual windshield camera before
+openpilot sees it. openpilot's planner, controls and safety logic run as they do in a car, apart from a small set of
+patches in [`opbridge/patches/`](opbridge/patches).
+
+Tested in Grand Theft Auto VI story mode. Not affiliated with Rockstar Games, Sony or comma.ai.
+
+## Try it without a console
+
+The built-in simulator speaks the same protocol as the console bridge, so the whole driving stack, openpilot
+included, runs on any Apple-silicon Mac. This is openpilot driving it:
+
+<p align="center"><img src="docs/img/sim_drive.webp" alt="openpilot driving the built-in simulator, with its predicted path and lane lines drawn on top" width="720"></p>
+
+```bash
+git clone https://github.com/hypery11/openpilot-gta6.git && cd openpilot-gta6
+bash scripts/setup_mac.sh                     # Homebrew packages, Python env (uv), rpbridge, models, tests
+scripts/setup_openpilot.sh                    # pinned openpilot + our patches, built for Metal
+opbridge/simtest.sh simgta-vcam --e2e 3       # openpilot drives the simulator for 120 s and prints a score
+```
+
+Without openpilot, the simpler built-in driving stack also drives the simulator:
+
+```bash
+uv run python -m opgta6.sim --show               # terminal 1: simulated console and a road with traffic
+uv run python -m opgta6.app.drive --source sim   # terminal 2
+```
+
+Getting unstuck has its own bench. It needs neither openpilot nor a console: the real recovery logic against a
+game-like car model and poles, walls, parked cars and building corners, scored in about a second.
+
+```bash
+uv run python tools/recovery_sim.py -v                              # freed / stuck, and attempts, per obstacle type
+uv run python tools/recovery_sim.py --try "longer:reverse_s=3.5"    # your own variant against the current one
+opbridge/simtest.sh simgta-vcam --e2e 3 --npc 0 --cruise 30 --sim-args "--block 80,0"   # closed loop: a bollard in the lane
+```
+
+## Quick start
+
+You need an Apple-silicon Mac, a PS5 with Remote Play enabled on your home network, and your own copy of the game
+played offline in story mode.
+
+1. `bash scripts/setup_mac.sh` and `scripts/setup_openpilot.sh --big` (the larger driving model, 766 MB).
+   `setup_mac.sh` fetches and builds [rpbridge](https://github.com/hypery11/rpbridge), the Remote Play client, at a pinned version.
+2. Pair the Mac with your console once, with the console's own PIN
+   (**Settings → System → Remote Play → Link Device**):
+   ```bash
+   scripts/rpbridge.sh discover
+   scripts/rpbridge.sh register --host 192.0.2.10 --psn-account-id 'AbCdEfGhIjk=' --pin 12345678
+   ```
+   Details and troubleshooting: the [rpbridge README](https://github.com/hypery11/rpbridge#quick-start).
+3. Start the pieces, one terminal each:
+   ```bash
+   scripts/run_bridge.sh                                 # Remote Play: video in, controller out
+   OPGTA6_MODEL=big OPGTA6_E2E_LONG=3 opbridge/launch_op.sh    # openpilot
+   uv run python tools/rp_view.py                        # live view with openpilot's overlay, http://<mac>:8080
+   scripts/assist.sh                                     # standby: double-press Create to engage
+   ```
+4. Get in a car, set a destination on the map, double-press **Create**. Brake, steer or double-press Create again
+   to take over.
+
+`uv run python tools/doctor.py` checks every piece and tells you what is missing.
+
+## How it works
+
+<p align="center"><img src="docs/img/architecture.svg" alt="Console picture goes through rpbridge and opbridge into openpilot; steering and speed go back out as stick and trigger input" width="900"></p>
+
+- **[rpbridge](https://github.com/hypery11/rpbridge)**, its own repository: a headless PS5 Remote Play client built on
+  [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng). Hardware video decode, frames into shared memory, controller
+  commands over UDP. Your physical controller always wins.
+- **opbridge** (`opbridge/`): makes the game look like a car to openpilot. Virtual camera, speed and yaw from the
+  video, minimap route following, vision emergency braking front and rear, stuck recovery (reverse while holding R3
+  to look back), and handling for being on foot or wanted by the police.
+- **openpilot**: comma.ai's driving model, planner and controls, running on the Mac with Metal.
+
+Every tunable has a setting, and most of them reload while you drive: [docs/CONFIG.md](docs/CONFIG.md).
+Where each feature lives, with its settings, tests and the tool that measures it: [docs/MODULES.md](docs/MODULES.md).
+The design and the interfaces between processes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Share your drive
+
+Every drive you record can become a clip and a stats card in one command, made on your Mac from your own recording:
+
+```bash
+opbridge/run.sh --live --drive --record drive      # record while you drive (or use scripts/assist.sh)
+uv run python tools/share_drive.py                 # newest recording -> media/share/<run>/
+```
+
+You get a 16:9 clip that fits a README or an issue, a 9:16 clip for Shorts, Reels and TikTok with live speed and
+distance, a 1200x630 stats card, a ready-to-post text, and a filled-in Drive Report. Clips are silent, so no radio
+music gets them claimed. Keep the watermark and the link: that is how other drivers find the project.
+
+Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
+board. Telemetry only: footage stays on your own channels.
+
+## Status (v0.1)
+
+Follows marked roads and a minimap route at moderate speed (up to about 50 km/h), keeps its distance from the car
+ahead, brakes for obstacles in its path, and backs out when stuck.
+
+- Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
+- Not reliable yet: intersections, U-turns, unmarked roads at night, police chases, and other drivers who decide to
+  pick a fight. Expect interventions.
+
+Every number here comes from an unedited recording of the whole run and its telemetry: speed, steering and pedal
+commands, engagement state and every intervention. The overlay is openpilot's own predicted path and lane lines.
+
+## FAQ
+
+**Isn't this the game's own auto drive?**
+No. The game's feature follows the game's road network. Here openpilot only gets video frames, the same kind of
+input it gets from a windshield camera in a real car, and has to find the road by itself.
+
+**Does it work online?** No, and it never will. See [SCOPE.md](SCOPE.md).
+
+**Can my account or console be suspended?** It is possible. Third-party software may conflict with the platform's
+terms, and a console suspension affects every account on that console. Read the terms and decide for yourself.
+
+**Windows or Linux?** Not yet. The simulator and the tests are the first things to port. PC games through window
+capture are on the roadmap.
+
+## Contributing
+
+There is work for every setup: simulator scenarios and scoring, the recovery bench, perception on synthetic images,
+tooling, ports, docs and translations need no console; live drive reports need one. Issues are labelled
+`no-hardware-needed`, `needs-linux` or `needs-ps5-tester`. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Maintained in spare time by one person (UTC+8). Expect a reply from a person within a week. Small, focused pull
+requests and bug reports with logs get fixed fastest.
+
+**Built on:** [openpilot](https://github.com/commaai/openpilot) and [tinygrad](https://github.com/tinygrad/tinygrad)
+by comma.ai, [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng), and [rpbridge](https://github.com/hypery11/rpbridge).
+
+## Legal
+
+This is an independent, non-commercial hobby project. It is not affiliated with, endorsed by, or sponsored by
+Take-Two Interactive, Rockstar Games, Sony Interactive Entertainment, or comma.ai. Grand Theft Auto and Rockstar Games
+are trademarks of Take-Two Interactive Software, Inc. PlayStation, PS5 and PS Remote Play are trademarks of Sony
+Interactive Entertainment Inc. openpilot and comma are trademarks of comma.ai, Inc. These names are used only to
+describe compatibility.
+
+This repository contains no game code, game files, game assets, or recorded gameplay. It does not modify, patch, or
+read the memory of any game or console. It only processes the video your console already shows you and sends
+controller input. You need your own console and your own legitimately purchased copy of the game.
+
+Single-player only. This project is intended for offline story mode. Do not use it in any online or multiplayer
+mode, to gain an advantage over other players, to earn in-game currency or items, or for any commercial purpose.
+
+Your own risk. Using third-party software with your console or accounts may conflict with the terms of service of
+the game publisher or the platform and could lead to action against your account or console. Read those terms
+before use. This software is provided "as is", without warranty of any kind.
+
+Never share game files, account credentials, or Remote Play pairing data, and never post logs that contain them.
+
+## License
+
+[AGPL-3.0](LICENSE). Some parts are MIT: the vendored openpilot and tinygrad code, the openpilot patches, and the
+protocol and IPC client that talk to rpbridge. [REUSE.toml](REUSE.toml) lists them. Third-party notices:
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

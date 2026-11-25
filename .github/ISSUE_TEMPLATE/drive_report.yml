@@ -1,0 +1,28 @@
+name: Drive report
+description: A live run worth looking at (good or bad). Telemetry only, no game footage in the repository.
+labels: ["drive-report"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Commit or release
+    validations:
+      required: true
+  - type: input
+    id: result
+    attributes:
+      label: Distance, duration and number of takeovers
+      placeholder: "4.4 km, 12 min, 1 takeover"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened at each takeover?
+    validations:
+      required: true
+  - type: textarea
+    id: telemetry
+    attributes:
+      label: Telemetry
+      description: Attach or link run.jsonl (it contains no video). Video stays on your own channel, if you share it at all.

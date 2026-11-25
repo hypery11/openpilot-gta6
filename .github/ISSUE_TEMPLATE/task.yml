@@ -1,0 +1,28 @@
+name: Task (maintainers)
+description: A scoped piece of work. Each task gets exactly one hardware label.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+    validations:
+      required: true
+  - type: textarea
+    id: pointers
+    attributes:
+      label: Where to start (files, functions)
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when (command that proves it)
+    validations:
+      required: true
+  - type: dropdown
+    id: needs
+    attributes:
+      label: What you need
+      options: [no-hardware-needed, needs-linux, needs-windows, needs-ps5-tester]
+    validations:
+      required: true

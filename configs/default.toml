@@ -1,0 +1,110 @@
+# openpilot-gta6 預設設定。不要直接改這個檔：把要覆寫的欄位寫在 configs/local.toml，
+# 用 `uv run python -m opgta6.app.drive --config configs/local.toml` 載入（local 會疊在 default 之上）。
+
+control_rate_hz = 60.0
+v_assumed = 10.0              # 沒有車速估計時，橫向增益用的假設車速（m/s）
+gains_file = "configs/gains.json"  # tools/sysid.py 產生的 G(v)；檔案存在才載入
+
+camera_reset_r3 = true            # 按住 R3 0.4 s 再放開 → 追尾鏡頭回到車正後方（啟用時、鏡頭沒對正時自動做；rpbridge 要 --allow-buttons 0x800）
+camera_reset_hold_s = 0.4
+camera_reset_settle_s = 0.6
+camera_reset_min_interval_s = 3.0
+camera_reset_max_speed = 3.0
+
+[bridge]
+shm = "rpb_frames"
+cmd_port = 47001
+telem_port = 47002
+
+[source]
+kind = "remoteplay"           # remoteplay | sim | camera | video
+camera = "0"                  # 鏡頭索引或名稱（例："FaceTime HD Camera"）
+camera_width = 1280
+camera_height = 720
+camera_fps = 30
+rectify_config = "configs/screen_calib.json"  # tools/camera_preview.py 按 s 存的檔
+video = ""
+video_loop = true
+
+[perception]
+lateral_source = "auto"       # auto | openpilot | lanes | minimap
+rate_hz = 20.0                # openpilot 模型要求穩定 20 Hz
+openpilot = true
+openpilot_shadow = true       # true：只畫疊圖、不掌舵；確認可靠後設 false
+openpilot_model = "models/openpilot/driving_supercombo.onnx"
+openpilot_backend = "ort-coreml"  # ort-cpu 也可；不要用 Neural Engine（結果錯）
+minimap = true
+minimap_config = "configs/minimap.json"
+minimap_max_start_deg = 65.0    # 小地圖路線前 8 m 方位角超過此值 → 鏡頭沒在車後（停車後追尾鏡頭不會自己轉回來），不拿來掌舵
+turn_speed_mps = 3.0             # 路線在側面／後面（低速轉過去）或離車子太遠（朝最近路線點開）時的車速上限
+turn_max_s = 15.0                # 轉向／接近最多幾秒（逾時 → 平緩停車）
+turn_max_heading_deg = 75.0
+turnaround_min_deg = 120.0       # 路線在車後方（> 120°）而且停著 → 直接倒車掉頭
+lanes = true
+detector = true
+detector_model = "models/yolo/yolo.mlpackage"
+flow = true
+# 遊戲鏡頭（GTA6 追尾鏡頭；解鎖後依實際畫面調整）
+cam_hfov_deg = 70.0
+cam_height_m = 2.2
+cam_pitch_deg = 8.0           # 俯角，向下為正
+cam_x_m = -6.0                # 相機在車後幾公尺（追尾鏡頭）
+speed_source = "auto"         # auto | openpilot | flow
+speed_scale = 1.0             # 真實車速 / 估計車速（校正後填）
+
+[lateral]
+t_lookahead_s = 0.9           # 有延遲補償時 0.8–1.0
+theta_loop_s = 0.25           # tools/latency_test.py 量到的中位數（秒）
+theta_cmd_s = 0.10
+smooth_s = 0.22               # 遊戲轉向平滑（GTA V 代理值）
+compensate_lag = true
+max_lat_accel = 6.0
+max_lat_jerk = 8.0
+stick_slew_per_s = 3.0
+deadzone = 0.0                # 遊戲搖桿死區（sysid 量到後填）
+dither = false
+
+[longitudinal]
+v_cruise = 13.9               # 50 km/h
+a_lat_max = 2.5               # 彎道限速
+accel_max = 1.5
+t_follow = 1.45
+d_stop = 6.0
+throttle_per_accel = 0.22     # sysid 後覆寫
+throttle_hold = 0.12
+brake_per_decel = 0.12
+throttle_max = 0.8
+blind_throttle = 0.25         # 沒有車速估計時的固定油門
+
+[safety]
+stale_lift_s = 0.25
+stale_brake_s = 0.75
+stale_off_s = 3.0
+soft_disable_s = 3.0
+soft_decel = 1.8
+bridge_timeout_s = 0.5
+human_brake_disengage = 25
+
+[ui]
+window = true
+web_port = 8080               # http://<這台 Mac 的 IP>:8080 看即時畫面；0 = 關閉
+web_fps = 12.0
+dark_window = false           # 鏡頭模式建議 true：MacBook 螢幕全黑避免反光到電視
+scale = 0.75
+
+[record]
+dir = "logs"
+video = true
+fourcc = "avc1"
+
+[recovery]
+enabled = true                # 前進卡住（給油但車速 ≈ 0）→ 煞停 → 按住 R3 倒車（方向盤反打對準路徑）→ 往前推 → 交回一般控制
+stuck_throttle = 0.25
+stuck_speed_mps = 0.6
+stuck_time_s = 1.5
+reverse_s = 2.5
+reverse_l2 = 0.6
+reverse_steer = 0.6
+reverse_blocked_s = 2.0       # 倒車這麼久車速仍 ≈ 0 才算後面也被擋住（重車在草地上 1 s 內還倒不起來，2026-11-19 實測）
+look_back = true              # 需要 rpbridge --allow-buttons 開放 R3（0x0800），否則只倒車、鏡頭不立刻轉
+max_attempts = 3              # 30 秒內超過就放棄、解除

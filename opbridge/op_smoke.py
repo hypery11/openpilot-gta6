@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""openpilot 啟動前的冒煙測試（在 openpilot 的 venv 裡跑；launch_op.sh 呼叫）。
+
+我們的 patch（0002、0007、0008…）改的是 plannerd／radard 的執行期程式碼：拼錯欄位名稱只有真的跑 update() 才會炸，
+而 openpilot 的 manager 不會重啟當掉的程序 → 只看得到「processNotRunning」（2026-11-20：leadOne.status 不存在，
+plannerd 一啟動就掛）。這裡用真的 cereal 訊息把被改過的路徑都跑一次，失敗就不啟動。
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+
+def main() -> int:
+    os.environ.setdefault("OPGTA6_E2E_LONG", "3")
+    import openpilot.cereal.messaging as messaging
+    from opendbc.car import structs
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+
+    cp = structs.CarParams()
+    cp.openpilotLongitudinalControl = True
+    cp.longitudinalActuatorDelay = 0.2
+    planner = LongitudinalPlanner(cp)
+    sm = {s: getattr(messaging.new_message(s), s)
+          for s in ("carState", "controlsState", "radarState", "modelV2", "selfdriveState", "vehicleParameters")}
+    for _ in range(3):
+        planner.update(sm)
+    # radard 的前車否決（patch 0007）
+    from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x
+
+    lead_veto_max_x()
+    print("[op_smoke] patched planner / veto paths run OK")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        print(f"[op_smoke] FAILED: {e!r} -> not starting openpilot (fix the patch first)", file=sys.stderr)
+        sys.exit(1)

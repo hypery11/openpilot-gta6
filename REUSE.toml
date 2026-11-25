@@ -1,0 +1,12 @@
+version = 1
+
+# Later tables win when several match. Files with their own SPDX header keep it ("closest").
+[[annotations]]
+path = ["**"]
+precedence = "closest"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+path = ["opgta6/models/op_vendor/**", "opbridge/patches/**", "opgta6/protocol.py", "opgta6/types.py", "opgta6/ipc/shm.py", "opgta6/ipc/udp.py", "opgta6/ipc/instance.py"]
+precedence = "closest"
+SPDX-License-Identifier = "MIT"

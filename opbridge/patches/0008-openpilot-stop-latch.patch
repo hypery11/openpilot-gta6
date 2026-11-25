@@ -1,0 +1,94 @@
+--- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
++++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+@@ -23,6 +23,8 @@
+ OPGTA6_E2E_LONG = int(os.getenv("OPGTA6_E2E_LONG", "1"))
+ OPGTA6_E2E_BRAKE = float(os.getenv("OPGTA6_E2E_BRAKE", "-0.2"))
+ from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: e2e brakes for the vetoed artifact too
++from openpilot.selfdrive.controls.lib.opgta6_stop import StopLatch  # openpilot-gta6: hold the stop at red lights (mode 3)
++import time
+ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
+ from openpilot.common.swaglog import cloudlog
+ 
+@@ -48,6 +50,7 @@
+     self.fcw = False
+     self.dt = dt
+     self.curve_speed = CurveSpeed(dt)
++    self.opgta6_stop = StopLatch()
+ 
+     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
+     self.a_cruise = init_a
+@@ -117,7 +120,14 @@
+ 
+     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+-    if lead_veto_max_x() > 0:
++    lead = sm['radarState'].leadOne
++    stop_latched = OPGTA6_E2E_LONG == 3 and self.opgta6_stop.update(
++      time.monotonic(), v_ego, output_a_target_e2e, output_should_stop_e2e,
++      self.mpc.source == LongitudinalPlanSource.e2e, not reset_state,
++      lead_driving_off=bool(lead.present and lead.dRel < 40.0 and lead.vLead > 1.5))
++    if stop_latched:
++      candidates.append((min(output_a_target_e2e, 0.0), LongitudinalPlanSource.e2e, True))
++    elif lead_veto_max_x() > 0:
+       pass
+     elif OPGTA6_E2E_LONG == 1 or (OPGTA6_E2E_LONG == 2 and (v_ego > 1.0 or output_a_target_e2e < -0.3)) or \
+        (OPGTA6_E2E_LONG == 3 and output_a_target_e2e < (OPGTA6_E2E_BRAKE if v_ego > 1.0 else -0.3)):
+--- /dev/null
++++ b/openpilot/selfdrive/controls/lib/opgta6_stop.py
+@@ -0,0 +1,56 @@
++"""openpilot-gta6: stop latch for OPGTA6_E2E_LONG=3 (e2e may only slow the car down).
++
++The model brakes the car to a stop for red lights and keeps saying should_stop while it waits, but at standstill
++its desired acceleration is only about -0.2 m/s^2. Mode 3 lets e2e in only below -0.3 m/s^2 there, so MPC/cruise
++(+2 m/s^2) took over and the car crept into the intersection in stop-and-go steps (2026-11-20, 70 km/h test; AEB
++stopped it in front of crossing traffic).
++
++Once e2e has braked the car to a stop (it was the plan source, it braked at least ARM_ACCEL in the last ARM_WINDOW_S,
++and it still says should_stop), keep e2e in charge and never accelerate. Release when the model clearly wants to go
++(should_stop false or accel > GO_ACCEL for RELEASE_S), when the lead ahead drives off, when the car moves anyway,
++when not engaged, or after MAX_S so a phantom stop can never hold the car forever.
++
++Approach hold: the same hand-off also happened before standstill. At a T-junction the model braked 33 -> 8 km/h
++(-1.0 to -1.65 m/s^2), then asked for only -0.13 while still rolling; mode 3 dropped e2e (threshold -0.2) and
++cruise (+2) accelerated the car across the junction into a hedge (2026-11-20). So below APPROACH_V, within
++ARM_WINDOW_S of a deliberate brake, e2e stays in charge until it asks for more than GO_ACCEL.
++"""
++import os
++
++RELEASE_S = float(os.getenv("OPGTA6_STOP_RELEASE_S", "1.0"))
++MAX_S = float(os.getenv("OPGTA6_STOP_MAX_S", "45"))
++ARM_ACCEL = -0.6  # a deliberate stop (red light, stop sign); mild phantom slow-downs don't arm the latch
++ARM_WINDOW_S = 4.0
++GO_ACCEL = 0.25
++STOP_V = 1.0
++MOVING_V = 3.0
++LEAD_GO_V = 1.5  # the lead ahead is driving off (traffic moves again)
++APPROACH_V = 5.0  # m/s: slower than this, right after a deliberate brake -> e2e keeps control (stop approach)
++
++
++class StopLatch:
++  def __init__(self) -> None:
++    self.latched = False
++    self.t0 = 0.0
++    self.go_t: float | None = None
++    self.brake_t = -1e9  # last time e2e asked for <= ARM_ACCEL
++
++  def update(self, now: float, v_ego: float, e2e_accel: float, e2e_should_stop: bool, e2e_was_source: bool,
++             engaged: bool, lead_driving_off: bool = False) -> bool:
++    if e2e_accel <= ARM_ACCEL:
++      self.brake_t = now
++    if not engaged:
++      self.latched, self.go_t = False, None
++      return False
++    recent_brake = now - self.brake_t <= ARM_WINDOW_S
++    approach = v_ego < APPROACH_V and recent_brake and e2e_accel < GO_ACCEL and not lead_driving_off
++    if not self.latched:
++      if (v_ego < STOP_V and e2e_should_stop and e2e_was_source and recent_brake):
++        self.latched, self.t0, self.go_t = True, now, None
++      return self.latched or approach
++    go = (not e2e_should_stop) or e2e_accel > GO_ACCEL
++    self.go_t = (self.go_t if self.go_t is not None else now) if go else None
++    if ((self.go_t is not None and now - self.go_t >= RELEASE_S) or lead_driving_off or v_ego > MOVING_V
++        or now - self.t0 > MAX_S):
++      self.latched, self.go_t = False, None
++    return self.latched or approach

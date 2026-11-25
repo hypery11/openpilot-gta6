@@ -1,0 +1,7 @@
+# 模擬器用 GTA6 的追尾鏡頭幾何（configs/local.toml 的 cam_*），給 profile simgta / simgta-vcam
+# 模擬器要用同樣的鏡頭啟動：uv run python -m opgta6.sim $(python -m opbridge.profiles sim-args simgta)
+[perception]
+cam_hfov_deg = 70.0
+cam_height_m = 3.1
+cam_pitch_deg = 9.3
+cam_x_m = -9.6

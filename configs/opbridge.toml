@@ -1,0 +1,19 @@
+# opbridge settings shared by everyone (committed). Built-in defaults live in the code next to their measurements;
+# put an override here only when it is better for every car and every tester.
+#
+# Your own experiments go in configs/opbridge.local.toml (not committed). Both files are reloaded while
+# opbridge/run.py is driving: save the file and the change applies within a second (the console and the HUD say
+# what changed). Unknown sections, unknown keys and wrong types are errors.
+#
+#   uv run python -m opbridge.settings template     # every setting with its default and notes
+#   uv run python -m opbridge.settings show         # what is in effect and where it came from
+#   opbridge/run.sh ... --set recovery.reverse_s=4  # one-off override; --settings FILE adds a whole layer (A/B)
+#
+# [run] holds defaults for run.py's command-line options (dashes become underscores); they need a restart.
+#
+# Example:
+# [recovery]
+# reverse_s = 3.0
+#
+# [run]
+# cruise_kph = 40

@@ -1,0 +1,94 @@
+diff --git a/openpilot/common/transformations/camera.py b/openpilot/common/transformations/camera.py
+index 17ac226cd..14ffecbc4 100644
+--- a/openpilot/common/transformations/camera.py
++++ b/openpilot/common/transformations/camera.py
+@@ -1,4 +1,5 @@
+ import itertools
++import os
+ import numpy as np
+ from dataclasses import dataclass
+ 
+@@ -70,6 +71,12 @@ DEVICE_CAMERAS: dict[tuple[str, str], DeviceCameraConfig] = {
+ prods = itertools.product(('tici', 'tizi', 'mici'), (('ar0231', _ar_ox_config), ('ox03c10', _ar_ox_config), ('os04c10', _os_config)))
+ DEVICE_CAMERAS.update({(d, c[0]): c[1] for d, c in prods})
+ 
++# openpilot-gta6: game frames (1920x1080, ~70 deg HFOV) are placed unscaled into the 1928x1208 buffer,
++# so the PC narrow camera focal length is overridden with the measured value.
++if os.getenv("OPGTA6_PC_FOCAL"):
++  _opgta6_f = float(os.environ["OPGTA6_PC_FOCAL"])
++  DEVICE_CAMERAS[("pc", "unknown")] = DeviceCameraConfig(CameraConfig(1928, 1208, _opgta6_f), _ar_ox_fisheye, _ar_ox_fisheye)
++
+ # device/mesh : x->forward, y-> right, z->down
+ # view : x->right, y->down, z->forward
+ device_frame_from_view_frame = np.array([
+diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+index 5dd54af99..3ac3cffd1 100755
+--- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
++++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
++import os
+ import numpy as np
+ 
+ import openpilot.cereal.messaging as messaging
+@@ -12,6 +13,15 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
+ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
+ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
++
++# openpilot-gta6: the chase camera puts the player's own car right in front of the model, so the e2e
++# longitudinal output always says "stop". OPGTA6_E2E_LONG=0 plans with MPC (filtered leads) + cruise only.
++# 0 = never use e2e; 1 = upstream behaviour; 2 = only while moving (> 1 m/s) or when the model clearly asks to stop
++# (< -0.3 m/s^2): at standstill the chase-cam model outputs ~0 and should_stop() would never let the car start.
++# 3 = e2e may only slow the car (curves, stops ahead): it joins while moving when it asks for < OPGTA6_E2E_BRAKE
++# (default -0.2 m/s^2); acceleration comes from MPC/cruise (the model accelerates very gently in GTA).
++OPGTA6_E2E_LONG = int(os.getenv("OPGTA6_E2E_LONG", "1"))
++OPGTA6_E2E_BRAKE = float(os.getenv("OPGTA6_E2E_BRAKE", "-0.2"))
+ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
+ from openpilot.common.swaglog import cloudlog
+ 
+@@ -105,8 +115,10 @@ class LongitudinalPlanner:
+     cruise_should_stop = should_stop(v_ego, self.a_cruise)
+ 
+     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
+-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
++                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
++    if OPGTA6_E2E_LONG == 1 or (OPGTA6_E2E_LONG == 2 and (v_ego > 1.0 or output_a_target_e2e < -0.3)) or \
++       (OPGTA6_E2E_LONG == 3 and output_a_target_e2e < (OPGTA6_E2E_BRAKE if v_ego > 1.0 else -0.3)):
++      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+ 
+     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+diff --git a/openpilot/selfdrive/controls/radard.py b/openpilot/selfdrive/controls/radard.py
+index e6b5a0aea..614c043f9 100755
+--- a/openpilot/selfdrive/controls/radard.py
++++ b/openpilot/selfdrive/controls/radard.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ import math
++import os
+ import numpy as np
+ from collections import deque
+ from typing import Any
+@@ -23,7 +24,10 @@ SPEED, ACCEL = 0, 1     # Kalman filter states enum
+ # stationary qualification parameters
+ V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
+ 
+-RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
++RADAR_TO_CAMERA = float(os.getenv("OPGTA6_RADAR_TO_CAMERA", "1.52"))  # RADAR is ~ 1.5m ahead from center of mesh frame
++# openpilot-gta6: chase camera sits far behind the car; model "leads" closer than this (camera frame, centred)
++# are the player's own car and are dropped.
++OPGTA6_LEAD_MIN_X = float(os.getenv("OPGTA6_LEAD_MIN_X", "0"))
+ 
+ 
+ class KalmanParams:
+@@ -153,6 +157,8 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
+ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
+              model_v_ego: float, lead_prob: float, low_speed_override: bool = True) -> dict[str, Any]:
+   # Determine leads, this is where the essential logic happens
++  if OPGTA6_LEAD_MIN_X > 0 and lead_msg.x[0] < OPGTA6_LEAD_MIN_X and abs(lead_msg.y[0]) < 1.2:
++    lead_prob = 0.0
+   if len(tracks) > 0 and ready and lead_prob > .5:
+     track = match_vision_to_track(v_ego, lead_msg, tracks)
+   else:

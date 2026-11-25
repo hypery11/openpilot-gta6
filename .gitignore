@@ -1,0 +1,46 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Builds and fetched sources
+build/
+bridge/build/
+tools/bin/
+third_party/
+
+# Models and weights (downloaded by the setup scripts, never committed)
+models/
+*.mlpackage
+*.onnx
+*.pkl
+*.pt
+*.pth
+*.safetensors
+
+# Runs, recordings and captures (game footage never goes into the repository)
+logs/
+*.mp4
+*.mkv
+*.mov
+*.nv12
+tests/data/
+
+# Templates built locally from your own captures
+opbridge/hud_digits.npz
+
+# Local settings and secrets
+configs/*.local.toml
+*.env
+.env
+ps5_registration*.json
+
+.DS_Store
+
+# demo clips and posters from tools/make_clip.py (game footage: host on a video site, never commit)
+media/
+scratch/
+.cache/

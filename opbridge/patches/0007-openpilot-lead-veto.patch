@@ -1,0 +1,82 @@
+diff --git a/openpilot/selfdrive/controls/radard.py b/openpilot/selfdrive/controls/radard.py
+--- a/openpilot/selfdrive/controls/radard.py
++++ b/openpilot/selfdrive/controls/radard.py
+@@ -28,6 +28,7 @@
+ # openpilot-gta6: chase camera sits far behind the car; model "leads" closer than this (camera frame, centred)
+ # are the player's own car and are dropped.
+ OPGTA6_LEAD_MIN_X = float(os.getenv("OPGTA6_LEAD_MIN_X", "0"))
++from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: YOLO-unconfirmed vision leads
+ 
+ 
+ class KalmanParams:
+@@ -158,6 +159,9 @@
+              model_v_ego: float, lead_prob: float, low_speed_override: bool = True) -> dict[str, Any]:
+   # Determine leads, this is where the essential logic happens
+   if OPGTA6_LEAD_MIN_X > 0 and lead_msg.x[0] < OPGTA6_LEAD_MIN_X and abs(lead_msg.y[0]) < 1.2:
++    lead_prob = 0.0
++  veto_x = lead_veto_max_x()
++  if veto_x > 0 and lead_msg.x[0] < veto_x:
+     lead_prob = 0.0
+   if len(tracks) > 0 and ready and lead_prob > .5:
+     track = match_vision_to_track(v_ego, lead_msg, tracks)
+diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+--- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
++++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+@@ -22,6 +22,7 @@
+ # (default -0.2 m/s^2); acceleration comes from MPC/cruise (the model accelerates very gently in GTA).
+ OPGTA6_E2E_LONG = int(os.getenv("OPGTA6_E2E_LONG", "1"))
+ OPGTA6_E2E_BRAKE = float(os.getenv("OPGTA6_E2E_BRAKE", "-0.2"))
++from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: e2e brakes for the vetoed artifact too
+ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
+ from openpilot.common.swaglog import cloudlog
+ 
+@@ -116,7 +117,9 @@
+ 
+     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+-    if OPGTA6_E2E_LONG == 1 or (OPGTA6_E2E_LONG == 2 and (v_ego > 1.0 or output_a_target_e2e < -0.3)) or \
++    if lead_veto_max_x() > 0:
++      pass
++    elif OPGTA6_E2E_LONG == 1 or (OPGTA6_E2E_LONG == 2 and (v_ego > 1.0 or output_a_target_e2e < -0.3)) or \
+        (OPGTA6_E2E_LONG == 3 and output_a_target_e2e < (OPGTA6_E2E_BRAKE if v_ego > 1.0 else -0.3)):
+       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+ 
+diff --git a/openpilot/selfdrive/controls/lib/opgta6_veto.py b/openpilot/selfdrive/controls/lib/opgta6_veto.py
+new file mode 100644
+--- /dev/null
++++ b/openpilot/selfdrive/controls/lib/opgta6_veto.py
+@@ -0,0 +1,34 @@
++"""openpilot-gta6: vision-lead veto written by opbridge (opbridge/leadveto.py).
++
++The virtual windshield camera fills the road hidden by the player's own car (up to ~11 m ahead) from earlier
++frames. The far seam of that fill often looks like a car driving at our speed 8-15 m ahead, and the model
++reports it as a lead. opbridge confirms leads with its own YOLO detector, the way a real car confirms vision
++leads with radar. When nothing is there it writes "<time.monotonic()> <max_x>" to OPGTA6_LEAD_VETO_FILE. While that
++is fresh (< 0.3 s), radard drops vision leads closer than max_x (model frame, metres) and the longitudinal
++planner leaves e2e out (the model brakes for the same artifact).
++"""
++import os
++import time
++
++_PATH = os.getenv("OPGTA6_LEAD_VETO_FILE", "")
++_FRESH_S = 0.3
++_cache = [-1.0, 0.0]  # checked at, max_x
++
++
++def lead_veto_max_x(now: float | None = None) -> float:
++  """max_x (> 0) while opbridge vetoes the vision lead, else 0. Reads the file at most every 20 ms."""
++  if not _PATH:
++    return 0.0
++  now = time.monotonic() if now is None else now
++  if 0.0 <= now - _cache[0] < 0.02:
++    return _cache[1]
++  max_x = 0.0
++  try:
++    with open(_PATH) as f:
++      t, x = f.read().split()[:2]
++    if 0.0 <= now - float(t) < _FRESH_S:
++      max_x = max(0.0, float(x))
++  except (OSError, ValueError):
++    pass
++  _cache[0], _cache[1] = now, max_x
++  return max_x

@@ -1,0 +1,8 @@
+# tools/share_drive.py: the watermark, link and hashtags on the clips, the stats card and the post.
+# Please keep the watermark and the link when you share: they are how other people find the project.
+[share]
+watermark = "openpilot-gta6 · open source"
+url = "github.com/hypery11/openpilot-gta6"
+title = "openpilot is driving"
+subtitle = "stock console · video only · single-player"
+hashtags = ["openpilot", "selfdriving", "opensource", "openpilot-gta6"]

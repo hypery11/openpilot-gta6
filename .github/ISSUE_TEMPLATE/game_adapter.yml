@@ -1,0 +1,23 @@
+name: New game or input adapter
+description: Propose driving another game (window capture + virtual controller) or another video/controller path.
+labels: ["adapter"]
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game or device
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: How frames come in and how controls go out
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: Single-player only, no memory reading, no game files (SCOPE.md)
+          required: true

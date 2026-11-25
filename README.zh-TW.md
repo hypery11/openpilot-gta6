@@ -1,0 +1,104 @@
+<p align="center">
+  <img src="docs/img/logo.svg" alt="openpilot-gta6 logo" width="96">
+</p>
+
+<h1 align="center">openpilot-gta6</h1>
+
+<p align="center">
+  <b>讓 openpilot 只看畫面，開主機遊戲裡的車。</b><br>
+  comma.ai 的開源駕駛輔助軟體，接上 Apple 晶片 Mac 收到的 PS5 遙控遊玩（Remote Play）畫面。<br>
+  不改遊戲、不碰遊戲檔、不讀記憶體：它看到的就是你電視上的畫面，只動搖桿和扳機。
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <a href="#沒有主機也能試">沒有主機也能試</a> · <a href="#快速開始">快速開始</a> ·
+  <a href="#分享你的行車">分享你的行車</a> · <a href="CONTRIBUTING.md">參與貢獻</a>
+</p>
+
+## 這是什麼
+
+openpilot-gta6 把你自己主機的畫面送進 openpilot，再把 openpilot 的方向與車速指令轉成手把輸入。一碰實體手把，駕駛權立刻
+回到你手上。遊戲是追尾鏡頭，所以畫面會先重投影成虛擬的擋風玻璃鏡頭再給 openpilot；openpilot 的規劃、控制與安全邏輯
+照原樣執行，只有 [`opbridge/patches/`](opbridge/patches) 裡的少數修補。
+
+在《俠盜獵車手 VI》故事模式中測試。與 Rockstar Games、Sony、comma.ai 皆無關係。
+
+## 沒有主機也能試
+
+內建的模擬器跟主機橋接層講同一套協定，任何 Apple 晶片 Mac 都能跑完整的駕駛堆疊（含 openpilot）：
+
+<p align="center"><img src="docs/img/sim_drive.webp" alt="openpilot 開內建模擬器，疊上它預測的路徑與車道線" width="720"></p>
+
+```bash
+git clone https://github.com/hypery11/openpilot-gta6.git && cd openpilot-gta6
+bash scripts/setup_mac.sh                     # Homebrew 套件、Python 環境（uv）、rpbridge、模型、測試
+scripts/setup_openpilot.sh                    # 釘選版本的 openpilot＋我們的修補，用 Metal 建置
+opbridge/simtest.sh simgta-vcam --e2e 3       # openpilot 開模擬器 120 秒，印出評分
+uv run python tools/recovery_sim.py -v        # 卡住脫困的離線評測（不需要 openpilot 和主機，1 秒）
+```
+
+## 快速開始
+
+需要：Apple 晶片的 Mac、在同一個區網並開啟遙控遊玩的 PS5、你自己的遊戲（離線故事模式）。
+
+1. `bash scripts/setup_mac.sh` 和 `scripts/setup_openpilot.sh --big`。`setup_mac.sh` 會下載並建置釘選版本的
+   [rpbridge](https://github.com/hypery11/rpbridge)（遙控遊玩用戶端）。
+2. 用主機自己的 PIN 配對一次（**設定 → 系統 → 遙控遊玩 → 連結裝置**）：
+   ```bash
+   scripts/rpbridge.sh discover
+   scripts/rpbridge.sh register --host 192.0.2.10 --psn-account-id 'AbCdEfGhIjk=' --pin 12345678
+   ```
+3. 各開一個終端機：
+   ```bash
+   scripts/run_bridge.sh                                 # 遙控遊玩：畫面進、手把出
+   OPGTA6_MODEL=big OPGTA6_E2E_LONG=3 opbridge/launch_op.sh    # openpilot
+   uv run python tools/rp_view.py                        # 即時畫面＋openpilot 疊圖，http://<mac>:8080
+   scripts/assist.sh                                     # 待命：按兩下 Create 接手
+   ```
+4. 上車、在地圖設目的地、按兩下 **Create**。踩煞車、轉方向或再按兩下 Create 就交回給你。
+
+`uv run python tools/doctor.py` 會逐項檢查，告訴你缺什麼。
+
+## 架構
+
+<p align="center"><img src="docs/img/architecture.svg" alt="主機畫面經過 rpbridge、opbridge 進 openpilot；方向與車速再轉成搖桿與扳機" width="900"></p>
+
+所有參數都能用設定檔調整，大多可以邊開邊改（熱重載）：[docs/CONFIG.md](docs/CONFIG.md)。
+每個功能在哪個檔案、對應哪個設定段、哪個測試、用什麼工具驗證：[docs/MODULES.md](docs/MODULES.md)（英文）。送 PR 前跑 `scripts/check.sh`。
+
+## 分享你的行車
+
+錄下來的每一趟，一個指令就能變成可以發的片段和成績卡（全部在你的 Mac 上產生）：
+
+```bash
+opbridge/run.sh --live --drive --record drive      # 開車時錄影（或用 scripts/assist.sh）
+uv run python tools/share_drive.py                 # 最新一趟 → media/share/<run>/
+```
+
+產出：16:9 片段（README、issue 用）、9:16 直式片段（Shorts、Reels、TikTok，有即時車速與里程）、1200×630 成績卡、
+寫好的貼文、填好的 Drive Report。片段沒有聲音，不會因為電台音樂被聲明版權。請保留浮水印和連結，別人才找得到這個專案。
+
+把 Drive Report 開成 issue（**New issue → Drive report**）並附上 `run.jsonl`，你的成績就會上榜。只收遙測，影片留在你自己的頻道。
+
+## 目前狀態（v0.1）
+
+會沿著有標線的路和小地圖路線以中等車速（約 50 km/h 以內）行駛、跟車、遇到路徑上的障礙物會煞車、卡住會自己倒車脫困。
+
+- 目前最長的一次連續接合：**10.6 分鐘、7.8 公里**（那一趟共 8.5 公里，95% 由 openpilot 開）。
+- 還不可靠：路口、迴轉、夜間沒有標線的路、警察追逐、想找你打架的其他駕駛。請預期需要介入。
+
+## 參與
+
+不同設備都有事可做：模擬器情境與評分、脫困評測、合成影像的感知測試、工具、移植、文件與翻譯都不需要主機；實機 Drive
+Report 需要主機。issue 會標 `no-hardware-needed`、`needs-linux` 或 `needs-ps5-tester`。從 [CONTRIBUTING.md](CONTRIBUTING.md) 開始，中文問題請到 Discussions 的中文分類。
+
+## 法律
+
+獨立、非商業的業餘專案，與 Take-Two Interactive、Rockstar Games、Sony Interactive Entertainment、comma.ai 皆無關係，
+也未獲其背書或贊助。repo 內沒有任何遊戲程式碼、遊戲檔案、素材或錄影；不修改、不修補、不讀取任何遊戲或主機的記憶體。
+只限單機離線故事模式，不得用於線上、多人或任何商業用途。使用第三方軟體可能違反遊戲發行商或平台的服務條款，風險自負。
+完整條文見 [README.md](README.md#legal)。
+
+## 授權
+
+[AGPL-3.0](LICENSE)；部分為 MIT（見 [REUSE.toml](REUSE.toml)）。

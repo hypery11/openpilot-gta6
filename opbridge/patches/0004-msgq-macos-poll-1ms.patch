@@ -1,0 +1,23 @@
+diff --git a/msgq/msgq.cc b/msgq/msgq.cc
+index d65fc9e..82ce45d 100644
+--- a/msgq/msgq.cc
++++ b/msgq/msgq.cc
+@@ -447,7 +447,8 @@ int msgq_poll(msgq_pollitem_t * items, size_t nitems, int timeout){
+ 
+ #ifdef __APPLE__
+   // On macOS, signals can't interrupt nanosleep, so poll more frequently
+-  int poll_ms = std::min(ms, 10);
++  // openpilot-gta6: 10 ms polling makes every 100 Hz consumer (card, selfdrived) lag on macOS
++  int poll_ms = std::min(ms, 1);
+   int remaining_ms = ms;
+ #else
+   int poll_ms = ms;
+@@ -478,7 +479,7 @@ int msgq_poll(msgq_pollitem_t * items, size_t nitems, int timeout){
+       if (remaining_ms <= 0){
+         break;
+       }
+-      poll_ms = std::min(remaining_ms, 10);
++      poll_ms = std::min(remaining_ms, 1);
+       ts.tv_sec = poll_ms / 1000;
+       ts.tv_nsec = (poll_ms % 1000) * 1000 * 1000;
+     }
