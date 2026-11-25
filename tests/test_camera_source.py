@@ -109,7 +109,9 @@ def test_camera_source_latest_frame_semantics() -> None:
         assert late is not None and late.seq > frames[-1].seq + 5
         st = cam.stats()
         assert st["dropped"] >= 5 and st["returned"] == 6 and st["width"] == 64 and st["reported_fps"] == 30.0
-        assert cam.fps > 50
+        # 回報的是實測的擷取速度（不是驅動宣稱的 30 fps）：跟假相機實際 grab 的間隔比，不看機器快慢
+        actual = 1e9 / float(np.median(np.diff(fake.grab_ns[-20:])))
+        assert 0.5 * actual < cam.fps < 1.5 * actual
     finally:
         cam.stop()
     assert fake.released.is_set()
