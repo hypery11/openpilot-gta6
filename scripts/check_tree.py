@@ -61,7 +61,8 @@ def main() -> int:
         out = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"], cwd=ROOT,
                              capture_output=True, check=True).stdout
         for rel in out.decode().split("\0"):
-            if rel.endswith((".py", ".sh", ".toml", ".md")) and not rel.startswith((".venv/", ".cache/", "third_party/")):
+            cache = rel.startswith((".venv/", ".cache/", ".pytest_cache/", ".ruff_cache/", "third_party/")) or "/__pycache__/" in rel
+            if rel.endswith((".py", ".sh", ".toml", ".md")) and not cache:
                 errors.append(f"{rel}: source file ignored by .gitignore")
     except (OSError, subprocess.CalledProcessError):
         pass
