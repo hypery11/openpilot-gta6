@@ -1,8 +1,8 @@
-"""共享記憶體影格環（seqlock）。
+"""Shared-memory frame ring (seqlock).
 
-C 端 writer 在 bridge/（rpbridge）；這裡的 Python writer 給模擬器與測試使用。
-直接用 _posixshmem.shm_open + mmap，不經 multiprocessing.SharedMemory，
-以免 Python 3.12 的 resource_tracker 在行程結束時誤刪別人建立的區段（cpython#82300）。
+The C writer is rpbridge; the Python writer here is for simulators and tests.
+Uses _posixshmem.shm_open + mmap directly instead of multiprocessing.SharedMemory, so that Python 3.12's
+resource_tracker does not delete a segment someone else created when this process exits (cpython#82300).
 """
 
 from __future__ import annotations
@@ -59,7 +59,8 @@ def _open(name: str, create: bool, size: int = 0) -> mmap.mmap:
         if create:
             os.ftruncate(fd, size)
         st = os.fstat(fd)
-        # POSIX 共享記憶體的名稱是整台電腦共用的：別的使用者可以先建同名的區塊、餵假畫面。只接受自己建立、0600 的
+        # POSIX shared-memory names are global to the machine: another user could create a segment with the same name
+        # and feed fake frames. Only accept a segment that this user created with mode 0600.
         if st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise PermissionError(f"shared memory {_path(name)} is not private to this user "
                                   f"(owner uid {st.st_uid}, mode {oct(st.st_mode & 0o777)})")
@@ -71,7 +72,7 @@ def _open(name: str, create: bool, size: int = 0) -> mmap.mmap:
 
 
 class FrameRingWriter:
-    """Python 版 writer（模擬器、測試、影片回放用）。"""
+    """Python writer (for simulators, tests and video playback)."""
 
     def __init__(
         self,
@@ -84,7 +85,7 @@ class FrameRingWriter:
         self.name = name
         self.max_w, self.max_h, self.slots = max_w, max_h, slots
         self.slot_stride = shm_slot_stride(max_w, max_h)
-        shm_unlink(name)  # macOS 的 shm 建立後不能改大小，先清掉殘留
+        shm_unlink(name)  # macOS cannot resize shm after creation, so remove any leftover first
         self.mm = _open(name, create=True, size=shm_total_size(max_w, max_h, slots))
         SHM_HEADER.pack_into(
             self.mm, 0, SHM_MAGIC, PROTOCOL_VERSION, SHM_HEADER_SIZE, slots, self.slot_stride,
@@ -106,10 +107,10 @@ class FrameRingWriter:
         data = np.ascontiguousarray(data)
         size = data.nbytes
         if size > self.slot_stride - SHM_SLOT_HEADER_SIZE:
-            raise ValueError(f"影格太大：{size} bytes > 槽容量")
+            raise ValueError(f"frame too large: {size} bytes > slot capacity")
         n = self.seq + 1
         off = SHM_HEADER_SIZE + (n % self.slots) * self.slot_stride
-        _U64.pack_into(self.mm, off, 0)  # 標記寫入中
+        _U64.pack_into(self.mm, off, 0)  # mark as being written
         dst = np.frombuffer(self.mm, dtype=np.uint8, count=size, offset=off + SHM_SLOT_HEADER_SIZE)
         dst[:] = data.reshape(-1)
         del dst
@@ -155,7 +156,7 @@ class FrameRingWriter:
 
 
 class FrameRingReader:
-    """讀取最新影格（複製出來，不持有共享記憶體的 view）。"""
+    """Reads the latest frame (copied out; holds no view into shared memory)."""
 
     def __init__(self, name: str = SHM_DEFAULT_NAME) -> None:
         self.name = name
@@ -165,7 +166,8 @@ class FrameRingReader:
         self.retries = 0
 
     def open(self, wait_s: float = 0.0) -> bool:
-        """附掛共享記憶體。writer 還在初始化（大小為 0、magic 還沒寫）時視為「還沒好」並重試。"""
+        """Attach to shared memory. While the writer is still initializing (size 0, magic not written yet),
+        treat it as not ready and retry."""
         deadline = time.monotonic() + wait_s
         while True:
             hdr = None
@@ -180,7 +182,7 @@ class FrameRingReader:
             if self.mm is not None and hdr is not None and hdr[0] == SHM_MAGIC and hdr[1] != PROTOCOL_VERSION:
                 self.mm.close()
                 self.mm = None
-                raise RuntimeError(f"共享記憶體協定版本不符：{hdr[1]}（本程式 {PROTOCOL_VERSION}）")
+                raise RuntimeError(f"shared-memory protocol version mismatch: {hdr[1]} (this program: {PROTOCOL_VERSION})")
             if self.mm is not None:
                 self.mm.close()
                 self.mm = None
@@ -208,7 +210,7 @@ class FrameRingReader:
         return bool(flags & SHM_FLAG_WRITER_ALIVE) and self.heartbeat_age_s() < max_age_s
 
     def read_latest(self) -> Frame | None:
-        """回傳比上次更新的最新影格；沒有新影格則 None。"""
+        """Return the latest frame if it is newer than the last one returned, else None."""
         mm = self.mm
         if mm is None:
             return None
@@ -253,14 +255,14 @@ def _shape(buf: np.ndarray, w: int, h: int, fmt: int, sy: int, suv: int) -> np.n
         return np.vstack([y, uv])
     if fmt == FMT_BGR24:
         return buf[: sy * h].reshape(h, sy)[:, : w * 3].reshape(h, w, 3)
-    raise ValueError(f"未知影格格式 {fmt}")
+    raise ValueError(f"unknown frame format {fmt}")
 
 
 def _probe(name: str) -> None:
-    """命令列：python -m opgta6.ipc.shm [name] — 印出影格環狀態與影格率。"""
+    """Command line: python -m opgta6.ipc.shm [name] - print the ring state and frame rate."""
     r = FrameRingReader(name)
     if not r.open(wait_s=5.0):
-        print(f"找不到共享記憶體 /{name}")
+        print(f"shared memory /{name} not found")
         return
     print(f"source={r.source} slots={r.slot_count} max={r.max_w}x{r.max_h} writer_pid={r.writer_pid}")
     n, t0, lat = 0, time.monotonic(), []
@@ -277,7 +279,7 @@ def _probe(name: str) -> None:
         lat.sort()
         print(f"{n / dt:.1f} fps, reader latency median {lat[len(lat) // 2]:.2f} ms, retries={r.retries}")
     else:
-        print("3 秒內沒有新影格")
+        print("no new frame within 3 s")
     r.close()
 
 

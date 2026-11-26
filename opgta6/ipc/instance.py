@@ -1,11 +1,15 @@
-"""單一控制者：同一組指令／遙測埠同時只能有一個程式在控制 PS5（drive.py、tools/pad.py、sysid…）。
+"""Single controller: only one program may control the console through a command/telemetry port pair at a time.
 
-新程式啟動時呼叫 claim_controller(port, name)：
-  1. 搶這個埠的檔案鎖（tmp/opgta6_controller_<port>.lock，fcntl.flock；程式結束或當掉時系統自動釋放）
-  2. 搶不到 → 鎖檔裡記錄的舊程式還在 → 請它結束（SIGINT → SIGTERM → SIGKILL），再接手
-  3. 綁定前再檢查一次 UDP 埠：被沒用鎖的舊版 opgta6 程式佔著 → 一樣請它結束
-兩個控制程式同時送指令會互相打架，所以「新的接手、舊的退場」是唯一合理的行為。
-監看類工具（watch.py、只讀共享記憶體的檢視器）不要呼叫這個，也不要綁遙測埠。
+A controller calls claim_controller(port, name) when it starts:
+  1. Take the file lock for this port (<tmp>/rpbridge-<uid>/controller_<port>.lock, fcntl.flock; the OS releases it
+     when the program exits or crashes).
+  2. If the lock is held, the program recorded in the lock file is still running: ask it to exit
+     (SIGINT -> SIGTERM -> SIGKILL), then take over.
+  3. Before binding, check the UDP port once more: if an older controller that does not use the lock holds it,
+     ask that one to exit too.
+Two controllers sending commands at once would fight each other, so "the new one takes over, the old one leaves"
+is the only sensible behavior. Read-only tools (watch.py, viewers that only read shared memory) must not call this
+and must not bind the telemetry port.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
-_held: dict[int, int] = {}  # port -> 鎖檔 fd（整個程式生命週期都持有）
+_held: dict[int, int] = {}  # port -> lock file fd (held for the whole life of the program)
 
 
 def _alive(pid: int) -> bool:
@@ -43,7 +47,8 @@ def _cmdline(pid: int) -> str:
 
 
 def stop_pid(pid: int, label: str = "", int_s: float = 6.0, term_s: float = 3.0) -> bool:
-    """請程式結束：SIGINT（讓它送放開指令、存好錄影）→ SIGTERM → SIGKILL。回傳是否已結束。"""
+    """Ask a program to exit: SIGINT (so it can send a release command and save recordings) -> SIGTERM -> SIGKILL.
+    Returns True once it has exited."""
     if pid == os.getpid() or not _alive(pid):
         return True
     print(f"[instance] stopping previous controller pid {pid} {label}".rstrip(), flush=True)
@@ -73,22 +78,35 @@ def _udp_port_free(port: int, host: str) -> bool:
         s.close()
 
 
+# Command-line patterns (regular expressions, matched on the lowercased command line):
+#   _CONTROLLERS: Python programs that may be stopped when a new controller takes over a port it holds without the lock;
+#   _NEVER: programs that are never stopped (the bridge binary, simulators, test runners): they own the command port
+#           that controllers send to.
+# Applications built on rpbridge add their own with add_controller_patterns().
+_CONTROLLERS: list[str] = [r"(^|[\s/])(tools|examples)/\w+\.py"]
+_NEVER: list[str] = [r"(^|/)rpbridge(\s|$)", r"\bpytest\b"]
+
+
+def add_controller_patterns(controllers: tuple[str, ...] = (), never: tuple[str, ...] = ()) -> None:
+    """Register command-line patterns of your own controller programs (and of programs that must never be stopped)."""
+    for pat, dst in [(p, _CONTROLLERS) for p in controllers] + [(p, _NEVER) for p in never]:
+        if pat not in dst:
+            dst.append(pat)
+
+
 def is_controller_cmdline(cmd: str) -> bool:
-    """只有 Python 的 opgta6 控制程式（drive、tools/*.py）可以被接手時關掉。
-    rpbridge、模擬器（opgta6.sim）、測試等一律不碰：它們綁的是指令埠，是控制程式要送指令的對象。"""
-    c = cmd.lower()
-    if "rpbridge" in c or "opgta6.sim" in c or "pytest" in c:
-        return False
-    if "python" not in c:
-        return False
+    """True only for Python controller programs that may be stopped on takeover (see _CONTROLLERS / _NEVER)."""
     import re
 
-    return ("opgta6.app" in c or "opgta6/app" in c or "opbridge/run.py" in c
-            or re.search(r"(^|[\s/])tools/\w+\.py", c) is not None)
+    c = cmd.lower()
+    if "python" not in c or any(re.search(p, c) for p in _NEVER):
+        return False
+    return any(re.search(p, c) for p in _CONTROLLERS)
 
 
 def free_udp_port(port: int, host: str = "127.0.0.1") -> None:
-    """UDP 埠被別的 opgta6 程式佔著（例如沒用鎖的舊版）→ 請它結束。不是 opgta6 的程式就不動、交給 bind 報錯。"""
+    """If another controller program (for example an older one that does not use the lock) holds the UDP port,
+    ask it to exit. Any other program is left alone, and the caller's bind() reports the error."""
     if _udp_port_free(port, host):
         return
     try:
@@ -108,8 +126,8 @@ def free_udp_port(port: int, host: str = "127.0.0.1") -> None:
 
 
 def _lock_dir() -> Path:
-    """每個使用者自己的鎖檔資料夾（0700）：不放在共用的 /tmp，別的使用者沒辦法預先放符號連結或改內容。"""
-    d = Path(tempfile.gettempdir()) / f"opgta6-{os.getuid()}"
+    """Per-user lock directory (0700): not the shared /tmp itself, so other users cannot plant symlinks or edit it."""
+    d = Path(tempfile.gettempdir()) / f"rpbridge-{os.getuid()}"
     d.mkdir(mode=0o700, exist_ok=True)
     st = os.lstat(d)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -128,7 +146,8 @@ def _open_lock(port: int) -> int:
 
 
 def claim_controller(port: int, name: str, host: str = "127.0.0.1", takeover: bool = True) -> None:
-    """成為 port（遙測埠）的唯一控制者。舊的控制程式會被請結束；takeover=False 時改成報錯。"""
+    """Become the only controller for this command port. The previous controller is asked to exit;
+    with takeover=False an error is raised instead."""
     if port in _held:
         return
     fd = _open_lock(port)
@@ -146,8 +165,9 @@ def claim_controller(port: int, name: str, host: str = "127.0.0.1", takeover: bo
                 raise RuntimeError(f"another controller is running on port {port}: {' '.join(info)}")
             if pid and not asked:
                 asked = True
-                # 鎖檔在私人資料夾裡、只有我們的程式會寫；拿不到鎖 = 寫入者還活著。仍確認它是 Python 行程再請它結束，
-                # 萬一內容過時（PID 被別的程式重用）也不會誤殺
+                # The lock file is in a private directory and only controllers write it, so a held lock means the
+                # writer is alive. Still check that it is a Python process before stopping it, so a stale PID that
+                # another program reused is never killed.
                 cmd = _cmdline(pid)
                 if is_controller_cmdline(cmd) or "python" in cmd.lower():
                     stop_pid(pid, " ".join(info[1:]))
@@ -158,4 +178,5 @@ def claim_controller(port: int, name: str, host: str = "127.0.0.1", takeover: bo
     os.ftruncate(fd, 0)
     os.pwrite(fd, f"{os.getpid()} {name}\n".encode(), 0)
     _held[port] = fd
-    # 注意：這裡的 port 是指令埠（bridge 在聽的埠），不能去「釋放」它；遙測埠的佔用由 TelemetryReceiver(takeover=True) 處理
+    # Note: port is the command port (the one the bridge listens on), so it must never be "freed" here.
+    # A busy telemetry port is handled by TelemetryReceiver(takeover=True).

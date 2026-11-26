@@ -22,7 +22,8 @@ import numpy as np
 
 from ..ipc.udp import CommandSender, TelemetryReceiver
 from ..sources.remoteplay import ShmSource
-from ..types import Frame, Plan
+from ..plan import Plan
+from ..types import Frame
 from .config import AppConfig, load_config, resolve
 from .controlloop import ControlLoop
 from .perception import PerceptionPipeline

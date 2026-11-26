@@ -93,6 +93,15 @@ def test_claiming_the_command_port_does_not_touch_its_listener():
         listener.kill()
 
 
+def test_rpbridge_checkout_path_does_not_block_its_examples():
+    """Only the rpbridge binary is exempt, not every program that lives under a folder called rpbridge."""
+    from opgta6.ipc.instance import is_controller_cmdline
+
+    assert is_controller_cmdline("/opt/src/rpbridge/.venv/bin/python examples/stick_test.py --seconds 4")
+    assert not is_controller_cmdline("/opt/src/rpbridge/build/rpbridge selftest --fps 60")
+    assert not is_controller_cmdline("/usr/bin/python3 -m rpbridge_client.shm")
+
+
 def test_opbridge_is_a_controller():
     from opgta6.ipc.instance import is_controller_cmdline
 

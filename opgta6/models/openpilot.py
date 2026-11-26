@@ -189,8 +189,8 @@ class OPResult:
         return None
 
     def to_plan(self) -> Any:
-        """轉成 c4g.types.Plan（感知融合用）。"""
-        from ..types import Plan as C4GPlan
+        """Convert to opgta6.plan.Plan (for perception fusion)."""
+        from ..plan import Plan
 
         lead = self.lead
         ttc = None
@@ -198,7 +198,7 @@ class OPResult:
             closing = self.v_ego - float(lead.v[0])
             ttc = float(lead.x[0]) / closing if closing > 0.1 else None
         idx = int(np.searchsorted(self.plan_t, 1.0))  # 1 秒後的航向
-        return C4GPlan(
+        return Plan(
             t_capture_ns=self.t_capture_ns,
             valid=self.valid,
             curvature=self.desired_curvature,

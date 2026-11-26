@@ -1,8 +1,8 @@
-"""rpbridge 本機協定（Python 端）。
+"""rpbridge local protocol (Python side).
 
-必須與 rpbridge 的 include/rpb_protocol.h 完全一致。所有整數 little-endian；
-所有時間戳記皆為 time.monotonic_ns()（macOS 上即 mach_absolute_time，
-等同 C 端的 clock_gettime_nsec_np(CLOCK_UPTIME_RAW)）。
+Must match rpbridge's include/rpb_protocol.h exactly. All integers are little-endian.
+All timestamps are time.monotonic_ns() (mach_absolute_time on macOS,
+the same clock as clock_gettime_nsec_np(CLOCK_UPTIME_RAW) on the C side).
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 PROTOCOL_VERSION = 1
 
-# ---------------- 共享記憶體影格環 ----------------
-SHM_DEFAULT_NAME = "rpb_frames"  # C 端為 "/rpb_frames"
+# ---------------- Shared-memory frame ring ----------------
+SHM_DEFAULT_NAME = "rpb_frames"  # "/rpb_frames" on the C side
 SHM_MAGIC = 0x46425052  # b"RPBF"
 SHM_HEADER_SIZE = 128
 SHM_SLOT_HEADER_SIZE = 64
@@ -24,7 +24,7 @@ SHM_FLAG_WRITER_ALIVE = 1
 
 FMT_NV12 = 1
 FMT_BGR24 = 2
-SLOT_FLAG_DUPLICATE = 1  # 內容與上一張相同（30 fps 遊戲以 60 fps 串流）
+SLOT_FLAG_DUPLICATE = 1  # same content as the previous frame (a 30 fps game streamed at 60 fps)
 
 # magic, version, header_size, slot_count, slot_stride, max_w, max_h, writer_pid, flags,
 # latest_seq, writer_heartbeat_ns, source[16], reserved[64]
@@ -44,7 +44,7 @@ assert SHM_SLOT.size == SHM_SLOT_HEADER_SIZE
 
 
 def shm_slot_stride(max_w: int, max_h: int) -> int:
-    """每個槽的大小：64 bytes 標頭 + 最大 BGR24 影像，對齊 4096。"""
+    """Size of one slot: 64-byte header + the largest BGR24 image, aligned to 4096."""
     raw = SHM_SLOT_HEADER_SIZE + max_w * max_h * 3
     return (raw + 4095) // 4096 * 4096
 
@@ -60,8 +60,8 @@ TELEM_PORT = 47002
 CMD_MAGIC = 0x43425052  # b"RPBC"
 TELEM_MAGIC = 0x54425052  # b"RPBT"
 
-CMD_AUTOPILOT = 1 << 0  # 本封包的值要輸出到 PS5
-CMD_ESTOP = 1 << 1  # 緊急停止
+CMD_AUTOPILOT = 1 << 0  # send this packet's values to the console
+CMD_ESTOP = 1 << 1  # emergency stop
 
 TEL_SESSION = 1 << 0
 TEL_GAMEPAD = 1 << 1
@@ -69,12 +69,12 @@ TEL_OVERRIDE = 1 << 2
 TEL_WATCHDOG = 1 << 3
 TEL_AP_OUTPUT = 1 << 4
 TEL_ESTOP = 1 << 5
-TEL_GAS_OVERRIDE = 1 << 6  # 人類只踩油門、疊加在自動駕駛的指令上（不算接管；bridge 預設開）
+TEL_GAS_OVERRIDE = 1 << 6  # the human presses only R2, merged into the autopilot command (not a takeover; on by default in the bridge)
 
 WATCHDOG_MS = 100
 OVERRIDE_HOLD_MS = 500
 
-# 人類接管門檻（與 C 端仲裁規則一致）
+# Human takeover thresholds (same as the C-side arbitration rule)
 OVERRIDE_STICK_X = 8192
 OVERRIDE_STICK_Y = 16384
 OVERRIDE_TRIGGER = 30
@@ -87,11 +87,11 @@ TELEM = struct.Struct(TELEM_FMT)
 assert CMD.size == 36
 assert TELEM.size == 80
 
-# ChiakiControllerButton（lib/include/chiaki/controller.h）
+# ChiakiControllerButton (lib/include/chiaki/controller.h)
 BTN_CROSS = 1 << 0
-BTN_CIRCLE = 1 << 1  # chiaki 稱 MOON
-BTN_SQUARE = 1 << 2  # chiaki 稱 BOX
-BTN_TRIANGLE = 1 << 3  # chiaki 稱 PYRAMID
+BTN_CIRCLE = 1 << 1  # MOON in chiaki
+BTN_SQUARE = 1 << 2  # BOX in chiaki
+BTN_TRIANGLE = 1 << 3  # PYRAMID in chiaki
 BTN_DPAD_LEFT = 1 << 4
 BTN_DPAD_RIGHT = 1 << 5
 BTN_DPAD_UP = 1 << 6
@@ -109,20 +109,20 @@ STICK_MAX = 32767
 
 
 def stick_from_float(v: float) -> int:
-    """[-1, 1] → int16（負 = 左/上）。"""
+    """[-1, 1] -> int16 (negative = left/up)."""
     v = max(-1.0, min(1.0, float(v)))
     return int(round(v * STICK_MAX))
 
 
 def trigger_from_float(v: float) -> int:
-    """[0, 1] → 0..255。"""
+    """[0, 1] -> 0..255."""
     v = max(0.0, min(1.0, float(v)))
     return int(round(v * 255))
 
 
 @dataclass
 class Pad:
-    """一組手把狀態（與 rpb_pad_t 對應）。"""
+    """One controller state (matches rpb_pad_t)."""
 
     buttons: int = 0
     lx: int = 0
@@ -136,7 +136,7 @@ class Pad:
         return not (self.buttons or self.lx or self.ly or self.rx or self.ry or self.l2 or self.r2)
 
     def human_active(self) -> bool:
-        """是否超過人類接管門檻。"""
+        """True if the state exceeds the human takeover thresholds."""
         return (
             abs(self.lx) > OVERRIDE_STICK_X
             or abs(self.ly) > OVERRIDE_STICK_Y

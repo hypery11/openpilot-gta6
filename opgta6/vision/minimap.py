@@ -201,7 +201,7 @@ class MinimapResult:
         return float(p[0]), float(p[1])
 
     def plan_fields(self) -> dict[str, Any]:
-        """對應 opgta6.types.Plan 的欄位（轉彎資訊放 debug）。"""
+        """對應 opgta6.plan.Plan 的欄位（轉彎資訊放 debug）。"""
         if not self.found:
             return {}
         return {

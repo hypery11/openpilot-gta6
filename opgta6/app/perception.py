@@ -19,7 +19,8 @@ from typing import Any
 
 import numpy as np
 
-from ..types import Frame, Plan
+from ..plan import Plan
+from ..types import Frame
 from .config import AppConfig, resolve
 
 

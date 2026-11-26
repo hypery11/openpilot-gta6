@@ -8,7 +8,7 @@ from opgta6.app.config import AppConfig
 from opgta6.app.controlloop import ControlLoop
 from opgta6.control.state import State
 from opgta6.protocol import BTN_R3, TEL_SESSION, Pad, Telemetry
-from opgta6.types import Plan
+from opgta6.plan import Plan
 
 
 class FakeSender:

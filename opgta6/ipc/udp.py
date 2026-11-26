@@ -1,4 +1,4 @@
-"""本機 UDP：指令（Python → bridge/sim）與遙測（bridge/sim → Python）。"""
+"""Local UDP: commands (Python -> bridge/simulator) and telemetry (bridge/simulator -> Python)."""
 
 from __future__ import annotations
 
@@ -21,11 +21,12 @@ from ..protocol import (
 
 
 class CommandSender:
-    """送出手把指令給 bridge（或模擬器）。"""
+    """Sends controller commands to the bridge (or a simulator)."""
 
     def __init__(self, host: str = DEFAULT_HOST, port: int = CMD_PORT, claim: str | None = None) -> None:
-        """claim：控制程式的名字（drive、pad、sysid…）→ 成為這個指令埠的唯一控制者，
-        舊的控制程式會先被請結束（opgta6/ipc/instance.py）。測試、模擬器內部用途不要給。"""
+        """claim: name of the controller program (drive, pad, ...). Makes this program the only controller of the
+        command port; a previous controller is asked to exit first (see instance.py). Leave it unset in tests and
+        simulator internals."""
         if claim:
             from .instance import claim_controller
 
@@ -44,11 +45,12 @@ class CommandSender:
 
 
 class TelemetryReceiver:
-    """背景執行緒接收遙測，只保留最新一筆。"""
+    """Receives telemetry on a background thread and keeps only the latest packet."""
 
     def __init__(self, host: str = DEFAULT_HOST, port: int = TELEM_PORT, takeover: bool = False) -> None:
-        """takeover：埠被別的 opgta6 程式（例如沒用鎖的舊版控制程式）佔著時，請它結束再綁定。
-        控制程式（drive、pad…）用 True；監看工具、測試用 False（綁不到就報錯，不會去關別人）。"""
+        """takeover: if another controller program (for example an older one without the lock) holds the port,
+        ask it to exit, then bind. Controllers use True; read-only tools and tests use False (binding fails with an
+        error instead of stopping anyone)."""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self.sock.bind((host, port))
@@ -104,7 +106,7 @@ class TelemetryReceiver:
 
 
 class CommandReceiver:
-    """bridge 端（模擬器用）：收指令，poll() 回傳最新一筆。"""
+    """Bridge side (for simulators): receives commands; poll() returns the latest one."""
 
     def __init__(self, host: str = DEFAULT_HOST, port: int = CMD_PORT) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -112,7 +114,7 @@ class CommandReceiver:
         self.sock.setblocking(False)
 
     def poll(self) -> tuple[Command | None, int]:
-        """清空佇列，回傳（最新指令, 收到時間 ns）。"""
+        """Drain the queue and return (latest command, receive time ns)."""
         latest, t_recv = None, 0
         while True:
             try:
@@ -129,7 +131,7 @@ class CommandReceiver:
 
 
 class TelemetrySender:
-    """bridge 端（模擬器用）：送遙測。"""
+    """Bridge side (for simulators): sends telemetry."""
 
     def __init__(self, host: str = DEFAULT_HOST, port: int = TELEM_PORT) -> None:
         self.addr = (host, port)

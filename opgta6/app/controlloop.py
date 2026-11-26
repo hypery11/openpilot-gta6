@@ -17,7 +17,7 @@ from ..control.recovery import StuckRecovery
 from ..control.state import Engagement, EngagementOutput, State
 from ..ipc.udp import CommandSender, TelemetryReceiver
 from ..protocol import BTN_R3, Pad, stick_from_float, trigger_from_float
-from ..types import Plan
+from ..plan import Plan
 from .config import AppConfig
 
 

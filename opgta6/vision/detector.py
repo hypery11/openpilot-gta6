@@ -411,7 +411,7 @@ class LeadResult:
         return self.lead_ttc_s
 
     def plan_fields(self) -> dict[str, Any]:
-        """對應 opgta6.types.Plan 的欄位。"""
+        """對應 opgta6.plan.Plan 的欄位。"""
         return {"lead_dist_m": self.lead_dist_m, "lead_ttc_s": self.lead_ttc_s, "emergency_brake": self.emergency_brake}
 
 
