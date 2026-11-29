@@ -15,7 +15,7 @@
   <a href="#分享你的行車">分享你的行車</a> · <a href="CONTRIBUTING.md">參與貢獻</a>
 </p>
 
-<!-- 影片 1（鋼橋）：跟英文版同一行 https://github.com/user-attachments/assets/... 放這裡 -->
+https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 
 ## 這是什麼
 
@@ -25,7 +25,7 @@ openpilot-gta6 把你自己主機的畫面送進 openpilot，再把 openpilot �
 
 在《俠盜獵車手 VI》故事模式中測試。與 Rockstar Games、Sony、comma.ai 皆無關係。
 
-<!-- 影片 2（夕陽高速公路）：跟英文版同一行連結放這裡 -->
+https://github.com/user-attachments/assets/2b3ac34c-f1d1-4481-9be2-d0e9e2db8aa0
 
 ## 沒有主機也能試
 

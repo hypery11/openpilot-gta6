@@ -18,8 +18,8 @@
   <a href="https://github.com/hypery11/openpilot-gta6/discussions"><img alt="Discussions" src="https://img.shields.io/badge/discussions-join-8b5cf6"></a>
 </p>
 
-<!-- VIDEO 1 (steel bridge, media/hero/hero_bridge.mp4): its https://github.com/user-attachments/assets/... line goes here.
-     Game footage never goes into git: upload the mp4 on github.com (drag it into any comment box) and paste the link. -->
+<!-- Drive videos are GitHub attachments (game footage never goes into git): media/hero/hero_bridge.mp4, hero_sunset.mp4 -->
+https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
@@ -39,7 +39,7 @@ patches in [`opbridge/patches/`](opbridge/patches).
 
 Tested in Grand Theft Auto VI story mode. Not affiliated with Rockstar Games, Sony or comma.ai.
 
-<!-- VIDEO 2 (sunset highway, media/hero/hero_sunset.mp4): its https://github.com/user-attachments/assets/... line goes here. -->
+https://github.com/user-attachments/assets/2b3ac34c-f1d1-4481-9be2-d0e9e2db8aa0
 
 ## Try it without a console
 
