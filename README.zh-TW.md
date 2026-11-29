@@ -15,6 +15,8 @@
   <a href="#分享你的行車">分享你的行車</a> · <a href="CONTRIBUTING.md">參與貢獻</a>
 </p>
 
+<!-- 影片 1（鋼橋）：跟英文版同一行 https://github.com/user-attachments/assets/... 放這裡 -->
+
 ## 這是什麼
 
 openpilot-gta6 把你自己主機的畫面送進 openpilot，再把 openpilot 的方向與車速指令轉成手把輸入。一碰實體手把，駕駛權立刻
@@ -23,11 +25,11 @@ openpilot-gta6 把你自己主機的畫面送進 openpilot，再把 openpilot �
 
 在《俠盜獵車手 VI》故事模式中測試。與 Rockstar Games、Sony、comma.ai 皆無關係。
 
+<!-- 影片 2（夕陽高速公路）：跟英文版同一行連結放這裡 -->
+
 ## 沒有主機也能試
 
 內建的模擬器跟主機橋接層講同一套協定，任何 Apple 晶片 Mac 都能跑完整的駕駛堆疊（含 openpilot）：
-
-<p align="center"><img src="docs/img/sim_drive.webp" alt="openpilot 開內建模擬器，疊上它預測的路徑與車道線" width="720"></p>
 
 ```bash
 git clone https://github.com/hypery11/openpilot-gta6.git && cd openpilot-gta6

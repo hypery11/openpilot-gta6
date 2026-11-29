@@ -18,12 +18,8 @@
   <a href="https://github.com/hypery11/openpilot-gta6/discussions"><img alt="Discussions" src="https://img.shields.io/badge/discussions-join-8b5cf6"></a>
 </p>
 
-<!--
-  HERO VIDEO. Game footage never goes into git. To add it:
-  1. tools/share_drive.py on your best recording -> media/share/<run>/<run>_16x9.mp4 (under 10 MB)
-  2. Edit this README on github.com, drag the mp4 into the editor, and replace this comment with the
-     https://github.com/user-attachments/assets/... line GitHub inserts.
--->
+<!-- VIDEO 1 (steel bridge, media/hero/hero_bridge.mp4): its https://github.com/user-attachments/assets/... line goes here.
+     Game footage never goes into git: upload the mp4 on github.com (drag it into any comment box) and paste the link. -->
 
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
@@ -43,12 +39,12 @@ patches in [`opbridge/patches/`](opbridge/patches).
 
 Tested in Grand Theft Auto VI story mode. Not affiliated with Rockstar Games, Sony or comma.ai.
 
+<!-- VIDEO 2 (sunset highway, media/hero/hero_sunset.mp4): its https://github.com/user-attachments/assets/... line goes here. -->
+
 ## Try it without a console
 
 The built-in simulator speaks the same protocol as the console bridge, so the whole driving stack, openpilot
-included, runs on any Apple-silicon Mac. This is openpilot driving it:
-
-<p align="center"><img src="docs/img/sim_drive.webp" alt="openpilot driving the built-in simulator, with its predicted path and lane lines drawn on top" width="720"></p>
+included, runs on any Apple-silicon Mac:
 
 ```bash
 git clone https://github.com/hypery11/openpilot-gta6.git && cd openpilot-gta6
