@@ -1,14 +1,14 @@
-"""錄影回放影像來源：`VideoFileSource`。
+"""Recorded-video playback source: `VideoFileSource`.
 
-- 影片檔（mp4 / mov / avi…，OpenCV FFMPEG 後端）、圖片資料夾（依檔名自然排序），或單張圖片。
-- 即時模式（預設）：背景執行緒依影片時間軸（PTS）準時放出影格，行為跟鏡頭一樣——
-  消費者跟不上時只拿得到最新一張（中間的丟掉）。
-- 快速模式（`fast=True`，CLI 的 --fast）：read() 每次直接解下一張，不等待、不丟格。
-- `loop=True`：播完從頭再來，時間軸接續（時間戳記仍單調遞增）。
-- 時間戳記：
-  - 預設（即時模式）：放出影格當下的 `time.monotonic_ns()`，跟鏡頭一樣。
-  - 合成（`synthetic_ts=True`；快速模式預設開啟）：start() 時的 monotonic 時間 + 影片時間軸，
-    所以就算處理速度比即時快或慢，下游（光流測速、TTC）看到的時間間隔仍是影片原本的。
+- Video files (mp4 / mov / avi…, OpenCV FFMPEG backend), image folders (natural filename order), or a single image.
+- Real-time mode (default): a background thread releases frames on schedule according to the video timeline (PTS), behaving like the camera:
+  when the consumer can't keep up it only gets the newest frame (the ones in between are dropped).
+- Fast mode (`fast=True`, --fast on the CLI): each read() decodes the next frame directly, with no waiting and no dropped frames.
+- `loop=True`: start over after the end; the timeline continues (timestamps stay monotonically increasing).
+- Timestamps:
+  - Default (real-time mode): `time.monotonic_ns()` at the moment the frame is released, same as the camera.
+  - Synthetic (`synthetic_ts=True`; on by default in fast mode): monotonic time at start() + the video timeline,
+    so even when processing runs faster or slower than real time, downstream (optical-flow speed, TTC) sees the video's original time intervals.
 """
 
 from __future__ import annotations
@@ -40,14 +40,14 @@ def _natural_key(p: Path) -> list[Any]:
 
 
 def list_image_files(directory: str | Path) -> list[Path]:
-    """資料夾內的圖片，依檔名自然排序（frame2 在 frame10 之前）。"""
+    """Images in a folder, in natural filename order (frame2 before frame10)."""
     d = Path(directory)
     files = [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
     return sorted(files, key=_natural_key)
 
 
 class _CaptureReader:
-    """cv2.VideoCapture 包裝：next() → (bgr, pts 秒, 檔內索引)。"""
+    """cv2.VideoCapture wrapper: next() -> (bgr, pts seconds, index within the file)."""
 
     def __init__(self, path: Path, fps_override: float | None, start_frame: int) -> None:
         self.path = path
@@ -65,7 +65,7 @@ class _CaptureReader:
             self.cap.release()
         self.cap = cv2.VideoCapture(str(self.path))
         if not self.cap.isOpened():
-            raise ValueError(f"無法開啟影片：{self.path}")
+            raise ValueError(f"Cannot open video: {self.path}")
         if self.start_frame:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start_frame)
         self.index = self.start_frame - 1
@@ -82,13 +82,13 @@ class _CaptureReader:
             if np.isfinite(ms) and ms >= 0:
                 pts = ms / 1000.0
         if pts is None or (self._last_pts is not None and pts <= self._last_pts):
-            # 沒有可靠的 PTS（或倒退）：用固定幀率推
+            # no reliable PTS (or it went backwards): step at a fixed frame rate
             pts = self.index / self.fps if self._last_pts is None else self._last_pts + 1.0 / self.fps
         self._last_pts = pts
         return img, pts, self.index
 
     def rewind(self) -> None:
-        self._open()  # 重新開檔比 seek 可靠（部分編碼 seek 不準）
+        self._open()  # reopening the file is more reliable than seek (seek is inaccurate for some codecs)
 
     def close(self) -> None:
         if self.cap is not None:
@@ -97,11 +97,11 @@ class _CaptureReader:
 
 
 class _ImageReader:
-    """圖片清單：next() → (bgr, index / fps, index)。讀不到的圖片跳過。"""
+    """Image list: next() -> (bgr, index / fps, index). Unreadable images are skipped."""
 
     def __init__(self, files: list[Path], fps: float | None, start_frame: int) -> None:
         if not files:
-            raise ValueError("資料夾裡沒有圖片")
+            raise ValueError("No images in the folder")
         self.files = files
         self.fps = float(fps) if fps else 30.0
         self.frame_count: int | None = len(files)
@@ -114,7 +114,7 @@ class _ImageReader:
             self.i += 1
             img = cv2.imread(str(self.files[idx]), cv2.IMREAD_COLOR)
             if img is None:
-                log.warning("讀不到圖片，跳過：%s", self.files[idx])
+                log.warning("Cannot read image, skipping: %s", self.files[idx])
                 continue
             return img, idx / self.fps, idx
         return None
@@ -127,17 +127,17 @@ class _ImageReader:
 
 
 class VideoFileSource:
-    """回放錄影（實作 `FrameSource`）。
+    """Plays back a recording (implements `FrameSource`).
 
-    參數：
-        path：影片檔、圖片資料夾或單張圖片。
-        fast：盡快輸出（不等待、不丟格）；預設即時。
-        loop：播完重頭。
-        synthetic_ts：用影片時間軸合成單調時間戳記；None = 快速模式才開。
-        speed：即時模式的播放倍速（時間戳記仍以影片時間軸為準）。
-        fps：覆寫幀率（圖片資料夾預設 30）。
-        start_frame：從第幾張開始。
-        max_frames：最多輸出幾張（含循環）。
+    Parameters:
+        path: video file, image folder or single image.
+        fast: output as fast as possible (no waiting, no dropped frames); real time by default.
+        loop: start over after the end.
+        synthetic_ts: synthesize monotonic timestamps from the video timeline; None = only in fast mode.
+        speed: playback speed multiplier in real-time mode (timestamps still follow the video timeline).
+        fps: override the frame rate (image folders default to 30).
+        start_frame: frame to start from.
+        max_frames: maximum number of frames to output (including loops).
     """
 
     def __init__(
@@ -158,7 +158,7 @@ class VideoFileSource:
         self.loop = bool(loop)
         self.synthetic_ts = self.fast if synthetic_ts is None else bool(synthetic_ts)
         if speed <= 0:
-            raise ValueError("speed 必須 > 0")
+            raise ValueError("speed must be > 0")
         self.speed = float(speed)
         self.fps_override = fps
         self.start_frame = int(start_frame)
@@ -179,7 +179,7 @@ class VideoFileSource:
         self._last_media_t = 0.0
         self._source_tag = "video"
 
-    # ---- 屬性 ----
+    # ---- properties ----
 
     @property
     def fps(self) -> float:
@@ -191,7 +191,7 @@ class VideoFileSource:
 
     @property
     def finished(self) -> bool:
-        """沒有更多影格了（播完且不循環、或到達 max_frames）。"""
+        """No more frames (finished without looping, or max_frames reached)."""
         return self._finished
 
     # ---- FrameSource ----
@@ -214,11 +214,11 @@ class VideoFileSource:
             self._thread.start()
 
     def read(self, timeout_s: float = 0.1) -> Frame | None:
-        """即時模式：比上次新的最新一張（逾時 None）。快速模式：下一張（播完 None）。已 stop() 回傳 None。"""
+        """Real-time mode: newest frame newer than the last one (None on timeout). Fast mode: next frame (None at the end). Returns None after stop()."""
         if self._reader is None:
             if self._stopped:
                 return None
-            raise RuntimeError("VideoFileSource 尚未 start()")
+            raise RuntimeError("VideoFileSource has not been start()ed")
         if self.fast:
             item = self._next_item()
             if item is None:
@@ -249,7 +249,7 @@ class VideoFileSource:
         self.stop()
 
     def __iter__(self) -> Iterator[Frame]:
-        """逐張讀到結束（未 start 會自動 start）。"""
+        """Read frame by frame until the end (starts automatically if not started)."""
         if self._reader is None:
             self.start()
         while True:
@@ -259,7 +259,7 @@ class VideoFileSource:
             elif self._finished or self._stopped:
                 return
 
-    # ---- 內部 ----
+    # ---- internals ----
 
     def _make_reader(self) -> _CaptureReader | _ImageReader:
         p = self.path
@@ -267,7 +267,7 @@ class VideoFileSource:
             self._source_tag = "images"
             return _ImageReader(list_image_files(p), self.fps_override, self.start_frame)
         if not p.exists():
-            raise FileNotFoundError(f"找不到影片或資料夾：{p}")
+            raise FileNotFoundError(f"Video or folder not found: {p}")
         if p.suffix.lower() in IMAGE_EXTENSIONS:
             self._source_tag = "images"
             return _ImageReader([p], self.fps_override, self.start_frame)
@@ -275,7 +275,7 @@ class VideoFileSource:
         return _CaptureReader(p, self.fps_override, self.start_frame)
 
     def _next_item(self) -> tuple[np.ndarray, float, int] | None:
-        """下一張 (影像, 影片時間軸秒, 檔內索引)；處理循環與 max_frames。"""
+        """Next (image, video timeline seconds, index within the file); handles looping and max_frames."""
         reader = self._reader
         if reader is None:
             return None
@@ -285,7 +285,7 @@ class VideoFileSource:
         if item is None:
             if not self.loop or self._delivered == 0:
                 return None
-            # 循環：下一輪的時間軸接在上一輪最後一張之後一格
+            # looping: the next round's timeline starts one frame after the last frame of the previous round
             self._media_offset = self._last_media_t + 1.0 / reader.fps
             self._first_pts = None
             reader.rewind()
@@ -325,7 +325,7 @@ class VideoFileSource:
                 if delay > 0 and self._stop.wait(delay):
                     break
                 self._slot.publish(self._make_frame(img, media_t, idx, wall_ns=time.monotonic_ns()))
-        except BaseException as e:  # noqa: BLE001 — 交給 read() 丟出
+        except BaseException as e:  # noqa: BLE001 — raised from read()
             error = e
         finally:
             if not self._stop.is_set():

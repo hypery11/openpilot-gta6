@@ -1,12 +1,12 @@
-"""共用的針孔相機模型：內參（由水平 FOV 與解析度推得）、外參（高度、俯角、位置），
-以及影像 ↔ 地面（z = 0 平面）的雙向投影。
+"""Shared pinhole camera model: intrinsics (from horizontal FOV and resolution), extrinsics (height, pitch, position),
+and projection both ways between image and ground (the z = 0 plane).
 
-座標慣例（見 docs/ARCHITECTURE.md）：
-- 自車座標：x 向前、y 向左、z 向上（公尺），原點在自車中心的地面投影。
-- 相機座標（OpenCV 慣例）：X 向右、Y 向下、Z 沿光軸向前。
-- 影像座標：u 向右、v 向下（像素）。
+Coordinate conventions (see docs/ARCHITECTURE.md):
+- Ego coordinates: x forward, y left, z up (meters), origin at the ground projection of the ego center.
+- Camera coordinates (OpenCV convention): X right, Y down, Z forward along the optical axis.
+- Image coordinates: u right, v down (pixels).
 
-預設值對應模擬器的追尾鏡頭：車後 6.0 m、離地 2.2 m、俯角 8°、水平 FOV 70°。
+Defaults match the simulator's chase camera: 6.0 m behind the car, 2.2 m above ground, 8° pitch down, 70° horizontal FOV.
 """
 
 from __future__ import annotations
@@ -20,25 +20,25 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CameraModel:
-    """針孔相機。所有衍生矩陣在建構時算好；要改參數請用 `replace()`。"""
+    """Pinhole camera. All derived matrices are computed at construction; use `replace()` to change parameters."""
 
     width: int = 1280
     height: int = 720
     hfov_deg: float = 70.0
-    cam_height_m: float = 2.2  # 相機離地高度
-    pitch_deg: float = 8.0  # 俯角，向下為正
-    x_m: float = -6.0  # 相機在自車座標的位置（負 = 車後）
+    cam_height_m: float = 2.2  # camera height above ground
+    pitch_deg: float = 8.0  # pitch, positive down
+    x_m: float = -6.0  # camera position in ego coordinates (negative = behind the car)
     y_m: float = 0.0
-    yaw_deg: float = 0.0  # 相機相對車頭的偏航（左正）；追尾鏡頭隨轉向擺動時可即時更新
-    cx: float | None = None  # 主點；None = 影像中心
+    yaw_deg: float = 0.0  # camera yaw relative to the car heading (left positive); can be updated live as the chase camera swings with steering
+    cx: float | None = None  # principal point; None = image center
     cy: float | None = None
 
-    # 衍生量（不參與比較）
+    # Derived values (excluded from comparison)
     fx: float = field(init=False, repr=False, compare=False)
     fy: float = field(init=False, repr=False, compare=False)
     K: np.ndarray = field(init=False, repr=False, compare=False)
-    R: np.ndarray = field(init=False, repr=False, compare=False)  # 自車 → 相機 旋轉（列 = 相機軸在自車座標的方向）
-    C: np.ndarray = field(init=False, repr=False, compare=False)  # 相機中心（自車座標）
+    R: np.ndarray = field(init=False, repr=False, compare=False)  # ego -> camera rotation (rows = camera axes in ego coordinates)
+    C: np.ndarray = field(init=False, repr=False, compare=False)  # camera center (ego coordinates)
 
     def __post_init__(self) -> None:
         fx = (self.width / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
@@ -56,23 +56,23 @@ class CameraModel:
         object.__setattr__(self, "_cx", cx)
         object.__setattr__(self, "_cy", cy)
 
-    # ------------------------------------------------------------ 建構輔助
+    # ------------------------------------------------------------ construction helpers
     @classmethod
     def sim_chase(cls, width: int = 1280, height: int = 720) -> "CameraModel":
-        """模擬器追尾鏡頭（ARCHITECTURE.md）。"""
+        """Simulator chase camera (ARCHITECTURE.md)."""
         return cls(width=width, height=height, hfov_deg=70.0, cam_height_m=2.2, pitch_deg=8.0, x_m=-6.0)
 
     @classmethod
     def sim_hood(cls, width: int = 1280, height: int = 720) -> "CameraModel":
-        """模擬器引擎蓋鏡頭（選用）：離地 1.2 m、車頭位置、俯角 0°、水平 FOV 60°。
-        這個視角看不到自車，請搭配 EgoCarBox(enabled=False)。"""
+        """Simulator hood camera (optional): 1.2 m above ground, at the front of the car, 0° pitch, 60° horizontal FOV.
+        This view can't see the ego car; pair it with EgoCarBox(enabled=False)."""
         return cls(width=width, height=height, hfov_deg=60.0, cam_height_m=1.2, pitch_deg=0.0, x_m=2.3)
 
     def replace(self, **kw: Any) -> "CameraModel":
         return replace(self, **kw)
 
     def scaled(self, width: int, height: int) -> "CameraModel":
-        """同一支相機、縮放後的影像（FOV 不變，主點等比例縮放）。"""
+        """Same camera, scaled image (FOV unchanged, principal point scaled proportionally)."""
         sx, sy = width / self.width, height / self.height
         cx = None if self.cx is None else self.cx * sx
         cy = None if self.cy is None else self.cy * sy
@@ -87,7 +87,7 @@ class CameraModel:
         names = {f.name for f in fields(cls) if f.init}
         return cls(**{k: v for k, v in d.items() if k in names})
 
-    # ------------------------------------------------------------ 基本量
+    # ------------------------------------------------------------ basic quantities
     @property
     def principal(self) -> tuple[float, float]:
         return self._cx, self._cy  # type: ignore[attr-defined]
@@ -97,23 +97,23 @@ class CameraModel:
         return math.degrees(2.0 * math.atan((self.height / 2.0) / self.fy))
 
     def horizon_v(self) -> float:
-        """地平線所在的影像列（無側傾時為水平線）。"""
+        """Image row of the horizon (a horizontal line when there is no roll)."""
         return self.principal[1] - self.fy * math.tan(math.radians(self.pitch_deg))
 
     @staticmethod
     def pitch_from_horizon(v_horizon: float, height: int, hfov_deg: float, width: int) -> float:
-        """校正用：由畫面上量到的地平線列反推俯角（度，向下為正）。"""
+        """For calibration: derive pitch (degrees, positive down) from the horizon row measured on screen."""
         fy = (width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
         return math.degrees(math.atan((height / 2.0 - v_horizon) / fy))
 
-    # ------------------------------------------------------------ 投影
+    # ------------------------------------------------------------ projection
     def ego_to_cam(self, pts: np.ndarray) -> np.ndarray:
-        """(N, 3) 自車座標 → (N, 3) 相機座標。"""
+        """(N, 3) ego coordinates -> (N, 3) camera coordinates."""
         p = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
         return (p - self.C) @ self.R.T
 
     def project(self, pts: np.ndarray, z_min: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
-        """(N, 3) 自車座標 → (N, 2) 像素 uv 與 valid（在相機前方）。"""
+        """(N, 3) ego coordinates -> (N, 2) pixel uv and valid (in front of the camera)."""
         pc = self.ego_to_cam(pts)
         z = pc[:, 2]
         valid = z > z_min
@@ -123,19 +123,19 @@ class CameraModel:
         return uv, valid
 
     def ground_to_image(self, xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(N, 2) 地面點（自車座標，z = 0）→ (N, 2) 像素與 valid。"""
+        """(N, 2) ground points (ego coordinates, z = 0) -> (N, 2) pixels and valid."""
         p = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
         return self.project(np.concatenate([p, np.zeros((len(p), 1))], axis=1))
 
     def pixel_rays(self, uv: np.ndarray) -> np.ndarray:
-        """(N, 2) 像素 → (N, 3) 自車座標中的射線方向（未正規化）。"""
+        """(N, 2) pixels -> (N, 3) ray directions in ego coordinates (not normalized)."""
         q = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
         cx, cy = self.principal
         rc = np.stack([(q[:, 0] - cx) / self.fx, (q[:, 1] - cy) / self.fy, np.ones(len(q))], axis=1)
         return rc @ self.R
 
     def image_to_ground(self, uv: np.ndarray, max_range_m: float = 500.0) -> tuple[np.ndarray, np.ndarray]:
-        """(N, 2) 像素 → (N, 2) 地面點（自車座標）與 valid（射線朝下且在 max_range 內）。"""
+        """(N, 2) pixels -> (N, 2) ground points (ego coordinates) and valid (ray points down and is within max_range)."""
         rays = self.pixel_rays(uv)
         rz = rays[:, 2]
         valid = rz < -1e-9
@@ -146,15 +146,15 @@ class CameraModel:
         return pts, valid
 
     def ground_maps(self, max_range_m: float = 1e4) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """每個像素對應的地面座標 (gx, gy)（float32，自車座標）與 valid（射線朝下）。合成畫面與 IPM 用。"""
+        """Ground coordinates (gx, gy) for every pixel (float32, ego coordinates) and valid (ray points down). Used for synthetic images and IPM."""
         us, vs = np.meshgrid(np.arange(self.width, dtype=np.float64), np.arange(self.height, dtype=np.float64))
         g, ok = self.image_to_ground(np.stack([us.ravel(), vs.ravel()], axis=1), max_range_m=max_range_m)
         shp = (self.height, self.width)
         return g[:, 0].reshape(shp).astype(np.float32), g[:, 1].reshape(shp).astype(np.float32), ok.reshape(shp)
 
-    # ------------------------------------------------------------ 單應性
+    # ------------------------------------------------------------ homography
     def H_ground_to_image(self) -> np.ndarray:
-        """3×3 單應性：地面 (x, y, 1) → 影像齊次座標。"""
+        """3x3 homography: ground (x, y, 1) -> homogeneous image coordinates."""
         t = -self.R @ self.C
         M = np.stack([self.R[:, 0], self.R[:, 1], t], axis=1)
         return self.K @ M
@@ -163,13 +163,13 @@ class CameraModel:
         return np.linalg.inv(self.H_ground_to_image())
 
     def bev(self, x_range: tuple[float, float], y_range: tuple[float, float], res_x: float, res_y: float) -> "BEVGrid":
-        """鳥瞰格網（逆透視映射）。x_range = (近, 遠)、y_range = (右, 左)，單位公尺。"""
+        """Bird's-eye grid (inverse perspective mapping). x_range = (near, far), y_range = (right, left), in meters."""
         return BEVGrid(self, x_range, y_range, res_x, res_y)
 
 
 @dataclass
 class BEVGrid:
-    """鳥瞰圖：列 0 = 最遠（x_max），往下 x 變小；行 0 = 最左（y_max），往右 y 變小。"""
+    """Bird's-eye view: row 0 = farthest (x_max), x decreases downward; column 0 = leftmost (y_max), y decreases to the right."""
 
     cam: CameraModel
     x_range: tuple[float, float]
@@ -182,7 +182,7 @@ class BEVGrid:
         self.y_min, self.y_max = float(self.y_range[0]), float(self.y_range[1])
         self.rows = int(round((self.x_max - self.x_min) / self.res_x))
         self.cols = int(round((self.y_max - self.y_min) / self.res_y))
-        # BEV 像素 (c, r, 1) → 地面 (x, y, 1)：以像素中心為準
+        # BEV pixel (c, r, 1) -> ground (x, y, 1), using pixel centers
         A = np.array(
             [
                 [0.0, -self.res_x, self.x_max - 0.5 * self.res_x],
@@ -207,13 +207,13 @@ class BEVGrid:
         )
 
     def valid_mask(self, image_valid: np.ndarray | None = None) -> np.ndarray:
-        """BEV 中「看得到地面」的像素：在地平線下、落在畫面內，且（可選）影像遮罩為真。"""
+        """BEV pixels where "ground is visible": below the horizon, inside the picture, and (optionally) where the image mask is true."""
         import cv2
 
         h, w = self.cam.height, self.cam.width
         src = np.full((h, w), 255, np.uint8) if image_valid is None else (image_valid > 0).astype(np.uint8) * 255
         m = self.warp(src, interp=cv2.INTER_NEAREST, border_value=0)
-        # 地平線以上（或太接近地平線）的格點沒有意義
+        # Grid points above (or too close to) the horizon are meaningless
         xs = self.x_of_row(np.arange(self.rows))
         ys = self.y_of_col(np.arange(self.cols))
         gx, gy = np.meshgrid(xs, ys, indexing="ij")
@@ -234,24 +234,24 @@ class BEVGrid:
         return (self.y_max - np.asarray(y, dtype=np.float64)) / self.res_y - 0.5
 
 
-# ---------------------------------------------------------------- 自車遮罩
+# ---------------------------------------------------------------- ego mask
 @dataclass
 class EgoCarBox:
-    """自車外形：全長的車身（到引擎蓋高度）＋較短的車廂（到車頂高度）兩個長方體。
+    """Ego car shape: two boxes, the full-length body (up to hood height) + a shorter cabin (up to roof height).
 
-    追尾鏡頭裡自車擋住畫面下方中央；車頭比車頂低，用單一長方體會把前方 20–40 m 的路面也遮掉。
+    In the chase camera the ego car blocks the bottom center of the picture; the front is lower than the roof, so a single box would also hide the road 20-40 m ahead.
     """
 
-    # 預設值對應模擬器的自車（opgta6/sim：長 4.6、寬 1.9、高 1.45 m）；GTA6 的車依實際畫面調整
+    # Defaults match the simulator's ego car (opgta6/sim: length 4.6, width 1.9, height 1.45 m); adjust for GTA6 cars from the real picture
     length_m: float = 4.6
     width_m: float = 1.9
-    height_m: float = 1.45  # 車頂高度
-    hood_height_m: float = 0.95  # 車身（引擎蓋、行李箱）高度
-    cabin_rear_m: float = -1.45  # 車廂後緣（相對車身中心）
-    cabin_front_m: float = 1.05  # 車廂前緣（擋風玻璃頂端）
-    center_x_m: float = 0.0  # 車身中心在自車座標的 x
-    margin_m: float = 0.15  # 每邊外擴
-    enabled: bool = True  # 引擎蓋／第一人稱視角設 False（不遮自車）
+    height_m: float = 1.45  # roof height
+    hood_height_m: float = 0.95  # body (hood, trunk) height
+    cabin_rear_m: float = -1.45  # cabin rear edge (relative to body center)
+    cabin_front_m: float = 1.05  # cabin front edge (top of the windshield)
+    center_x_m: float = 0.0  # body center x in ego coordinates
+    margin_m: float = 0.15  # outward margin on each side
+    enabled: bool = True  # False for hood / first-person views (ego car not masked)
 
     def to_dict(self) -> dict[str, float]:
         return asdict(self)
@@ -262,7 +262,7 @@ def project_box_polygon(
     x0: float, x1: float, y0: float, y1: float, z0: float, z1: float,
     z_near: float = 0.1,
 ) -> np.ndarray | None:
-    """把自車座標中的長方體投影成影像上的凸包（先以 Z = z_near 平面裁切）。"""
+    """Project a box in ego coordinates to its convex hull in the image (clipped at the Z = z_near plane first)."""
     import cv2
 
     corners = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], dtype=np.float64)
@@ -285,7 +285,7 @@ def project_box_polygon(
 
 
 def ego_car_polygons(cam: CameraModel, car: EgoCarBox | None = None) -> list[np.ndarray]:
-    """自車在影像上的多邊形（車身、車廂各一個，像素 float32）；看不到的部分省略。"""
+    """Ego car polygons in the image (one for the body, one for the cabin, float32 pixels); invisible parts omitted."""
     car = car or EgoCarBox()
     if not car.enabled:
         return []
@@ -303,7 +303,7 @@ def ego_car_polygons(cam: CameraModel, car: EgoCarBox | None = None) -> list[np.
 
 
 def ego_car_polygon(cam: CameraModel, car: EgoCarBox | None = None) -> np.ndarray | None:
-    """自車輪廓的凸包（像素，float32）；看不到自車時回傳 None。遮罩請用 ego_car_polygons（較貼合）。"""
+    """Convex hull of the ego car outline (pixels, float32); None when the ego car isn't visible. For masks use ego_car_polygons (tighter fit)."""
     import cv2
 
     polys = ego_car_polygons(cam, car)
@@ -313,7 +313,7 @@ def ego_car_polygon(cam: CameraModel, car: EgoCarBox | None = None) -> np.ndarra
 
 
 def polygon_mask(height: int, width: int, polygons: list[np.ndarray], value: int = 255) -> np.ndarray:
-    """多個多邊形（像素座標）→ uint8 遮罩。"""
+    """Several polygons (pixel coordinates) -> uint8 mask."""
     import cv2
 
     m = np.zeros((height, width), np.uint8)
@@ -325,7 +325,7 @@ def polygon_mask(height: int, width: int, polygons: list[np.ndarray], value: int
 
 
 def rect_norm_to_px(rect: tuple[float, float, float, float], width: int, height: int) -> tuple[int, int, int, int]:
-    """正規化矩形 (x0, y0, x1, y1) → 像素 (x0, y0, x1, y1)，已裁到畫面內且至少 1 像素。"""
+    """Normalized rectangle (x0, y0, x1, y1) -> pixels (x0, y0, x1, y1), clipped to the picture and at least 1 pixel."""
     x0 = int(round(min(rect[0], rect[2]) * width))
     x1 = int(round(max(rect[0], rect[2]) * width))
     y0 = int(round(min(rect[1], rect[3]) * height))
@@ -341,7 +341,7 @@ def exclusion_mask(
     hud_rects_norm: list[tuple[float, float, float, float]] | None = None,
     extra_polys_norm: list[list[tuple[float, float]]] | None = None,
 ) -> np.ndarray:
-    """有效像素遮罩（255 = 可用）：扣掉自車、HUD 矩形與自訂多邊形。"""
+    """Valid-pixel mask (255 = usable): excludes the ego car, HUD rectangles and custom polygons."""
     h, w = cam.height, cam.width
     bad: list[np.ndarray] = []
     if car is not None:

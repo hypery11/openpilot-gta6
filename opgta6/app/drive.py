@@ -1,13 +1,13 @@
-"""openpilot-gta6 主程式：影像 → 感知（20 Hz）→ Plan → 控制執行緒（60 Hz）→ rpbridge → PS5。
+"""openpilot-gta6 main program: video -> perception (20 Hz) -> Plan -> control thread (60 Hz) -> rpbridge -> PS5.
 
-  uv run python -m opgta6.app.drive                       # Remote Play 版（rpbridge 要先跑）
-  uv run python -m opgta6.app.drive --source sim          # 模擬器（先跑 uv run python -m opgta6.sim）
-  uv run python -m opgta6.app.drive --source camera       # 鏡頭版（rpbridge --no-video 負責控制）
-  uv run python -m opgta6.app.drive --source video --video logs/xxx/frames.mkv   # 離線看感知
-按鍵（影像視窗）：
-  空白鍵 啟用／解除自動駕駛      X 緊急停止（解除＋1 秒 ESTOP）     Q/Esc 離開
-  R 開始／停止錄影                 +/- 巡航速度 ±5 km/h               L 切換橫向來源
-  O openpilot 影子模式／掌舵       V 鏡頭模式切換畫面（原始／校正）    D 視窗全黑（鏡頭模式防反光）
+  uv run python -m opgta6.app.drive                       # Remote Play (start rpbridge first)
+  uv run python -m opgta6.app.drive --source sim          # simulator (start uv run python -m opgta6.sim first)
+  uv run python -m opgta6.app.drive --source camera       # camera (rpbridge --no-video handles control)
+  uv run python -m opgta6.app.drive --source video --video logs/xxx/frames.mkv   # offline perception review
+Keys (video window):
+  Space  engage/disengage autopilot   X  emergency stop (disengage + 1 s ESTOP)   Q/Esc  quit
+  R      start/stop recording         +/-  cruise speed +/-5 km/h                 L  cycle lateral source
+  O      openpilot shadow/steering    V  camera mode: switch view (raw/rectified)  D  black window (camera mode, anti-glare)
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ LATERAL_SOURCES = ["auto", "openpilot", "lanes", "minimap"]
 
 
 def parse_overrides(items: list[str]) -> dict:
-    """--set lateral.t_lookahead_s=1.0 → {"lateral": {"t_lookahead_s": 1.0}}（值用 TOML 語法解析）。"""
+    """--set lateral.t_lookahead_s=1.0 -> {"lateral": {"t_lookahead_s": 1.0}} (values parsed as TOML)."""
     out: dict = {}
     for it in items:
         key, _, val = it.partition("=")
@@ -51,9 +51,9 @@ def parse_overrides(items: list[str]) -> dict:
 
 
 class CameraPipeline:
-    """鏡頭版：原始鏡頭影格 → ScreenRectifier（ArUco）→ 校正後的「螢幕」影格。
+    """Camera mode: raw camera frame -> ScreenRectifier (ArUco) -> rectified "screen" frame.
 
-    校正檔（configs/screen_calib.json）用 tools/camera_preview.py 產生；沒有校正檔時會即時找標記並自動鎖定。
+    The calibration file (configs/screen_calib.json) comes from tools/camera_preview.py; without one, markers are searched live and locked automatically.
     """
 
     def __init__(self, cfg: AppConfig) -> None:
@@ -66,10 +66,10 @@ class CameraPipeline:
         p = resolve(sc.rectify_config)
         if p.exists():
             rect = ScreenRectifier.load(p)
-            print(f"[camera] 載入螢幕校正 {p}")
+            print(f"[camera] loaded screen calibration {p}")
         else:
             rect = ScreenRectifier()
-            print(f"[camera] 沒有 {p}：即時偵測 ArUco 標記（建議先用 tools/camera_preview.py 校正並按 s 存檔）")
+            print(f"[camera] no {p}: detecting ArUco markers live (better: calibrate with tools/camera_preview.py first and press s to save)")
         self.src = RectifiedSource(cam, rect)
         self.rect = rect
         self.name = "camera"
@@ -85,7 +85,7 @@ class CameraPipeline:
         return self.src.read(timeout_s)
 
     def setup_view(self) -> np.ndarray | None:
-        """還沒鎖定時給 UI 看的畫面：原始鏡頭＋標記偵測狀態。"""
+        """View for the UI before locking: raw camera + marker detection status."""
         if self.src.last_raw is None:
             return None
         return self.rect.draw(self.src.last_raw.bgr().copy(), self.src.last_result)
@@ -104,20 +104,20 @@ def build_source(cfg: AppConfig):
         from ..sources.video import VideoFileSource
 
         return VideoFileSource(str(resolve(cfg.source.video)), loop=cfg.source.video_loop)
-    raise ValueError(f"未知影像來源 {kind}")
+    raise ValueError(f"unknown video source {kind}")
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", action="append", default=None,
-                    help="疊在 default.toml 上的設定檔，可重複、依序疊加（例：--config configs/local.toml --config configs/gta6_highway.toml）")
+                    help="config file layered on default.toml; repeatable, applied in order (e.g. --config configs/local.toml --config configs/gta6_highway.toml)")
     ap.add_argument("--source", choices=["remoteplay", "sim", "camera", "video"])
-    ap.add_argument("--video", help="--source video 時的影片路徑")
-    ap.add_argument("--record", action="store_true", help="一開始就錄影")
+    ap.add_argument("--video", help="video path for --source video")
+    ap.add_argument("--record", action="store_true", help="start recording immediately")
     ap.add_argument("--no-window", action="store_true")
     ap.add_argument("--web-port", type=int)
-    ap.add_argument("--auto-engage", action="store_true", help="感知與 bridge 就緒後自動啟用（模擬器測試用，實機請勿使用）")
-    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="覆寫設定，例：--set lateral.t_lookahead_s=1.0")
+    ap.add_argument("--auto-engage", action="store_true", help="engage automatically once perception and bridge are ready (for simulator tests; do not use on the real game)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a setting, e.g. --set lateral.t_lookahead_s=1.0")
     args = ap.parse_args(argv)
 
     ov = parse_overrides(args.set)
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> None:
 
     def start_recording() -> Recorder:
         r = Recorder(resolve(cfg.record.dir), cfg.record.fourcc, cfg.record.video)
-        print(f"[record] 錄影到 {r.dir}")
+        print(f"[record] recording to {r.dir}")
         return r
 
     if args.record:
@@ -153,9 +153,9 @@ def main(argv: list[str] | None = None) -> None:
     if cfg.ui.web_port:
         try:
             web = MjpegServer(cfg.ui.web_port, cfg.ui.web_fps).start()
-            print(f"[ui] 即時畫面：http://<這台 Mac 的 IP>:{cfg.ui.web_port}/")
+            print(f"[ui] live view: http://<this Mac's IP>:{cfg.ui.web_port}/")
         except OSError as e:
-            print(f"[ui] 無法開啟網頁伺服器（port {cfg.ui.web_port}）：{e}")
+            print(f"[ui] cannot start web server (port {cfg.ui.web_port}): {e}")
 
     period = 1.0 / cfg.perception.rate_hz
     next_t = time.monotonic()
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
     win = "openpilot-gta6"
     try:
         while True:
-            # 以 rate_hz 節拍取「最新」影格（openpilot 模型要求穩定 20 Hz）
+            # Take the "latest" frame on a rate_hz beat (the openpilot model needs a steady 20 Hz)
             now = time.monotonic()
             if now < next_t:
                 time.sleep(next_t - now)
@@ -190,26 +190,26 @@ def main(argv: list[str] | None = None) -> None:
                 continue
             plan: Plan = perception.process(frame, ctl.status)
             ctl.set_plan(plan)
-            if time.monotonic() - last_print > 2.0:  # 有視窗時也印（方便遠端監看）
+            if time.monotonic() - last_print > 2.0:  # print even with a window (handy for remote monitoring)
                 last_print = time.monotonic()
                 st = ctl.status
                 print(f"[status] {st.state.value:13s} src={plan.debug.get('lat_source', 'none'):9s} "
                       f"v_est={'--' if st.v_est is None else f'{st.v_est:5.2f}'} v_tgt={st.v_target:5.2f}({st.limiter}) "
                       f"steer={st.steer:+.3f} thr={st.throttle:.2f} brk={st.brake:.2f} k={st.k_cmd * 1e3:+.2f}e-3 "
                       f"age={st.frame_age_ms:.0f}ms {perception.hud_lines(plan)[0]}", flush=True)
-            # 自動啟用模式：感知一直無效（GTA 閒置電影視角會藏起 HUD → 看不到小地圖 → 無法啟用 → 不送輸入 → 永遠出不來）
+            # Auto-engage mode: perception stays invalid (GTA's idle cinematic camera hides the HUD -> no minimap -> can't engage -> no input sent -> never leaves it)
             if plan.debug.get("on_foot"):
-                t_invalid0 = None  # 玩家不在車上：不喚醒、不啟用（HUD 會顯示 Not in a vehicle）
+                t_invalid0 = None  # player not in a vehicle: don't wake, don't engage (HUD shows Not in a vehicle)
             elif plan.debug.get("cinematic") and args.auto_engage and time.monotonic() - last_wake > 3.0:
                 last_wake = time.monotonic()
-                ctl.wake(0.25)  # 電影視角：輕推左搖桿跳出來（不按按鈕）
+                ctl.wake(0.25)  # cinematic camera: nudge the left stick to exit (no buttons)
             elif args.auto_engage and cfg.idle_wake_s > 0 and ctl.status.state.value == "disabled" and not plan.valid:
                 if t_invalid0 is None:
                     t_invalid0 = time.monotonic()
                 elif time.monotonic() - t_invalid0 > cfg.idle_wake_s and time.monotonic() - last_wake > cfg.idle_wake_s:
                     last_wake = time.monotonic()
                     ctl.wake(0.25)
-                    print("[wake] 感知持續無效（遊戲可能在閒置電影視角）→ 輕推左搖桿", flush=True)
+                    print("[wake] perception still invalid (game may be in idle cinematic camera) -> nudging left stick", flush=True)
             else:
                 t_invalid0 = None
             if args.auto_engage and not plan.debug.get("on_foot") and ctl.status.state.value == "disabled" \
@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> None:
             if recorder is not None:
                 recorder.log_frame(frame.bgr(), frame.seq, frame.t_capture_ns)
                 recorder.log_plan(perception.summary(plan))
-            # 畫面
+            # Display
             if view_camera and isinstance(source, CameraPipeline) and source.last_raw is not None:
                 view = perception.draw_on_camera(source.last_raw.bgr().copy(), plan, source.rect)
             else:
@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> None:
                     else:
                         ctl.logger = None
                         recorder.close()
-                        print(f"[record] 已存到 {recorder.dir}（丟棄 {recorder.dropped} 筆）")
+                        print(f"[record] saved to {recorder.dir} ({recorder.dropped} dropped)")
                         recorder = None
                 elif act == "view":
                     view_camera = not view_camera
@@ -253,7 +253,7 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        # 收尾時忽略重複的 Ctrl-C／SIGINT（uv run 轉送＋程序群組會各送一次）：第二個中斷會打斷錄影收尾，mp4 就沒有索引
+        # During shutdown ignore repeated Ctrl-C/SIGINT (uv run forwarding + the process group each send one): a second interrupt would cut off recording finalization and the mp4 would have no index
         import signal as _signal
 
         _signal.signal(_signal.SIGINT, _signal.SIG_IGN)
@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> None:
         source.stop()
         if recorder is not None:
             recorder.close()
-            print(f"[record] 已存到 {recorder.dir}")
+            print(f"[record] saved to {recorder.dir}")
         if web is not None:
             web.stop()
         cv2.destroyAllWindows()
@@ -282,18 +282,18 @@ def _handle_key(key: int, ctl: ControlLoop, cfg: AppConfig, perception: Percepti
         return "record"
     elif key in (ord("+"), ord("=")):
         cfg.longitudinal.v_cruise = min(cfg.longitudinal.v_max, cfg.longitudinal.v_cruise + 5 / 3.6)
-        print(f"巡航 {cfg.longitudinal.v_cruise * 3.6:.0f} km/h")
+        print(f"cruise {cfg.longitudinal.v_cruise * 3.6:.0f} km/h")
     elif key == ord("-"):
         cfg.longitudinal.v_cruise = max(5 / 3.6, cfg.longitudinal.v_cruise - 5 / 3.6)
-        print(f"巡航 {cfg.longitudinal.v_cruise * 3.6:.0f} km/h")
+        print(f"cruise {cfg.longitudinal.v_cruise * 3.6:.0f} km/h")
     elif key == ord("l"):
         i = LATERAL_SOURCES.index(cfg.perception.lateral_source) if cfg.perception.lateral_source in LATERAL_SOURCES else 0
         cfg.perception.lateral_source = LATERAL_SOURCES[(i + 1) % len(LATERAL_SOURCES)]
-        print(f"橫向來源：{cfg.perception.lateral_source}")
+        print(f"lateral source: {cfg.perception.lateral_source}")
     elif key == ord("o"):
         cfg.perception.openpilot_shadow = not cfg.perception.openpilot_shadow
-        ctl.use_model_curvature = False  # 曲率直通只在確認後手動開；預設走路徑＋pure pursuit
-        print(f"openpilot {'影子模式' if cfg.perception.openpilot_shadow else '掌舵'}")
+        ctl.use_model_curvature = False  # curvature passthrough only turned on manually after verification; default is path + pure pursuit
+        print(f"openpilot {'shadow mode' if cfg.perception.openpilot_shadow else 'steering'}")
     elif key == ord("v"):
         return "view"
     elif key == ord("d"):

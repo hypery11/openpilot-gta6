@@ -1,4 +1,4 @@
-"""鏡頭版工具的測試：make_markers、calibrate_camera、camera_preview（headless）、camera_caps.swift。"""
+"""Tests for the camera-version tools: make_markers, calibrate_camera, camera_preview (headless), camera_caps.swift."""
 
 from __future__ import annotations
 
@@ -52,16 +52,16 @@ def test_make_markers_single_page(tmp_path: Path) -> None:
     pdf, png = tmp_path / "markers_a4.pdf", tmp_path / "markers_a4_p1.png"
     assert pdf.exists() and png.exists() and not (tmp_path / "markers_a4_p2.png").exists()
     raw = png.read_bytes()
-    assert raw[33 + 4:33 + 8] == b"pHYs"  # 300 dpi = 11811 px/m，緊接在 IHDR 後
+    assert raw[33 + 4:33 + 8] == b"pHYs"  # 300 dpi = 11811 px/m, right after IHDR
     assert int.from_bytes(raw[33 + 8:33 + 12], "big") == round(300 / 0.0254)
     img = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
-    assert img.shape == (3508, 2480)  # A4 直式 @ 300 dpi
+    assert img.shape == (3508, 2480)  # A4 portrait @ 300 dpi
     found = _detect(img)
     assert set(found) == {0, 1, 2, 3}
     for c in found.values():
         side_mm = np.linalg.norm(c[1] - c[0]) / 300 * 25.4
         assert abs(side_mm - 60.0) < 0.3
-    # TL、TR 在上排，BR、BL 在下排；標記要「正」的（ArUco 角點 0 在左上）
+    # TL, TR on the top row, BR, BL on the bottom row; markers must be upright (ArUco corner 0 at top left)
     assert found[0][:, 1].mean() < found[2][:, 1].mean() and found[0][:, 0].mean() < found[1][:, 0].mean()
     for c in found.values():
         assert c[0, 0] < c[1, 0] and c[0, 1] < c[3, 1]
@@ -69,14 +69,14 @@ def test_make_markers_single_page(tmp_path: Path) -> None:
     assert data.startswith(b"%PDF-1.4") and data.rstrip().endswith(b"%%EOF")
     assert re.search(rb"/MediaBox \[0 0 595\.27\d+ 841\.88\d+\]", data)
     assert b"/Count 1" in data and b"/Width 2480 /Height 3508" in data
-    assert "offset" in r.stdout or "偏移" in r.stdout
+    assert "offset" in r.stdout
 
 
 def test_make_markers_large_size_uses_two_landscape_pages(tmp_path: Path) -> None:
     r = run_tool("make_markers.py", "--size-mm", "80", "--out-dir", str(tmp_path), "--name", "big")
     assert r.returncode == 0, r.stderr
     pages = [cv2.imread(str(tmp_path / f"big_p{i}.png"), cv2.IMREAD_GRAYSCALE) for i in (1, 2)]
-    assert all(p.shape == (2480, 3508) for p in pages)  # 橫式
+    assert all(p.shape == (2480, 3508) for p in pages)  # landscape
     ids = set(_detect(pages[0])) | set(_detect(pages[1]))
     assert ids == {0, 1, 2, 3}
     assert b"/Count 2" in (tmp_path / "big.pdf").read_bytes()
@@ -93,7 +93,7 @@ DIST_TRUE = np.array([-0.18, 0.05, 0.0008, -0.0006, 0.0])
 
 
 def _render_board_views(out_dir: Path, n: int = 16, size: tuple[int, int] = (1280, 720), seed: int = 0) -> None:
-    """已知 K 與畸變下，各種姿態的 9x6 棋盤格照片。"""
+    """Photos of a 9x6 chessboard in various poses with known K and distortion."""
     rng = np.random.default_rng(seed)
     w, h = size
     cols, rows, sq, S, m = 9, 6, 25.0, 64, 64
@@ -159,7 +159,7 @@ def test_calibrate_camera_make_board(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# camera_preview（不開視窗）
+# camera_preview (no window)
 # ---------------------------------------------------------------------------
 
 
@@ -186,16 +186,16 @@ def test_camera_preview_headless_locks_and_saves(tmp_path: Path) -> None:
     assert err.max() < 2.0, err
     names = sorted(p.name.split("_")[-1] for p in snaps.iterdir())
     assert names == ["annotated.png", "raw.png", "screen.png"]
-    # 第二次執行會讀回校正檔，一開始就是鎖定狀態
+    # the second run reads the calibration file back and starts out locked
     r2 = run_tool("camera_preview.py", "--video", str(video), "--fast", "--headless", "--calib", str(calib),
                   "--frames", "3")
-    assert r2.returncode == 0 and "已鎖定" in r2.stdout and "LOCKED" in r2.stdout
+    assert r2.returncode == 0 and "(locked," in r2.stdout and "LOCKED" in r2.stdout
 
 
 def test_camera_preview_missing_video_fails_cleanly(tmp_path: Path) -> None:
     r = run_tool("camera_preview.py", "--video", str(tmp_path / "nope.mp4"), "--headless", "--no-load",
                  "--calib", str(tmp_path / "c.json"))
-    assert r.returncode == 2 and "找不到" in r.stderr
+    assert r.returncode == 2 and "not found" in r.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -203,13 +203,13 @@ def test_camera_preview_missing_video_fails_cleanly(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(sys.platform != "darwin" or shutil.which("swift") is None, reason="需要 macOS 與 Swift")
+@pytest.mark.skipif(sys.platform != "darwin" or shutil.which("swift") is None, reason="needs macOS and Swift")
 def test_camera_caps_swift_runs() -> None:
     r = subprocess.run(["swift", str(TOOLS / "camera_caps.swift")], cwd=ROOT, capture_output=True, text=True,
                        timeout=300)
     assert r.returncode == 0, r.stderr
-    assert "相機權限" in r.stdout and "系統視訊效果" in r.stdout
-    assert "OpenCV 索引 0" in r.stdout or "沒有找到任何影像擷取裝置" in r.stdout
+    assert "camera permission" in r.stdout and "system video effects" in r.stdout
+    assert "OpenCV index 0" in r.stdout or "no video capture devices found" in r.stdout
     bad = subprocess.run(["swift", str(TOOLS / "camera_caps.swift"), "--bogus"], cwd=ROOT, capture_output=True,
                          text=True, timeout=300)
     assert bad.returncode == 2

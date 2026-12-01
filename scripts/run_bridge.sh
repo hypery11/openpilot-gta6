@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 持續執行 rpbridge：串流斷線（PS5 結束遙控遊玩、暫時被佔用、進入休眠…）就自動重連；
-# --wake 會先把待機中的 PS5 叫醒。bridge 內建保持喚醒（--keepalive-s，預設 180 s 沒輸入就輕推左搖桿）。
+# Keep rpbridge running: reconnect automatically when the stream drops (PS5 ended Remote Play, temporarily in use, went to sleep…);
+# --wake first wakes a PS5 in standby. The bridge has a built-in keep-awake (--keepalive-s: by default nudges the left stick after 180 s without input).
 #
-# 用法：scripts/run_bridge.sh [rpbridge run 的額外參數…]
-#   OPGTA6_ALLOW_BUTTONS=0x48ff  自動駕駛可用的按鈕（預設：△ × ○ □ 十字鍵 R3 觸控板；不含 Options／PS）
-# 停止：Ctrl-C，或 kill 這支腳本的 PID（會先請 rpbridge 正常結束、送出中立狀態）
+# Usage: scripts/run_bridge.sh [extra arguments for rpbridge run…]
+#   OPGTA6_ALLOW_BUTTONS=0x48ff  buttons self-driving may use (default: △ × ○ □ d-pad R3 touchpad; not Options/PS)
+# Stop: Ctrl-C, or kill this script's PID (it first asks rpbridge to exit cleanly and send a neutral state)
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=rpbridge_bin.sh
@@ -21,9 +21,9 @@ stop() {
 	exit 0
 }
 trap stop INT TERM
-# 退避：需要登入密碼（exit 4）要等使用者在主機登入或寫 login_pin → 固定每 60 s 試一次
-# （每次只是一個 session request，不會送密碼；之前每 3 s 一次太密，最多 600 s 又讓使用者登入後要等太久）；
-# 其他錯誤若連線撐不到 30 s 就加倍等待（3 → 6 → … → 60 s），正常串流過一段時間再斷就回到 3 s。
+# Backoff: a login passcode prompt (exit 4) waits for the user to log in on the console or write login_pin -> retry every 60 s
+# (each try is just a session request and sends no passcode; every 3 s was too frequent, and backing off up to 600 s made the user wait too long after logging in);
+# for other errors, if the connection lasted under 30 s, double the wait (3 → 6 → … → 60 s); after streaming normally for a while, a drop goes back to 3 s.
 delay=3
 pin_delay=60
 while true; do

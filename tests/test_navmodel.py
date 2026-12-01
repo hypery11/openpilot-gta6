@@ -1,4 +1,4 @@
-"""opbridge/navmodel.py：GPS 指示 → N16 導航模型的 `navigation` 輸入，以及和 openpilot 補丁 0006 的一致性。"""
+"""opbridge/navmodel.py: GPS instructions -> the `navigation` input of the N16 navigation model, and consistency with openpilot patch 0006."""
 
 import math
 import types
@@ -17,8 +17,8 @@ CASES = [
     (TurnInstr("right", 20.0, "turn"), 10),
     (TurnInstr("left", 300.0, "keep"), 24),
     (TurnInstr("right", 1200.0, "keep"), 23),
-    (TurnInstr("left", 40.0, "other"), 13),  # 左迴轉（3 個字）
-    (TurnInstr("other", 40.0, "turn"), 13),  # 箭頭方向不明（直行、迴轉…）
+    (TurnInstr("left", 40.0, "other"), 13),  # left U-turn (3-character game text)
+    (TurnInstr("other", 40.0, "turn"), 13),  # arrow direction unknown (straight, U-turn…)
     (TurnInstr("other", 40.0, "keep"), 13),
 ]
 
@@ -40,7 +40,7 @@ def test_right_in_20_m():
 
 @pytest.mark.parametrize("instr", [None, TurnInstr("left", None), TurnInstr("right", math.nan)])
 def test_no_instruction_or_unread_distance_is_all_zeros(instr):
-    # 距離 0 的動作 = 「現在就轉」：讀不到距離時寧可不給
+    # a maneuver at distance 0 = "turn now": if the distance can't be read, better to give nothing
     assert valhalla_code(instr) is None
     assert maneuver(instr) is None
     assert not navigation_vector(instr).any()
@@ -51,12 +51,12 @@ def test_traveled_distance_brings_the_maneuver_closer_then_drops_it():
     assert maneuver(instr, traveled_m=12.0) == (38.0, "turn", "left")
     assert navigation_vector(instr, traveled_m=12.0)[46] == pytest.approx(0.38)
     assert maneuver(instr, traveled_m=50.0) == (0.0, "turn", "left")
-    assert maneuver(instr, traveled_m=50.5) is None  # 開過頭：和 openpilot 一樣丟掉（distance < 0）
+    assert maneuver(instr, traveled_m=50.5) is None  # drove past it: dropped, same as openpilot (distance < 0)
     assert not navigation_vector(instr, traveled_m=50.5).any()
 
 
 def _patched_openpilot_helpers() -> dict:
-    """補丁 0006 加進 openpilot/selfdrive/navigation/helpers.py 的程式（valhalla_type、navigation_input）。"""
+    """Code that patch 0006 adds to openpilot/selfdrive/navigation/helpers.py (valhalla_type, navigation_input)."""
     added, in_file = [], False
     for line in PATCH.read_text().splitlines():
         if line.startswith("diff --git"):
@@ -64,12 +64,12 @@ def _patched_openpilot_helpers() -> dict:
         elif in_file and line.startswith("+") and not line.startswith("+++"):
             added.append(line[1:])
     ns: dict = {}
-    exec(compile("\n".join(added), str(PATCH), "exec"), ns)  # noqa: S102  自己的補丁檔
+    exec(compile("\n".join(added), str(PATCH), "exec"), ns)  # noqa: S102  our own patch file
     return ns
 
 
 def test_same_vector_as_modeld_with_the_patch():
-    # run.py 送出的 (distance, type, modifier) 經 modeld 的 navigation_input() → 要等於 navigation_vector()
+    # (distance, type, modifier) sent by run.py, through modeld's navigation_input() -> must equal navigation_vector()
     op = _patched_openpilot_helpers()
     for instr, _ in CASES + [(TurnInstr("left", 0.0), 15)]:
         for traveled in (0.0, 5.0):

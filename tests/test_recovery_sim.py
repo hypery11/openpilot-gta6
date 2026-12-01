@@ -1,4 +1,4 @@
-"""tools/recovery_sim.py：離線脫困模擬（GTA 式車輛模型＋靜止障礙物＋實機的 StuckRecovery）。"""
+"""tools/recovery_sim.py: offline recovery simulation (GTA-style vehicle model + static obstacles + the real StuckRecovery)."""
 
 import dataclasses
 import sys
@@ -23,9 +23,9 @@ def test_escalation_frees_what_identical_attempts_cannot():
     n_old, ok_old, _ = old["all"]
     n_new, ok_new, att_new = new["all"]
     assert ok_new >= ok_old + 10
-    assert ok_new >= n_new - 2  # 只剩死路
+    assert ok_new >= n_new - 2  # only dead ends remain
     assert new["dead_end"][1] == 0
-    assert new["parked"][2] == 1.0  # 看得到的違停車：第一次就往對的那邊繞
+    assert new["parked"][2] == 1.0  # visible illegally parked car: goes around the correct side on the first try
 
 
 def test_dead_end_gives_up_instead_of_ramming_forever():
@@ -35,12 +35,12 @@ def test_dead_end_gives_up_instead_of_ramming_forever():
 
 
 def test_obstacle_side_hint_matches_the_obstacle_position():
-    sc = _by_name()["parked o=1.2"]  # 車在左前方（y > 0）
+    sc = _by_name()["parked o=1.2"]  # car ahead on the left (y > 0)
     from opgta6.sim.vehicle import Vehicle
 
     veh = Vehicle(VehicleParams())
     veh.set_center_pose(*sc.pose)
-    assert rs._side_hint(veh, sc.obstacles[0]) == -1.0  # 偏左 → 往右繞
+    assert rs._side_hint(veh, sc.obstacles[0]) == -1.0  # offset left -> go around to the right
     assert rs._side_hint(veh, rs.mirror(sc).obstacles[0]) == 1.0
 
 
@@ -51,15 +51,15 @@ def test_aeb_remembers_the_side_of_a_near_obstacle_for_stuck_recovery():
         return Obstacle("car", 0.9, gap, lat, "ground", (0.5, 0.5, 0.6, 0.6))
 
     a = Aeb()
-    a.observe(0.0, [ob(3.0, 0.8)])  # 右前方 3 m
-    a.observe(1.0, [])  # 被自己的車蓋住了
-    assert a.stuck_side(5.0) == 1.0  # 往左繞
-    assert a.stuck_side(10.5) is None  # 太久以前
-    a.observe(11.0, [ob(8.0, -1.0)])  # 太遠：不算
+    a.observe(0.0, [ob(3.0, 0.8)])  # 3 m ahead on the right
+    a.observe(1.0, [])  # hidden by our own car
+    assert a.stuck_side(5.0) == 1.0  # go around to the left
+    assert a.stuck_side(10.5) is None  # too long ago
+    a.observe(11.0, [ob(8.0, -1.0)])  # too far: doesn't count
     assert a.stuck_side(11.5) is None
-    a.observe(12.0, [ob(2.0, 0.1)])  # 正前方：不知道往哪邊
+    a.observe(12.0, [ob(2.0, 0.1)])  # straight ahead: no idea which way
     assert a.stuck_side(12.5) is None
-    a.observe(13.0, [ob(2.0, -0.9)], forward=False)  # 往後看的畫面：不記
+    a.observe(13.0, [ob(2.0, -0.9)], forward=False)  # look-back view: not recorded
     assert a.stuck_side(13.5) is None
     a.observe(14.0, [ob(2.0, -0.9)])
     assert a.stuck_side(14.5) == -1.0

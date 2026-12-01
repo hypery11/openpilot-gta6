@@ -48,7 +48,7 @@ TEXT = (245, 245, 245)
 MUTED = (165, 170, 178)
 
 
-# ---------------------------------------------------------------- 設定、字型
+# ---------------------------------------------------------------- config, fonts
 @dataclass
 class ShareConfig:
     watermark: str = ""
@@ -70,7 +70,7 @@ def load_config(path: Path = CONFIG) -> ShareConfig:
 
 
 def font(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
-    """macOS 的系統字型（SF，可變粗細）；沒有 → Helvetica Neue → Pillow 內建。"""
+    """macOS system font (SF, variable weight); falls back to Helvetica Neue → Pillow's built-in font."""
     try:
         f = ImageFont.truetype("/System/Library/Fonts/SFNS.ttf", size)
         f.set_variation_by_name(weight)
@@ -83,13 +83,13 @@ def font(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
         return ImageFont.load_default(size)
 
 
-# ---------------------------------------------------------------- 這一趟的數字
+# ---------------------------------------------------------------- this drive's numbers
 @dataclass
 class DriveStats:
     minutes: float
     km: float
     engaged_km: float
-    engaged_pct: float  # 以距離算
+    engaged_pct: float  # by distance
     longest_min: float
     longest_km: float
     recoveries: int
@@ -130,14 +130,14 @@ def drive_stats(d: Path) -> DriveStats:
                       100.0 * ekm / km if km > 1 else 0.0, best_t / 60.0, best_m / 1000.0, rec, top, dis)
 
 
-# ---------------------------------------------------------------- 畫字
+# ---------------------------------------------------------------- drawing text
 def _rgba_layer(size: tuple[int, int]) -> tuple[Image.Image, ImageDraw.ImageDraw]:
     im = Image.new("RGBA", size, (0, 0, 0, 0))
     return im, ImageDraw.Draw(im)
 
 
 def _blend(bgr: np.ndarray, layer: Image.Image) -> np.ndarray:
-    """RGBA 圖層疊到 BGR 影格上。"""
+    """Composite an RGBA layer onto a BGR frame."""
     a = np.asarray(layer, dtype=np.float32)
     alpha = a[..., 3:4] / 255.0
     rgb = a[..., :3][..., ::-1]
@@ -156,17 +156,19 @@ def wide_layer(cfg: ShareConfig) -> Image.Image:
     im, d = _rgba_layer(WIDE)
     f = font(22, "Semibold")
     if cfg.watermark:
-        pill(d, (20, WIDE[1] - 58), cfg.watermark, f)
+        # bottom right: the game's minimap sits bottom left
+        tw = d.textlength(cfg.watermark, font=f)
+        pill(d, (int(WIDE[0] - 20 - tw - 24), WIDE[1] - 58), cfg.watermark, f)
     return im
 
 
 def tall_static(cfg: ShareConfig, stats: DriveStats) -> np.ndarray:
-    """直式畫面不會變的部分：背景、標題、浮水印（影片放中間，即時數字另外畫）。"""
+    """The static parts of the portrait frame: background, title, watermark (the video goes in the middle; live numbers are drawn separately)."""
     w, h = TALL
     y = np.linspace(0, 1, h, dtype=np.float32)[:, None]
     top, bot = np.array([18, 20, 24], np.float32), np.array([6, 7, 9], np.float32)
     bg = (top * (1 - y) + bot * y)[:, None, :].repeat(w, axis=1)
-    im = Image.fromarray(bg.astype(np.uint8))  # RGB（PIL）；最後轉回 BGR
+    im = Image.fromarray(bg.astype(np.uint8))  # RGB (PIL); converted back to BGR at the end
     d = ImageDraw.Draw(im)
     d.text((64, 300), cfg.title, font=font(76, "Heavy"), fill=TEXT)
     d.text((64, 400), cfg.subtitle, font=font(38, "Medium"), fill=MUTED)
@@ -205,14 +207,14 @@ def tall_frame(static: np.ndarray, video: np.ndarray, kph: float, km: float, eng
 def card(cfg: ShareConfig, stats: DriveStats, poster: np.ndarray | None) -> Image.Image:
     w, h = CARD
     if poster is not None:
-        # 切掉最上面 HUD 的狀態列（會壓到標題），再補成卡片比例
+        # crop off the HUD status bar at the top (it would overlap the title), then pad to the card aspect ratio
         crop = poster[int(poster.shape[0] * 0.12):]
         bg = cv2.resize(crop, (w, h), interpolation=cv2.INTER_AREA)
         im = Image.fromarray(cv2.cvtColor(bg, cv2.COLOR_BGR2RGB))
     else:
         im = Image.new("RGB", (w, h), (14, 16, 19))
     shade, d0 = _rgba_layer((w, h))
-    for x in range(w):  # 左邊暗、右邊看得到畫面
+    for x in range(w):  # dark on the left, the image visible on the right
         a = int(235 - 170 * min(1.0, x / (w * 0.85)))
         d0.line([(x, 0), (x, h)], fill=(8, 9, 11, a))
     im = Image.alpha_composite(im.convert("RGBA"), shade)
@@ -232,7 +234,7 @@ def card(cfg: ShareConfig, stats: DriveStats, poster: np.ndarray | None) -> Imag
     return im.convert("RGB")
 
 
-# ---------------------------------------------------------------- 文字
+# ---------------------------------------------------------------- text
 def post_text(cfg: ShareConfig, stats: DriveStats) -> str:
     tags = " ".join(f"#{t}" for t in cfg.hashtags)
     link = f"\n{cfg.url}" if cfg.url else ""
@@ -260,7 +262,7 @@ def report_md(d: Path, stats: DriveStats) -> str:
             "Attach `run.jsonl` and `config.json` from the log folder (telemetry only, no video).\n")
 
 
-# ---------------------------------------------------------------- 主程式
+# ---------------------------------------------------------------- main
 def pick_segment(rec: mc.Recording, dur: float) -> float:
     for d in (dur, 15.0, 10.0):
         segs = mc.find_segments(rec, d, top=1)
@@ -299,7 +301,7 @@ def main() -> None:
 
     poster = None
     if rec is not None:
-        for _, img in mc.hud_frames(rec, start + a.dur / 2, 1.0 / mc.FPS):  # 剛好一張：ffmpeg 自己結束，不會斷管線
+        for _, img in mc.hud_frames(rec, start + a.dur / 2, 1.0 / mc.FPS):  # exactly one frame: ffmpeg exits on its own without a broken pipe
             poster = img
     if a.only in (None, "card"):
         p = out / f"{stem}_card.png"

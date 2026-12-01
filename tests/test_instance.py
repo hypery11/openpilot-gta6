@@ -1,4 +1,4 @@
-"""單一控制者：新的控制程式啟動時，舊的會被請結束（不會再出現「埠被舊程式佔著」）。"""
+"""Single controller: when a new control program starts, the old one is asked to exit (no more "port held by the old program")."""
 
 import subprocess
 import sys
@@ -6,7 +6,7 @@ import textwrap
 import time
 
 ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
-PORT = 47977  # 測試專用埠，不碰實機的 47001/47002
+PORT = 47977  # test-only port; doesn't touch the real 47001/47002
 
 
 def _spawn_controller(name: str) -> subprocess.Popen:
@@ -24,7 +24,7 @@ def _spawn_controller(name: str) -> subprocess.Popen:
             print("graceful", flush=True)
     """)
     p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-    for _ in range(5):  # 接手時會先印出 "[instance] stopping previous controller …"
+    for _ in range(5):  # on takeover it first prints "[instance] stopping previous controller …"
         if p.stdout.readline().strip() == "ready":
             return p
     raise AssertionError("controller did not become ready")
@@ -32,11 +32,11 @@ def _spawn_controller(name: str) -> subprocess.Popen:
 
 def test_new_controller_takes_over_from_old_one():
     old = _spawn_controller("old")
-    new = _spawn_controller("new")  # 會先請舊的結束（SIGINT），再綁定同一個遙測埠
+    new = _spawn_controller("new")  # first asks the old one to exit (SIGINT), then binds the same telemetry port
     try:
         old.wait(timeout=10)
         assert old.returncode is not None
-        assert "graceful" in old.stdout.read()  # 舊的是收到 SIGINT 正常收尾，不是被硬砍
+        assert "graceful" in old.stdout.read()  # the old one got SIGINT and shut down cleanly, it wasn't killed hard
         assert new.poll() is None
     finally:
         for p in (old, new):
@@ -52,9 +52,9 @@ def test_monitor_without_takeover_does_not_kill_controller():
     ctl = _spawn_controller("ctl")
     try:
         with pytest.raises(OSError):
-            TelemetryReceiver(port=PORT + 1)  # 監看工具（takeover=False）綁不到就報錯
+            TelemetryReceiver(port=PORT + 1)  # a monitoring tool (takeover=False) raises if it can't bind
         time.sleep(0.3)
-        assert ctl.poll() is None  # 控制程式還活著
+        assert ctl.poll() is None  # the control program is still alive
     finally:
         ctl.kill()
 
@@ -71,7 +71,7 @@ def test_bridge_and_sim_are_never_treated_as_controllers():
 
 
 def test_claiming_the_command_port_does_not_touch_its_listener():
-    """控制程式搶控制權時，不能把綁著指令埠的程式（bridge）關掉。"""
+    """When a control program takes control, it must not shut down the program bound to the command port (the bridge)."""
     import subprocess as sp
 
     code = (
@@ -87,7 +87,7 @@ def test_claiming_the_command_port_does_not_touch_its_listener():
 
         tx = CommandSender(port=PORT + 2, claim="test-claim")
         time.sleep(0.5)
-        assert listener.poll() is None  # 聽指令埠的程式（bridge 的角色）還活著
+        assert listener.poll() is None  # the program listening on the command port (the bridge's role) is still alive
         tx.close()
     finally:
         listener.kill()

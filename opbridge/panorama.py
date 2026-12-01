@@ -1,17 +1,21 @@
-"""追尾鏡頭 → 以車頭為準的寬視角全景（擋風玻璃位置、例如 120°）：鏡頭左右掃，邊掃邊把真的畫面補進畫布。
+"""Chase camera → wide panorama anchored to the car's heading (windshield position, e.g.
+120°): as the camera sweeps left and right, real frames are painted into the canvas.
 
-為什麼：很多自駕模型的前鏡頭是 120° 廣角；GTA6 的追尾鏡頭只有 70°，而且遊戲沒有 FOV、第一人稱設定
-（2026-11-22 查過「控制模式」與「鏡頭」全部 24 項）。直接從一張追尾畫面重投影成 120°：地面有 94% 是真的
-（鏡頭在車後上方，看得到兩側路面），地平線以上兩側只有 11% 是真的，其他都是邊緣拉長的假畫面。
-鏡頭是繞著車子轉的（右搖桿 = 環視），小地圖箭頭給出「車頭相對鏡頭」的角度 → 每一張都知道是從哪個方向拍的，
-可以投影回車頭座標的畫布上。
+Why: many driving models use a 120° wide-angle front camera; GTA6's chase camera is only 70°, and the game has no FOV or
+first-person setting (2026-11-22: checked all 24 options under "Controls" and "Camera"). Reprojecting a single chase
+frame to 120° gives 94% real ground (the camera is above and behind the car and sees the road on both sides), but above
+the horizon only 11% of the sides is real; the rest is stretched edge pixels.
+The camera orbits the car (right stick = look around), and the minimap arrow gives the car's heading relative to the camera
+→ every frame's viewing direction is known, so it can be projected back onto a canvas in the car's frame.
 
-幾何（車身座標：x 前、y 左、z 上，原點 = 車身中心的地面）：
-- 虛擬相機在 (vx, 0, vh)，水平視角 hfov，俯角 0。
-- 追尾鏡頭繞車身中心轉：偏角 phi（鏡頭方向相對車頭，左正）時位置 = Rz(phi)·(cam_x, 0)、高 cam_h、俯角 cam_pitch。
-  小地圖箭頭 arrow（車頭相對鏡頭，右正）＝ phi（度）。
-- 地平線以下的像素：視線打到地面的點，投影到追尾鏡頭；以上：只看方向（遠景）。
-- 落在追尾畫面裡、而且不在自己車身框（ego rect）裡的像素才算「真的」，寫進畫布；其他保留畫布上次的內容。
+Geometry (body frame: x forward, y left, z up, origin = ground under the body centre):
+- The virtual camera is at (vx, 0, vh), horizontal FOV hfov, pitch 0.
+- The chase camera orbits the body centre: at yaw phi (camera direction relative to the car's heading, left positive) it
+  sits at Rz(phi)·(cam_x, 0), height cam_h, pitch cam_pitch. Minimap
+  arrow (car heading relative to camera, right positive) = phi (deg).
+- Pixels below the horizon: the ray's ground hit point, projected into the chase camera; above: direction only (far scene).
+- Only pixels that land inside the chase frame and outside our own car box (ego rect) count as "real" and are written to the
+  canvas; the rest keep the canvas's previous content.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ from dataclasses import dataclass
 import numpy as np
 
 
-# GTA6 HUD 在 1920×1080 畫面上的位置（正規化）：左下小地圖＋導航提示、右上通緝星星與圖示
+# GTA6 HUD positions on the 1920×1080 frame (normalized): minimap +
+# navigation prompt bottom left, wanted stars and icons top right
 HUD_RECTS = ((0.0, 0.73, 0.19, 1.0), (0.90, 0.0, 1.0, 0.11))
 
 
@@ -31,9 +36,9 @@ class PanoSpec:
     width: int = 640
     height: int = 360
     hfov_deg: float = 120.0
-    vx: float = 1.0  # 虛擬相機在車身中心前方幾公尺（擋風玻璃）
+    vx: float = 1.0  # virtual camera this many metres ahead of the body centre (windshield)
     vh: float = 1.5
-    cam_x: float = -9.6  # 追尾鏡頭（偏角 0 時）在車身中心後方
+    cam_x: float = -9.6  # chase camera (at yaw 0) behind the body centre
     cam_h: float = 3.1
     cam_pitch_deg: float = 6.5
     cam_hfov_deg: float = 70.0
@@ -48,32 +53,32 @@ class Panorama:
         self.f = 0.5 * s.width / math.tan(math.radians(s.hfov_deg / 2))
         self.fs = 0.5 * s.src_w / math.tan(math.radians(s.cam_hfov_deg / 2))
         u, v = np.meshgrid(np.arange(s.width) + 0.5, np.arange(s.height) + 0.5)
-        # 視線（車身座標）：前 = 1、左 = −a、上 = −b
+        # ray (body frame): forward = 1, left = −a, up = −b
         a = (u - 0.5 * s.width) / self.f
         b = (v - 0.5 * s.height) / self.f
         self.dx, self.dy, self.dz = np.ones_like(a), -a, -b
         self.ground = self.dz < -1e-3
         with np.errstate(divide="ignore"):
             t = np.where(self.ground, -s.vh / self.dz, 0.0)
-        self.gx = s.vx + t * self.dx  # 地面點
+        self.gx = s.vx + t * self.dx  # ground point
         self.gy = t * self.dy
         self.ego_rect = ego_rect
         self.canvas = np.zeros((s.height, s.width, 3), np.uint8)
-        self.age = np.full((s.height, s.width), 1e9, np.float32)  # 每個像素上次更新後多久（s）
+        self.age = np.full((s.height, s.width), 1e9, np.float32)  # time since each pixel was last updated (s)
         self.t_last: float | None = None
         self._cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def maps(self, phi_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """鏡頭偏角 phi（度，左正）→ remap 用的 (map_x, map_y, valid)。每 0.5° 快取一次。"""
+        """Camera yaw phi (deg, left positive) → (map_x, map_y, valid) for remap. Cached per 0.5°."""
         key = int(round(phi_deg * 2))
         if key in self._cache:
             return self._cache[key]
         s = self.s
         phi = math.radians(key / 2.0)
         c, sn = math.cos(phi), math.sin(phi)
-        # 追尾鏡頭位置（繞車身中心轉）
+        # chase camera position (orbiting the body centre)
         px, py = c * s.cam_x, sn * s.cam_x
-        # 世界 → 鏡頭水平座標（鏡頭前方 = 車頭方向轉 phi）
+        # world → camera horizontal frame (camera forward = car heading rotated by phi)
         def to_cam(x, y):
             return c * x + sn * y, -sn * x + c * y
 
@@ -83,7 +88,7 @@ class Panorama:
         X = np.where(self.ground, gxc, dxc)
         Y = np.where(self.ground, gyc, dyc)
         Z = np.where(self.ground, gzc, self.dz)
-        # 俯角：鏡頭的前方往下轉 pitch
+        # pitch: tilt the camera's forward axis down by pitch
         p = math.radians(s.cam_pitch_deg)
         fwd = X * math.cos(p) - Z * math.sin(p)
         down = -(X * math.sin(p) + Z * math.cos(p))
@@ -91,8 +96,8 @@ class Panorama:
         with np.errstate(divide="ignore", invalid="ignore"):
             mu = self.fs * right / fwd + 0.5 * s.src_w
             mv = self.fs * down / fwd + 0.5 * s.src_h
-        # 天空高過追尾畫面上緣：用畫面最上面一列（天空）往上延伸，不然全景上半部是一大塊黑（2026-11-22 實測：
-        # 模型一直說「煞停避免碰撞」）
+        # Sky above the top edge of the chase frame: extend the frame's top row (sky) upwards, otherwise the top half of the
+        # panorama is one big black block (measured 2026-11-22: the model kept saying "stop to avoid a collision")
         sky_clamp = ~self.ground & (fwd > 0.1) & (mu >= 0) & (mu <= s.src_w - 1) & (mv < 0)
         mv = np.where(sky_clamp, 0.0, mv)
         ok = (fwd > 0.1) & (mu >= 0) & (mu <= s.src_w - 1) & (mv >= 0) & (mv <= s.src_h - 1)
@@ -101,7 +106,7 @@ class Panorama:
             return (mu >= x0 * s.src_w) & (mu <= x1 * s.src_w) & (mv >= y0 * s.src_h) & (mv <= y1 * s.src_h)
 
         bad = in_rect(self.ego_rect)
-        for r in HUD_RECTS:  # 小地圖、通緝星星、導航提示：不是場景
+        for r in HUD_RECTS:  # minimap, wanted stars, navigation prompt: not part of the scene
             bad |= in_rect(r)
         valid = ok & ~bad
         mx = np.where(valid, mu, -1).astype(np.float32)
@@ -113,7 +118,7 @@ class Panorama:
         return out
 
     def update(self, t: float, bgr: np.ndarray, phi_deg: float) -> np.ndarray:
-        """一張追尾畫面（BGR、src_w×src_h）＋鏡頭偏角 → 更新畫布，回傳畫布（BGR）。"""
+        """One chase frame (BGR, src_w×src_h) + camera yaw → update the canvas and return it (BGR)."""
         import cv2
 
         mx, my, valid = self.maps(phi_deg)
@@ -126,10 +131,10 @@ class Panorama:
         return self.canvas
 
     def fresh_fraction(self, max_age_s: float = 2.0) -> float:
-        """最近 max_age_s 內更新過的像素比例（全景有多少是新鮮的真畫面）。"""
+        """Fraction of pixels updated within the last max_age_s (how much of the panorama is fresh real imagery)."""
         return float(np.mean(self.age <= max_age_s))
 
 
 def coverage(phi_deg: float, spec: PanoSpec | None = None) -> float:
-    """偏角 phi 的一張追尾畫面，蓋到全景的比例。"""
+    """Fraction of the panorama covered by one chase frame at yaw phi."""
     return float(np.mean(Panorama(spec).maps(phi_deg)[2]))

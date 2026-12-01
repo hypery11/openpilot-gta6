@@ -1,41 +1,41 @@
-"""螢幕校正（鏡頭版）：ArUco 標記 → 單應性矩陣 → 乾淨的「螢幕畫面」。
+"""Screen rectification (camera mode): ArUco markers -> homography -> a clean "screen picture".
 
-鏡頭拍電視時，電視畫面在鏡頭影像裡是一個歪斜的四邊形。電視邊框外貼四個 ArUco 標記
-（DICT_4X4_50；ID 0=左上 TL、1=右上 TR、2=右下 BR、3=左下 BL），用它們求出
-「鏡頭像素 → 螢幕像素」的單應性矩陣 H，把電視畫面拉正成 1280×720 的 BGR 影格給感知模組用；
-反方向（`screen_to_camera`）則把感知結果畫回鏡頭畫面（comma 風格的擋風玻璃疊圖）。
+When a camera films the TV, the TV picture is a skewed quadrilateral in the camera image. Four ArUco markers are stuck outside the TV bezel
+(DICT_4X4_50; ID 0=top-left TL, 1=top-right TR, 2=bottom-right BR, 3=bottom-left BL); from them we solve the
+"camera pixels -> screen pixels" homography H and straighten the TV picture into a 1280x720 BGR frame for the perception modules;
+the reverse direction (`screen_to_camera`) draws perception results back onto the camera picture (comma-style windshield overlay).
 
-幾何
-----
-- 每個標記取「內角」（最靠近電視畫面的那個角：TL 標記的右下角、TR 的左下角、BR 的左上角、
-  BL 的右上角），再加上「內角 → 畫面角落」的偏移（mm，往畫面內為正，x 向右、y 向下）。
-  偏移在該標記自己的平面座標裡計算（用標記四角求的局部單應性外插），所以有透視也正確。
-- 兩種貼法的預設偏移（q = 標記外的白邊寬 = 標記邊長 / 6，跟 tools/make_markers.py 一致）：
-  - `corner`：紙片內角頂住畫面角落、斜放在角落外 → (q, q)。
-  - `side`：紙片放在畫面左右兩側，上（下）緣跟畫面上（下）緣切齊 → (q, -(s + q))。
-    16:9 鏡頭拍 16:9 電視時，`side` 只需要多留水平空間，電視可以拍得比較大。
-- 也可以用手動 4 點校正（`set_manual_corners`）：直接點畫面四角；若同時看得到標記，
-  會反推每個標記的精確偏移（`marker_offsets_mm`），之後只靠標記就能重建。
-- 像素慣例：像素中心在整數座標，所以畫面左上角邊緣是 (-0.5, -0.5)、右下角是 (W-0.5, H-0.5)；
-  ArUco 回傳的角點也是同一慣例。正規化座標 (0, 0)～(1, 1) 對應畫面四邊的邊緣。
+Geometry
+--------
+- Each marker contributes its "inner corner" (the corner closest to the TV picture: bottom-right of the TL marker, bottom-left of TR, top-left of BR,
+  top-right of BL), plus an "inner corner -> picture corner" offset (mm, positive into the picture, x right, y down).
+  The offset is computed in the marker's own plane coordinates (extrapolated with a local homography from the marker's four corners), so it is correct under perspective.
+- Default offsets for the two placements (q = white margin outside the marker = marker side / 6, same as tools/make_markers.py):
+  - `corner`: the paper's inner corner touches the picture corner, placed diagonally outside the corner -> (q, q).
+  - `side`: papers on the left and right sides of the picture, top (bottom) edge flush with the picture's top (bottom) edge -> (q, -(s + q)).
+    With a 16:9 camera filming a 16:9 TV, `side` only needs extra horizontal room, so the TV can fill more of the frame.
+- Manual 4-point calibration is also possible (`set_manual_corners`): click the four picture corners directly; if markers are visible at the same time,
+  each marker's exact offset (`marker_offsets_mm`) is derived, so later the markers alone can rebuild it.
+- Pixel convention: pixel centers are at integer coordinates, so the picture's top-left edge is (-0.5, -0.5) and bottom-right is (W-0.5, H-0.5);
+  ArUco returns corners in the same convention. Normalized coordinates (0, 0)-(1, 1) map to the edges of the picture's four sides.
 
-狀態
-----
-- searching：還沒有任何估計。
-- acquiring：四個標記都看得到，正在累積穩定的影格（輸出用已累積影格的中位數）。
-- locked：連續 `lock_frames` 張穩定（最大偏差 < `stable_px`）後取中位數鎖定；之後每
-  `revalidate_every` 張重新偵測一次，標記位置跟鎖定時的參考位置差（重投影誤差，鏡頭像素，
-  各標記取中位數）連續 `motion_confirm` 次超過 `motion_px` 就判定鏡頭移動（`moved=True`），
-  `auto_relock` 時自動重新鎖定。標記暫時被擋住不影響鎖定。
+States
+------
+- searching: no estimate yet.
+- acquiring: all four markers visible, accumulating stable frames (output uses the median of the frames so far).
+- locked: after `lock_frames` consecutive stable frames (max deviation < `stable_px`), lock on the median; then every
+  `revalidate_every` frames, detect again; if the marker positions differ from the reference at lock time (reprojection error, camera pixels,
+  median over markers) by more than `motion_px` for `motion_confirm` consecutive checks, the camera is judged to have moved (`moved=True`),
+  and with `auto_relock` it relocks automatically. Markers briefly blocked don't affect the lock.
 
-前處理（都可選）
-----------------
-- 鏡頭畸變：載入 tools/calibrate_camera.py 存的內參 JSON；畸變校正和單應性合成一次 remap，
-  只重新取樣一次（比較不糊）。
-- 抗摩爾紋：warp 前先做 Gaussian 模糊（σ≈0.8 px）。
-- 亮度正規化（對抗自動曝光／白平衡）：每個通道取百分位數 (lo, hi)，線性映射到參考值，
-  增益做指數平滑並限制範圍。參考值預設是固定目標，也可以用 `set_photometric_reference` 指定。
-  注意：百分位數分不出「曝光變了」和「畫面內容變了」（白天↔夜晚），增益範圍要保守。
+Preprocessing (all optional)
+----------------------------
+- Lens distortion: load the intrinsics JSON saved by tools/calibrate_camera.py; undistortion and the homography are combined into one remap,
+  so the image is resampled only once (less blur).
+- Anti-moire: Gaussian blur before the warp (σ≈0.8 px).
+- Brightness normalization (against auto exposure / white balance): per-channel percentiles (lo, hi) linearly mapped to reference values,
+  with exponentially smoothed, range-limited gains. The reference defaults to a fixed target, or can be set with `set_photometric_reference`.
+  Note: percentiles can't tell "exposure changed" from "picture content changed" (day <-> night), so keep the gain range conservative.
 """
 
 from __future__ import annotations
@@ -77,9 +77,9 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 ROLE_NAMES = ("TL", "TR", "BR", "BL")
-# 每個角色的「內角」在 ArUco 角點順序（標記自己的左上、右上、右下、左下）中的索引
+# Index of each role's "inner corner" in the ArUco corner order (the marker's own top-left, top-right, bottom-right, bottom-left)
 INNER_CORNER = (2, 3, 0, 1)
-# 內角 → 畫面角落「往畫面內」的方向（螢幕座標 x 向右、y 向下）
+# Direction from inner corner -> picture corner "into the picture" (screen coordinates x right, y down)
 INWARD_SIGN = np.array([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]])
 
 SEARCHING = "searching"
@@ -88,7 +88,7 @@ LOCKED = "locked"
 
 LAYOUTS = ("corner", "side")
 PHOTOMETRIC_MODES = ("none", "percentile")
-QUIET_ZONE_MODULES = 1.0  # tools/make_markers.py 在黑框外留的白邊（單位：模組）
+QUIET_ZONE_MODULES = 1.0  # white margin tools/make_markers.py leaves outside the black border (unit: modules)
 
 _INTERP = {"nearest": cv2.INTER_NEAREST, "linear": cv2.INTER_LINEAR, "cubic": cv2.INTER_CUBIC}
 _UNDIST_CRITERIA = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-9)
@@ -96,24 +96,24 @@ _DICT_CACHE: dict[str, Any] = {}
 
 
 # ---------------------------------------------------------------------------
-# 小工具
+# Helpers
 # ---------------------------------------------------------------------------
 
 
 def aruco_dictionary(name: str) -> Any:
-    """'DICT_4X4_50'（或 '4X4_50'）→ cv2.aruco.Dictionary。"""
+    """'DICT_4X4_50' (or '4X4_50') -> cv2.aruco.Dictionary."""
     key = name.strip().upper()
     if not key.startswith("DICT_"):
         key = "DICT_" + key
     if key not in _DICT_CACHE:
         if not hasattr(cv2.aruco, key):
-            raise ValueError(f"未知的 ArUco 字典：{name}")
+            raise ValueError(f"unknown ArUco dictionary: {name}")
         _DICT_CACHE[key] = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, key))
     return _DICT_CACHE[key]
 
 
 def marker_modules(dictionary: Any) -> int:
-    """標記每邊幾格（資料位元 + 兩側各 1 格黑框）；4x4 → 6。"""
+    """Cells per marker side (data bits + 1 black border cell on each side); 4x4 -> 6."""
     return int(dictionary.markerSize) + 2
 
 
@@ -126,7 +126,7 @@ def _normalize_pts(p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def homography_from_4(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    """4 對點的精確單應性（float64，Hartley 正規化 DLT）：dst ~ H · src。"""
+    """Exact homography from 4 point pairs (float64, Hartley-normalized DLT): dst ~ H · src."""
     src = np.asarray(src, np.float64).reshape(4, 2)
     dst = np.asarray(dst, np.float64).reshape(4, 2)
     ps, Ts = _normalize_pts(src)
@@ -144,14 +144,14 @@ def homography_from_4(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
 
 
 def apply_homography(H: np.ndarray, pts: np.ndarray) -> np.ndarray:
-    """(N, 2) 點套用 3×3 單應性。"""
+    """Apply a 3x3 homography to (N, 2) points."""
     p = np.asarray(pts, np.float64).reshape(-1, 2)
     q = p @ H[:, :2].T + H[:, 2]
     return q[:, :2] / q[:, 2:3]
 
 
 def quad_is_valid(quad: np.ndarray, min_area: float = 0.0) -> bool:
-    """TL、TR、BR、BL 順序（影像座標 y 向下時為順時針）的凸四邊形，且面積 ≥ min_area。"""
+    """Convex quadrilateral in TL, TR, BR, BL order (clockwise with image y pointing down) with area ≥ min_area."""
     q = np.asarray(quad, np.float64).reshape(4, 2)
     if not np.all(np.isfinite(q)):
         return False
@@ -167,12 +167,12 @@ def quad_is_valid(quad: np.ndarray, min_area: float = 0.0) -> bool:
 def _as_points(points: Any) -> tuple[np.ndarray, tuple[int, ...]]:
     a = np.asarray(points, dtype=np.float64)
     if a.shape[-1] != 2:
-        raise ValueError(f"點的最後一維必須是 2，收到形狀 {a.shape}")
+        raise ValueError(f"last dimension of points must be 2, got shape {a.shape}")
     return a.reshape(-1, 2), a.shape
 
 
 def _channel_percentiles(img: np.ndarray, p_lo: float, p_hi: float) -> tuple[np.ndarray, np.ndarray]:
-    """每個通道的百分位數（以直方圖計算，解析度 1 階）。"""
+    """Per-channel percentiles (computed from a histogram, 1-level resolution)."""
     lo = np.empty(3)
     hi = np.empty(3)
     for c in range(3):
@@ -185,33 +185,33 @@ def _channel_percentiles(img: np.ndarray, p_lo: float, p_hi: float) -> tuple[np.
 
 
 # ---------------------------------------------------------------------------
-# 設定與資料型別
+# Config and data types
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class RectifierConfig:
-    """ScreenRectifier 設定。偏移與標記尺寸單位為 mm。"""
+    """ScreenRectifier settings. Offsets and marker size are in mm."""
 
     out_size: tuple[int, int] = (1280, 720)
-    # 標記
+    # Markers
     aruco_dict: str = "DICT_4X4_50"
-    marker_ids: tuple[int, int, int, int] = (0, 1, 2, 3)  # TL、TR、BR、BL
-    marker_size_mm: float = 60.0  # 黑框外緣邊長
-    layout: str = "corner"  # "corner" | "side"（決定預設偏移）
-    offset_mm: tuple[float, float] | None = None  # 全部標記共用的偏移；None = 依 layout
-    marker_offsets_mm: dict[str, tuple[float, float]] = field(default_factory=dict)  # "TL" → 個別偏移
-    auto_orient: bool = True  # 標記貼歪 90°/180° 時自動轉正（需看得到 ≥3 個）
-    # 鎖定與驗證
+    marker_ids: tuple[int, int, int, int] = (0, 1, 2, 3)  # TL, TR, BR, BL
+    marker_size_mm: float = 60.0  # side length to the outer edge of the black border
+    layout: str = "corner"  # "corner" | "side" (sets the default offset)
+    offset_mm: tuple[float, float] | None = None  # offset shared by all markers; None = by layout
+    marker_offsets_mm: dict[str, tuple[float, float]] = field(default_factory=dict)  # "TL" -> per-marker offset
+    auto_orient: bool = True  # auto-correct markers stuck on rotated 90°/180° (needs ≥3 visible)
+    # Locking and validation
     lock_frames: int = 15
     stable_px: float = 1.5
     revalidate_every: int = 5
     motion_px: float = 2.0
     motion_confirm: int = 2
     auto_relock: bool = True
-    min_quad_area_frac: float = 0.02  # 畫面四邊形最少要占鏡頭影像的比例
-    # 前處理
-    blur_sigma: float = 0.8  # 0 = 關閉
+    min_quad_area_frac: float = 0.02  # minimum fraction of the camera image the picture quadrilateral must cover
+    # Preprocessing
+    blur_sigma: float = 0.8  # 0 = off
     photometric: str = "none"  # "none" | "percentile"
     photo_percentiles: tuple[float, float] = (1.0, 99.0)
     photo_target: tuple[float, float] = (8.0, 247.0)
@@ -221,23 +221,23 @@ class RectifierConfig:
 
     def __post_init__(self) -> None:
         if self.layout not in LAYOUTS:
-            raise ValueError(f"layout 必須是 {LAYOUTS} 之一，收到 {self.layout!r}")
+            raise ValueError(f"layout must be one of {LAYOUTS}, got {self.layout!r}")
         if self.photometric not in PHOTOMETRIC_MODES:
-            raise ValueError(f"photometric 必須是 {PHOTOMETRIC_MODES} 之一，收到 {self.photometric!r}")
+            raise ValueError(f"photometric must be one of {PHOTOMETRIC_MODES}, got {self.photometric!r}")
         if self.interpolation not in _INTERP:
-            raise ValueError(f"interpolation 必須是 {tuple(_INTERP)} 之一")
+            raise ValueError(f"interpolation must be one of {tuple(_INTERP)}")
         if len(set(self.marker_ids)) != 4:
-            raise ValueError("marker_ids 必須是 4 個不同的 ID（TL、TR、BR、BL）")
+            raise ValueError("marker_ids must be 4 distinct IDs (TL, TR, BR, BL)")
         bad = set(self.marker_offsets_mm) - set(ROLE_NAMES)
         if bad:
-            raise ValueError(f"marker_offsets_mm 的鍵必須是 {ROLE_NAMES}，收到 {sorted(bad)}")
+            raise ValueError(f"marker_offsets_mm keys must be {ROLE_NAMES}, got {sorted(bad)}")
 
     @property
     def modules(self) -> int:
         return marker_modules(aruco_dictionary(self.aruco_dict))
 
     def quiet_zone_mm(self) -> float:
-        """make_markers 印的白邊寬（= 一格模組）。"""
+        """White margin printed by make_markers (= one module)."""
         return self.marker_size_mm / self.modules * QUIET_ZONE_MODULES
 
     def default_offset_mm(self) -> tuple[float, float]:
@@ -279,7 +279,7 @@ class RectifierConfig:
 
 @dataclass
 class LensIntrinsics:
-    """鏡頭內參（tools/calibrate_camera.py 產生）。K 為 3×3，dist 為 OpenCV 畸變係數。"""
+    """Camera intrinsics (from tools/calibrate_camera.py). K is 3x3, dist the OpenCV distortion coefficients."""
 
     K: np.ndarray
     dist: np.ndarray
@@ -293,25 +293,25 @@ class LensIntrinsics:
         self.image_size = (int(self.image_size[0]), int(self.image_size[1]))
 
     def for_size(self, size: tuple[int, int]) -> LensIntrinsics:
-        """換算到另一個影像大小（長寬比必須相同，例如 1920×1080 → 1280×720）。"""
+        """Convert to another image size (aspect ratio must match, e.g. 1920x1080 -> 1280x720)."""
         w, h = int(size[0]), int(size[1])
         w0, h0 = self.image_size
         if (w, h) == (w0, h0):
             return self
         sx, sy = w / w0, h / h0
         if abs(sx - sy) > 0.01 * max(sx, sy):
-            raise ValueError(f"內參是 {w0}x{h0}，影像是 {w}x{h}：長寬比不同，不能直接換算")
+            raise ValueError(f"intrinsics are {w0}x{h0}, image is {w}x{h}: different aspect ratios, can't convert directly")
         K = self.K.copy()
         K[0, 0] *= sx
         K[0, 1] *= sx
         K[1, 1] *= sy
-        K[0, 2] = sx * (self.K[0, 2] + 0.5) - 0.5  # 像素中心慣例
+        K[0, 2] = sx * (self.K[0, 2] + 0.5) - 0.5  # pixel-center convention
         K[1, 2] = sy * (self.K[1, 2] + 0.5) - 0.5
         return LensIntrinsics(K, self.dist.copy(), (w, h), self.rms_px, dict(self.meta))
 
     @property
     def fov_deg(self) -> tuple[float, float]:
-        """(水平, 垂直) 視角（度）。"""
+        """(horizontal, vertical) field of view (degrees)."""
         fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
         w, h = self.image_size
         hf = math.atan((cx + 0.5) / fx) + math.atan((w - 0.5 - cx) / fx)
@@ -350,17 +350,17 @@ class LensIntrinsics:
 
 @dataclass
 class RectifyResult:
-    """ScreenRectifier.process() 的結果。座標：原始鏡頭像素（未做畸變校正）。"""
+    """Result of ScreenRectifier.process(). Coordinates: raw camera pixels (not undistorted)."""
 
-    frame: Frame | None  # 校正後的螢幕影格；還沒有單應性時為 None
+    frame: Frame | None  # rectified screen frame; None while there is no homography
     state: str  # searching | acquiring | locked
     locked: bool
-    moved: bool  # 偵測到鏡頭移動且尚未重新鎖定（目前的單應性可能不準）
-    homography: np.ndarray | None  # 未畸變鏡頭像素 → 螢幕像素
-    corners_cam: np.ndarray | None  # (4, 2) 畫面四角 TL、TR、BR、BL
-    markers: dict[int, np.ndarray]  # 角色 0..3 → (4, 2) 本張偵測到的標記角點（已轉正）
-    detected: bool  # 本張有沒有跑標記偵測
-    reproj_err_px: float | None  # 最近一次驗證：標記位置與鎖定參考的差（各標記中位數）
+    moved: bool  # camera movement detected and not yet relocked (the current homography may be off)
+    homography: np.ndarray | None  # undistorted camera pixels -> screen pixels
+    corners_cam: np.ndarray | None  # (4, 2) picture corners TL, TR, BR, BL
+    markers: dict[int, np.ndarray]  # role 0..3 -> (4, 2) marker corners detected in this frame (orientation corrected)
+    detected: bool  # whether marker detection ran on this frame
+    reproj_err_px: float | None  # latest validation: difference between marker positions and the lock reference (median over markers)
     lock_progress: float  # 0..1
     mode: str  # "markers" | "manual"
     camera_size: tuple[int, int]
@@ -376,10 +376,10 @@ class RectifyResult:
 
 
 class ScreenRectifier:
-    """ArUco 標記 → 鏡頭到螢幕的單應性 → 校正後的螢幕影格。
+    """ArUco markers -> camera-to-screen homography -> rectified screen frame.
 
         rect = ScreenRectifier(RectifierConfig(marker_size_mm=60))
-        res = rect.process(camera_frame)      # RectifyResult；res.frame 是 1280×720 螢幕影格
+        res = rect.process(camera_frame)      # RectifyResult; res.frame is the 1280x720 screen frame
         uv = rect.screen_to_camera([[640, 360]])
         rect.draw(debug_img, res)
         rect.save("configs/screen_calib.json")
@@ -405,7 +405,7 @@ class ScreenRectifier:
         self._clear_geometry()
         self._clear_tracking()
 
-    # ---- 狀態 ----
+    # ---- state ----
 
     def _clear_geometry(self) -> None:
         self._H: np.ndarray | None = None
@@ -442,12 +442,12 @@ class ScreenRectifier:
 
     @property
     def homography(self) -> np.ndarray | None:
-        """未畸變鏡頭像素 → 螢幕像素（沒有內參時就是原始鏡頭像素）。"""
+        """Undistorted camera pixels -> screen pixels (raw camera pixels when there are no intrinsics)."""
         return None if self._H is None else self._H.copy()
 
     @property
     def corners_cam(self) -> np.ndarray | None:
-        """畫面四角（原始鏡頭像素，TL、TR、BR、BL）。"""
+        """Picture corners (raw camera pixels, TL, TR, BR, BL)."""
         return None if self._corners_raw is None else self._corners_raw.copy()
 
     @property
@@ -460,10 +460,10 @@ class ScreenRectifier:
             return 1.0
         return min(1.0, len(self._buf) / max(1, self.config.lock_frames))
 
-    # ---- 主流程 ----
+    # ---- main flow ----
 
     def process(self, frame: Frame | np.ndarray, *, detect: bool | None = None) -> RectifyResult:
-        """處理一張鏡頭影格。detect=None 依狀態決定要不要跑標記偵測。"""
+        """Process one camera frame. detect=None decides from the state whether to run marker detection."""
         t0 = time.perf_counter()
         if isinstance(frame, Frame):
             img = frame.bgr()
@@ -512,13 +512,13 @@ class ScreenRectifier:
         )
 
     def rectify(self, frame: Frame | np.ndarray) -> Frame | None:
-        """process() 的簡寫：只回傳校正後影格。"""
+        """Shorthand for process(): returns only the rectified frame."""
         return self.process(frame).frame
 
     def _should_detect(self) -> bool:
         if self._state != LOCKED:
             return True
-        if not self._ref:  # 手動校正、沒有參考標記：偵測也沒用
+        if not self._ref:  # manual calibration with no reference markers: detection is useless
             return False
         if self._moved and not self.config.auto_relock:
             return False
@@ -541,9 +541,9 @@ class ScreenRectifier:
             med = np.median(np.stack([b[0] for b in self._buf]), axis=0)
             if float(np.abs(corners_u - med).max()) > cfg.stable_px:
                 self._outliers += 1
-                if self._outliers < 2:  # 單張離群值（雜訊、手擋到）先忽略
+                if self._outliers < 2:  # ignore a single outlier frame (noise, a hand in the way) at first
                     return
-                self._buf.clear()  # 連續兩張都不一樣：鏡頭真的換位置了，重新累積
+                self._buf.clear()  # two different frames in a row: the camera really moved, accumulate again
         self._outliers = 0
         self._buf.append((corners_u.copy(), {r: m.copy() for r, m in markers.items()}))
         self._state = ACQUIRING
@@ -571,7 +571,7 @@ class ScreenRectifier:
         if not self._ref:
             return
         errs = [float(np.linalg.norm(markers[r] - self._ref[r], axis=1).mean()) for r in markers if r in self._ref]
-        if not errs:  # 標記都被擋住：維持鎖定，下一輪再驗證
+        if not errs:  # all markers blocked: keep the lock, validate next round
             self._force_detect = False
             return
         err = float(np.median(errs))
@@ -582,16 +582,16 @@ class ScreenRectifier:
             self._force_detect = False
             return
         self._suspect += 1
-        self._force_detect = True  # 可疑：下一張馬上再驗證
+        self._force_detect = True  # suspicious: validate again on the very next frame
         if self._suspect < max(1, cfg.motion_confirm):
             return
-        # 確認鏡頭移動
+        # Confirm camera movement
         self._suspect = 0
         self._force_detect = False
         self._moved = True
         self.motion_events += 1
         self._note = f"camera moved ({err:.1f}px)"
-        log.info("偵測到鏡頭移動：重投影誤差 %.2f px", err)
+        log.info("camera movement detected: reprojection error %.2f px", err)
         if not cfg.auto_relock:
             return
         self._ref = {}
@@ -599,13 +599,13 @@ class ScreenRectifier:
         self._outliers = 0
         self._state = SEARCHING
         if corners_u is not None:
-            self._acquire(markers, corners_u)  # 先用本張的即時估計，同時開始重新累積
+            self._acquire(markers, corners_u)  # use this frame's live estimate first, while accumulating again
 
-    # ---- 標記 ----
+    # ---- markers ----
 
     def detect_markers(self, img: np.ndarray) -> dict[int, np.ndarray]:
-        """偵測四個角色的標記。回傳 角色(0..3) → (4, 2) 原始鏡頭像素角點，已依螢幕方向轉正
-        （索引 0 是標記在螢幕上的左上角）。同一個 ID 出現多次時，取最接近參考位置或最大的。"""
+        """Detect markers for the four roles. Returns role (0..3) -> (4, 2) corners in raw camera pixels, orientation corrected to the screen
+        (index 0 is the marker's top-left on screen). When the same ID appears more than once, take the one closest to the reference position, or the largest."""
         gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self._detector.detectMarkers(gray)
         if ids is None or len(ids) == 0:
@@ -656,7 +656,7 @@ class ScreenRectifier:
         return q
 
     def estimate_corners(self, markers: dict[int, np.ndarray]) -> np.ndarray | None:
-        """四個標記 → 畫面四角（原始鏡頭像素）；看不到全部或形狀不合理回傳 None。"""
+        """Four markers -> picture corners (raw camera pixels); None if not all are visible or the shape is unreasonable."""
         q = self._corners_from_markers_u(markers)
         return None if q is None else self._distort(q)
 
@@ -667,10 +667,10 @@ class ScreenRectifier:
         o = (p - local[INNER_CORNER[role]]) * INWARD_SIGN[role]
         return float(o[0]), float(o[1])
 
-    # ---- 鎖定控制 ----
+    # ---- lock control ----
 
     def lock(self) -> bool:
-        """立刻鎖定（用目前累積影格的中位數）。沒有估計時回傳 False。"""
+        """Lock immediately (median of the frames accumulated so far). Returns False if there is no estimate."""
         if self._state == LOCKED:
             return True
         if self._buf:
@@ -679,13 +679,13 @@ class ScreenRectifier:
         return False
 
     def unlock(self) -> None:
-        """解除鎖定、重新搜尋標記。保留目前的單應性讓輸出不中斷，直到有新的估計。"""
+        """Unlock and search for markers again. Keeps the current homography so output continues until there is a new estimate."""
         self._clear_tracking()
         if self.mode == "manual":
             self.mode = "markers"
 
     def reset(self) -> None:
-        """全部重來（含單應性、標記方向、亮度正規化狀態）。不清除設定中的偏移校正。"""
+        """Start over completely (homography, marker orientation, brightness normalization state). Offset calibration in the settings is kept."""
         self._clear_tracking()
         self._clear_geometry()
         self._orient_shift.clear()
@@ -694,19 +694,19 @@ class ScreenRectifier:
     def set_manual_corners(
         self, corners_cam: Any, image: np.ndarray | None = None, *, calibrate_offsets: bool = True
     ) -> dict[str, tuple[float, float]]:
-        """手動 4 點校正：corners_cam 是原始鏡頭像素的畫面四角（TL、TR、BR、BL）。
+        """Manual 4-point calibration: corners_cam are the picture corners in raw camera pixels (TL, TR, BR, BL).
 
-        給 image 且看得到標記時：記下標記參考位置（之後可偵測鏡頭移動），並在 calibrate_offsets
-        時反推每個看得到的標記的偏移，寫進 config.marker_offsets_mm。回傳求得的偏移。
+        With image given and markers visible: record the marker reference positions (for later camera-movement detection), and with calibrate_offsets
+        derive the offset of each visible marker and write it into config.marker_offsets_mm. Returns the derived offsets.
         """
         q_raw = np.asarray(corners_cam, np.float64).reshape(4, 2)
         if image is not None:
             self._ensure_camera_size((image.shape[1], image.shape[0]))
         if self._cam_size is None:
-            raise RuntimeError("還不知道鏡頭影像大小：請提供 image，或先 process() 一張影格")
+            raise RuntimeError("camera image size unknown yet: pass image, or process() a frame first")
         q_u = self._undistort(q_raw)
         if not quad_is_valid(q_u):
-            raise ValueError("四個點必須依 左上、右上、右下、左下 的順序點選，並構成凸四邊形")
+            raise ValueError("the four points must be clicked in top-left, top-right, bottom-right, bottom-left order and form a convex quadrilateral")
         offsets: dict[str, tuple[float, float]] = {}
         ref: dict[int, np.ndarray] = {}
         if image is not None:
@@ -721,7 +721,7 @@ class ScreenRectifier:
         self._lock(q_u, ref)
         return offsets
 
-    # ---- 座標轉換 ----
+    # ---- coordinate conversion ----
 
     def _screen_rect(self) -> np.ndarray:
         w, h = self.config.out_size
@@ -751,33 +751,33 @@ class ScreenRectifier:
         return img.reshape(-1, 2)
 
     def screen_to_camera(self, points: Any, *, normalized: bool = False) -> np.ndarray:
-        """螢幕座標 → 原始鏡頭像素（疊圖用）。normalized=True 時輸入是 0..1 正規化座標。
-        輸入形狀 (2,)、(N, 2) 或 (N, 1, 2)，輸出同形狀。"""
+        """Screen coordinates -> raw camera pixels (for overlays). With normalized=True the input is 0..1 normalized coordinates.
+        Input shape (2,), (N, 2) or (N, 1, 2); output has the same shape."""
         if self._Hinv is None:
-            raise RuntimeError("還沒有單應性：尚未偵測到四個標記，也沒有載入校正")
+            raise RuntimeError("no homography yet: four markers not detected and no calibration loaded")
         p, shape = _as_points(points)
         if normalized:
             p = p * np.asarray(self.config.out_size, np.float64) - 0.5
         return self._distort(apply_homography(self._Hinv, p)).reshape(shape)
 
     def camera_to_screen(self, points: Any, *, normalized: bool = False) -> np.ndarray:
-        """原始鏡頭像素 → 螢幕座標（normalized=True 時輸出 0..1）。"""
+        """Raw camera pixels -> screen coordinates (0..1 output with normalized=True)."""
         if self._H is None:
-            raise RuntimeError("還沒有單應性：尚未偵測到四個標記，也沒有載入校正")
+            raise RuntimeError("no homography yet: four markers not detected and no calibration loaded")
         p, shape = _as_points(points)
         s = apply_homography(self._H, self._undistort(p))
         if normalized:
             s = (s + 0.5) / np.asarray(self.config.out_size, np.float64)
         return s.reshape(shape)
 
-    # ---- 影像 ----
+    # ---- image ----
 
     def _ensure_camera_size(self, size: tuple[int, int]) -> None:
         size = (int(size[0]), int(size[1]))
         if self._cam_size == size:
             return
         if self._cam_size is not None:
-            log.warning("鏡頭影像大小改變 %s → %s：校正失效，重新搜尋", self._cam_size, size)
+            log.warning("camera image size changed %s -> %s: calibration invalid, searching again", self._cam_size, size)
             self.reset()
             self._note = "camera size changed"
         self._cam_size = size
@@ -796,15 +796,15 @@ class ScreenRectifier:
             return cv2.warpPerspective(src, self._H, (w, h), flags=interp,
                                        borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
         if self._maps is None:
-            # 輸出像素 p → 原始鏡頭像素 = distort(K⁻¹ H⁻¹ p)；initUndistortRectifyMap 用
-            # (newK·R)⁻¹ 把輸出像素轉到正規化座標，所以 newK = H·K、R = I 就是我們要的合成映射。
+            # Output pixel p -> raw camera pixel = distort(K⁻¹ H⁻¹ p); initUndistortRectifyMap uses
+            # (newK·R)⁻¹ to map output pixels to normalized coordinates, so newK = H·K, R = I is exactly the combined mapping we want.
             self._maps = cv2.initUndistortRectifyMap(self._K, self._dist, np.eye(3), self._H @ self._K,
                                                      (w, h), cv2.CV_16SC2)
         return cv2.remap(src, self._maps[0], self._maps[1], interp,
                          borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
 
     def set_photometric_reference(self, screen_img: np.ndarray | None) -> None:
-        """用一張螢幕影像（例如乾淨的 Remote Play 畫面或某張校正後畫面）的百分位數當參考；None = 用固定目標。"""
+        """Use the percentiles of a screen image (e.g. a clean Remote Play picture or a rectified frame) as the reference; None = fixed target."""
         if screen_img is None:
             self._photo_ref = None
         else:
@@ -830,10 +830,10 @@ class ScreenRectifier:
         lut = np.clip(np.arange(256.0)[:, None] * self._photo_gain + self._photo_offset, 0, 255)
         return cv2.LUT(img, np.round(lut).astype(np.uint8).reshape(256, 1, 3))
 
-    # ---- 除錯疊圖 ----
+    # ---- debug overlay ----
 
     def draw(self, img: np.ndarray, result: RectifyResult | None = None, *, grid: bool = True) -> np.ndarray:
-        """在原始鏡頭影像上畫：偵測到的標記、內角、鎖定參考位置、畫面四邊形與格線、狀態文字。"""
+        """Draw on the raw camera image: detected markers, inner corners, lock reference positions, picture quadrilateral and grid, status text."""
         state = result.state if result is not None else self._state
         moved = result.moved if result is not None else self._moved
         color = _state_color(state, moved)
@@ -875,7 +875,7 @@ class ScreenRectifier:
         for ln in lines:
             cv2.polylines(img, [_fx(self.screen_to_camera(ln))], False, dim, 1, cv2.LINE_AA, shift=4)
 
-    # ---- 存檔 ----
+    # ---- saving ----
 
     def to_dict(self) -> dict[str, Any]:
         def pts(a: np.ndarray | None) -> list[list[float]] | None:
@@ -909,7 +909,7 @@ class ScreenRectifier:
     def load(
         cls, path: str | Path, *, intrinsics: LensIntrinsics | None = None, **overrides: Any
     ) -> ScreenRectifier:
-        """讀校正 JSON（含設定）。overrides 覆寫設定欄位，例如 blur_sigma=0。"""
+        """Read a calibration JSON (including settings). overrides replace settings fields, e.g. blur_sigma=0."""
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         cfg = RectifierConfig.from_dict(d.get("config") or {})
         if overrides:
@@ -921,10 +921,10 @@ class ScreenRectifier:
         return r
 
     def load_calibration(self, src: str | Path | dict[str, Any]) -> None:
-        """只載入幾何校正（四角、參考標記、標記方向、個別偏移、亮度參考），沿用目前的其他設定。"""
+        """Load only the geometric calibration (corners, reference markers, marker orientation, per-marker offsets, brightness reference), keeping the other current settings."""
         d = src if isinstance(src, dict) else json.loads(Path(src).read_text(encoding="utf-8"))
         if d.get("kind") not in (None, "opgta6.screen_calibration"):
-            raise ValueError(f"不是螢幕校正檔：kind={d.get('kind')!r}")
+            raise ValueError(f"not a screen calibration file: kind={d.get('kind')!r}")
         offs = ((d.get("config") or {}).get("marker_offsets_mm")) or {}
         if offs:
             self.config.marker_offsets_mm = {str(k): (float(v[0]), float(v[1])) for k, v in offs.items()}
@@ -946,21 +946,21 @@ class ScreenRectifier:
                for k, v in (d.get("reference_markers") or {}).items() if v is not None}
         if d.get("locked", True):
             self._lock(corners_u, ref)
-            self._force_detect = bool(ref)  # 第一張就驗證（鏡頭可能在存檔後被動過）
+            self._force_detect = bool(ref)  # validate on the first frame (the camera may have been moved since saving)
         else:
             self._set_corners(corners_u)
 
 
 # ---------------------------------------------------------------------------
-# 包成 FrameSource
+# Wrap as a FrameSource
 # ---------------------------------------------------------------------------
 
 
 class RectifiedSource:
-    """把鏡頭來源包成「已校正的螢幕畫面」來源（實作 FrameSource），感知模組可以直接吃。
+    """Wrap a camera source as a "rectified screen picture" source (implements FrameSource) that perception modules can consume directly.
 
-    還沒有單應性的影格會被略過（read() 回傳 None，就像逾時）；最近的原始影格與 RectifyResult
-    放在 last_raw / last_result，給 UI 畫鏡頭畫面用。
+    Frames without a homography yet are skipped (read() returns None, like a timeout); the latest raw frame and RectifyResult
+    are kept in last_raw / last_result for the UI to draw the camera picture.
     """
 
     def __init__(self, source: FrameSource, rectifier: ScreenRectifier | None = None) -> None:
@@ -991,12 +991,12 @@ class RectifiedSource:
 
 
 # ---------------------------------------------------------------------------
-# 繪圖小工具
+# Drawing helpers
 # ---------------------------------------------------------------------------
 
 
 def _fx(pts: np.ndarray) -> np.ndarray:
-    """浮點座標 → cv2 繪圖用的 4 位元定點（shift=4）。"""
+    """Float coordinates -> 4-bit fixed point for cv2 drawing (shift=4)."""
     return np.round(np.asarray(pts, np.float64).reshape(-1, 2) * 16).astype(np.int32)
 
 

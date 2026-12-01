@@ -1,12 +1,12 @@
-"""HUD 小地圖（仿 GTA 雷達）：左下圓角矩形、車頭朝上、粉紅色 GPS 路線。
+"""HUD minimap (GTA-radar style): rounded rectangle at bottom left, car heading up, pink GPS route.
 
-幾何完全依 docs/ARCHITECTURE.md「模擬器 HUD 與鏡頭預設」，感知模組
-（opgta6/vision/minimap.py 的 MinimapRoute）的預設值要與這裡對得上：
-- 正規化範圍 x ∈ [0.015, 0.175]、y ∈ [0.73, 0.97]（圓角矩形）
-- 車頭朝上；玩家箭頭在小地圖矩形內 (0.5, 0.62)
-- 道路淺灰、背景深色；GPS 路線粉紅 RGB(255, 64, 200)，沿我方行車方向兩車道的中心，
-  線寬約畫面高度的 1.2%
-- 比例：1280×720 畫面上 1 像素約 1.5 公尺（其他解析度依畫面高度等比例縮放）
+Geometry follows docs/ARCHITECTURE.md, "Simulator HUD and camera defaults", exactly; the perception module's
+defaults (MinimapRoute in opgta6/vision/minimap.py) must match it:
+- normalized extent x in [0.015, 0.175], y in [0.73, 0.97] (rounded rectangle)
+- car heading up; player arrow at (0.5, 0.62) within the minimap rectangle
+- roads light gray, dark background; GPS route pink RGB(255, 64, 200), along the center of our two travel lanes,
+  line width about 1.2% of the picture height
+- scale: 1 pixel is about 1.5 meters on a 1280x720 picture (other resolutions scale with picture height)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import numpy as np
 
 from .course import Course
 
-SUBPIX = 4  # cv2 繪圖的次像素位元數
+SUBPIX = 4  # sub-pixel bits for cv2 drawing
 SUBPIX_SCALE = 1 << SUBPIX
 
 
@@ -29,33 +29,33 @@ class MinimapSpec:
     x1: float = 0.175
     y0: float = 0.73
     y1: float = 0.97
-    arrow_x: float = 0.5  # 玩家箭頭（小地圖矩形內的正規化座標）
+    arrow_x: float = 0.5  # player arrow (normalized coordinates within the minimap rectangle)
     arrow_y: float = 0.62
     route_rgb: tuple[int, int, int] = (255, 64, 200)
-    route_thickness_frac: float = 0.012  # 路線線寬 / 畫面高度
-    meters_per_px_720: float = 1.5  # 720 p 畫面上每像素公尺數
-    road_thickness_m: float = 21.0  # 小地圖上道路畫得比實際寬（GTA 風格）
+    route_thickness_frac: float = 0.012  # route line width / picture height
+    meters_per_px_720: float = 1.5  # meters per pixel on a 720p picture
+    road_thickness_m: float = 21.0  # roads drawn wider than real on the minimap (GTA style)
     road_rgb: tuple[int, int, int] = (178, 182, 186)
     bg_rgb: tuple[int, int, int] = (44, 52, 58)
     border_rgb: tuple[int, int, int] = (20, 22, 24)
-    corner_radius_frac: float = 0.014  # 圓角半徑 / 畫面高度
+    corner_radius_frac: float = 0.014  # corner radius / picture height
     route_ahead_m: float = 500.0
     arrow_rgb: tuple[int, int, int] = (245, 245, 245)
-    arrow_len_frac: float = 0.024  # 箭頭長 / 畫面高度
+    arrow_len_frac: float = 0.024  # arrow length / picture height
 
 
 @dataclass(frozen=True)
 class MinimapGeometry:
-    """小地圖的像素幾何（給感知模組與測試用）。"""
+    """Pixel geometry of the minimap (for the perception module and tests)."""
 
     x0: int
     y0: int
     x1: int
     y1: int
-    arrow_u: float  # 箭頭中心（整張畫面像素座標）
+    arrow_u: float  # arrow center (full-picture pixel coordinates)
     arrow_v: float
     meters_per_px: float
-    route_width_px: float  # 路線寬（像素，= 1.2% 畫面高）
+    route_width_px: float  # route width (pixels, = 1.2% of picture height)
     route_bgr: tuple[int, int, int]
 
     @property
@@ -102,17 +102,17 @@ class MinimapRenderer:
         self.geom = minimap_geometry(width, height, self.spec)
         g = self.geom
         self.w, self.h = g.width, g.height
-        self.ax = self.spec.arrow_x * self.w  # 箭頭在小畫布內的座標
+        self.ax = self.spec.arrow_x * self.w  # arrow coordinates on the small canvas
         self.ay = self.spec.arrow_y * self.h
         self.mpp = g.meters_per_px
-        # 線寬用「公尺寬的帶狀多邊形」畫，寬度精確（cv2 粗線寬度只能是奇數像素）。
-        # cv2.fillPoly 兩側邊界像素都會填，實際寬度約多 1 px → 每側內縮 0.5 px 補償。
+        # Width is drawn as a "meters-wide band polygon" for exact width (cv2 thick lines can only be odd pixel widths).
+        # cv2.fillPoly fills boundary pixels on both sides, so the real width is about 1 px more -> inset each side by 0.5 px to compensate.
         self.road_half_m = 0.5 * self.spec.road_thickness_m - 0.5 * self.mpp
         self.route_half_m = 0.5 * self.spec.route_thickness_frac * height * self.mpp - 0.5 * self.mpp
         self.canvas = np.empty((self.h, self.w, 3), np.uint8)
         r = int(round(self.spec.corner_radius_frac * height))
         self.mask = _rounded_rect_mask(self.w, self.h, r)
-        # 外框：遮罩邊緣一圈
+        # Border: a ring around the mask edge
         er = cv2.erode(self.mask, np.ones((3, 3), np.uint8))
         self.border = (self.mask > 0) & (er == 0)
         cs = course.samples(2.0)
@@ -125,7 +125,7 @@ class MinimapRenderer:
         self.route_l = cs.offset(tc + self.route_half_m)
         self.route_r = cs.offset(tc - self.route_half_m)
         self.ds = course.length / len(cs.s)
-        # 可見半徑：箭頭到最遠角落 + 道路寬
+        # Visible radius: arrow to farthest corner + road width
         far = max(math.hypot(px - self.ax, py - self.ay) for px in (0, self.w) for py in (0, self.h))
         self.view_r = far * self.mpp + self.road_half_m + 10.0
         self.arrow_len = max(6.0, self.spec.arrow_len_frac * height)
@@ -136,7 +136,7 @@ class MinimapRenderer:
         return np.concatenate([a, b[::-1]])
 
     def _to_px(self, x: np.ndarray, y: np.ndarray, ox: float, oy: float, heading: float) -> np.ndarray:
-        """世界 → 小畫布像素（heading 方向朝上）。回傳 (N, 2) int32（含次像素位元）。"""
+        """World -> small-canvas pixels (heading direction up). Returns (N, 2) int32 (with sub-pixel bits)."""
         c, s = math.cos(heading), math.sin(heading)
         dx, dy = x - ox, y - oy
         fwd = dx * c + dy * s
@@ -146,12 +146,12 @@ class MinimapRenderer:
         return np.round(np.stack([u, v], axis=1) * SUBPIX_SCALE).astype(np.int32)
 
     def render(self, img: np.ndarray, x: float, y: float, map_heading: float, s_car: float, arrow_yaw: float | None = None) -> None:
-        """畫到 img（整張畫面）上。x, y：玩家位置；map_heading：朝上的方向；s_car：玩家沿賽道位置。"""
+        """Draw onto img (full picture). x, y: player position; map_heading: direction pointing up; s_car: player position along the course."""
         sp = self.spec
         cv = self.canvas
         cv[:] = _bgr(sp.bg_rgb)
         n = len(self.cs.s)
-        # 道路：中心線在可見半徑內的連續段，畫成固定公尺寬的帶狀多邊形
+        # Roads: continuous runs of the center line within the visible radius, drawn as fixed meters-wide band polygons
         near = (self.cx_ - x) ** 2 + (self.cy_ - y) ** 2 < self.view_r**2
         polys = []
         for idx in _runs(near):
@@ -159,7 +159,7 @@ class MinimapRenderer:
             polys.append(self._strip(self.road_l, self.road_r, idx, x, y, map_heading))
         if polys:
             cv2.fillPoly(cv, polys, _bgr(sp.road_rgb), cv2.LINE_AA, SUBPIX)
-        # GPS 路線：從玩家所在 s 往前 route_ahead_m，沿我方兩車道中心（-3.5 m），寬 = 1.2% 畫面高
+        # GPS route: from the player's s forward route_ahead_m, along the center of our two lanes (-3.5 m), width = 1.2% of picture height
         i0 = int(math.ceil(s_car / self.ds)) % n
         cnt = int(sp.route_ahead_m / self.ds)
         idx = (i0 + np.arange(cnt)) % n
@@ -171,8 +171,8 @@ class MinimapRenderer:
         ry = np.concatenate([[ry0], self.route_r[1][idx]])
         route = np.concatenate([self._to_px(lx, ly, x, y, map_heading), self._to_px(rx, ry, x, y, map_heading)[::-1]])
         cv2.fillPoly(cv, [route], self.geom.route_bgr, cv2.LINE_AA, SUBPIX)
-        # 玩家箭頭
-        a = 0.0 if arrow_yaw is None else -(arrow_yaw - map_heading)  # 影像中順時針為正
+        # Player arrow
+        a = 0.0 if arrow_yaw is None else -(arrow_yaw - map_heading)  # clockwise positive in the image
         L = self.arrow_len
         pts = np.array([[0.0, -0.55 * L], [0.42 * L, 0.45 * L], [0.0, 0.22 * L], [-0.42 * L, 0.45 * L]])
         ca, sa = math.cos(a), math.sin(a)
@@ -187,7 +187,7 @@ class MinimapRenderer:
 
 
 def _runs(mask: np.ndarray) -> list[np.ndarray]:
-    """循環布林陣列中連續 True 的索引段（含頭尾相接）。"""
+    """Index runs of consecutive True in a circular boolean array (including wrap-around)."""
     n = len(mask)
     if not mask.any():
         return []

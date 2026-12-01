@@ -1,4 +1,4 @@
-"""模擬器假 bridge 的仲裁規則（與 rpb_protocol.h 相同）、延遲線、影格佇列：純邏輯、決定性。"""
+"""Simulator fake bridge: arbitration rules (same as rpb_protocol.h), delay line, frame queue. Pure logic, deterministic."""
 
 import numpy as np
 
@@ -27,9 +27,9 @@ def test_fresh_autopilot_passes_then_watchdog_neutralizes():
     st = a.update(1000 * MS, c, 1000 * MS, False, Pad())
     assert st.ap_output and st.output.lx == 12000 and st.output.r2 == 200
     assert st.flags & P.TEL_AP_OUTPUT and not st.flags & P.TEL_WATCHDOG
-    st = a.update(1100 * MS, c, 1000 * MS, False, Pad())  # 剛好 100 ms：仍有效
+    st = a.update(1100 * MS, c, 1000 * MS, False, Pad())  # exactly 100 ms: still valid
     assert st.ap_output
-    st = a.update(1100 * MS + 1, c, 1000 * MS, False, Pad())  # > 100 ms：逾時
+    st = a.update(1100 * MS + 1, c, 1000 * MS, False, Pad())  # > 100 ms: timed out
     assert not st.ap_output and st.output == Pad()
     assert st.flags & P.TEL_WATCHDOG and not st.flags & P.TEL_AP_OUTPUT
     assert a.watchdog_trips == 1
@@ -54,10 +54,10 @@ def test_estop_outputs_human_or_neutral():
     a = Arbiter()
     st = a.update(0, _cmd(1, flags=P.CMD_AUTOPILOT | P.CMD_ESTOP, r2=255), 0, False, Pad())
     assert not st.ap_output and st.output == Pad() and st.flags & P.TEL_ESTOP
-    human = Pad(lx=3000, l2=10)  # 低於門檻的人類輸入照樣放行
+    human = Pad(lx=3000, l2=10)  # human input below the threshold still passes through
     st = a.update(1 * MS, _cmd(2, flags=P.CMD_AUTOPILOT | P.CMD_ESTOP, r2=255), 1 * MS, True, human)
     assert st.output == human and st.flags & P.TEL_GAMEPAD
-    st = a.update(2 * MS, _cmd(3, r2=255), 2 * MS, True, Pad())  # 下一筆不帶 ESTOP → 恢復
+    st = a.update(2 * MS, _cmd(3, r2=255), 2 * MS, True, Pad())  # next command without ESTOP -> resume
     assert st.ap_output and not st.estop
 
 
@@ -67,12 +67,12 @@ def test_human_override_and_500ms_hold():
     ap = _cmd(1, lx=-10000, r2=100)
     st = a.update(t, ap, t, True, Pad())
     assert st.ap_output
-    # 人類推搖桿超過 8192 → 立刻讓手
+    # human pushes the stick past 8192 -> yield immediately
     t = 10 * MS
     st = a.update(t, ap, t, True, Pad(lx=9000))
     assert not st.ap_output and st.output.lx == 9000 and st.flags & P.TEL_OVERRIDE
     t_last = t
-    # 放開後保持 500 ms（輸出人類目前的值 = 中立）
+    # hold for 500 ms after release (output the human's current value = neutral)
     for dt in (100, 300, 500):
         t = t_last + dt * MS
         st = a.update(t, ap, t, True, Pad())
@@ -93,7 +93,7 @@ def test_human_thresholds_match_header():
         a = Arbiter()
         st = a.update(0, _cmd(1), 0, True, pad)
         assert st.human_active == active, pad
-    # 沒有手把時人類輸入不算
+    # human input does not count when no gamepad is connected
     st = Arbiter().update(0, _cmd(1), 0, False, Pad(lx=30000))
     assert st.ap_output
 
@@ -102,7 +102,7 @@ def test_delay_line_lookup():
     d = DelayLine()
     assert d.at(123) == Pad()
     d.push(100, Pad(lx=1))
-    d.push(200, Pad(lx=1))  # 相同值不重複記錄
+    d.push(200, Pad(lx=1))  # identical values are not recorded twice
     d.push(300, Pad(lx=2))
     assert d.at(99) == Pad()
     assert d.at(100).lx == 1 and d.at(299).lx == 1 and d.at(300).lx == 2 and d.at(10**12).lx == 2
@@ -115,6 +115,6 @@ def test_frame_queue_releases_latest_due():
         q.put(QueuedFrame(release_ns=100 + 10 * k, t_source_ns=k, game_frame=k, nv12=z))
     assert q.take_released(99) is None
     f = q.take_released(115)
-    assert f is not None and f.game_frame == 1  # 0 已過期被丟棄，回傳最新可發佈的 1
+    assert f is not None and f.game_frame == 1  # 0 expired and was dropped; returns the newest publishable frame, 1
     assert q.take_released(115) is None
     assert q.take_released(1000).game_frame == 2

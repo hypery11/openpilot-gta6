@@ -1,12 +1,12 @@
-"""系統辨識：量出遊戲車輛的「搖桿 → 曲率」增益表 G(v)、指令死時間與轉向平滑時間常數。
+"""System identification: measure the game car's "stick → curvature" gain table G(v), the command dead time and the steering smoothing time constant.
 
-  uv run python tools/sysid.py record --throttle 0.30      # 在空曠處（機場、停車場）自動打方向盤階躍
-  uv run python tools/sysid.py record --throttle 0.45      # 換不同油門＝不同車速，多錄幾次
-  uv run python tools/sysid.py fit logs/sysid_*.jsonl      # 擬合並寫入 configs/gains.json
+  uv run python tools/sysid.py record --throttle 0.30      # automatic steering steps in an open area (airport, parking lot)
+  uv run python tools/sysid.py record --throttle 0.45      # different throttle = different speed; record several times
+  uv run python tools/sysid.py fit logs/sysid_*.jsonl      # fit and write configs/gains.json
 
-record 會：以固定油門加速 → 車速穩定後依序打 ±u 的方向盤階躍（u = 0.05…0.35，每段 2 秒）→ 煞停。
-量測來自感知層：車速（openpilot 位姿或光流）、偏航率（同上）。實體手把一動就中止。
-建議先跑 tools/latency_test.py，並確認畫面上 v_est 大致合理（不準的話先調 perception.speed_scale）。
+record: accelerates at a fixed throttle → once speed settles, applies ±u steering steps in order (u = 0.05…0.35, 2 seconds each) → brakes to a stop.
+Measurements come from the perception layer: speed (openpilot pose or optical flow), yaw rate (same). Any input on the physical controller aborts.
+Run tools/latency_test.py first and check that v_est on screen is roughly right (if not, tune perception.speed_scale first).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def cmd_record(args) -> None:
     from opgta6.sources.remoteplay import ShmSource
 
     cfg = load_config(args.config)
-    cfg.perception.detector = False  # 辨識時不需要
+    cfg.perception.detector = False  # not needed for identification
     src = ShmSource(cfg.bridge.shm)
     src.start()
     perc = PerceptionPipeline(cfg)
@@ -47,9 +47,9 @@ def cmd_record(args) -> None:
     fh = open(out, "w")
     steer = thr = brk = 0.0
     phase = "accel"
-    print(f"記錄到 {out}；按 Ctrl-C 中止（會送中立值）")
+    print(f"recording to {out}; press Ctrl-C to abort (sends neutral values)")
 
-    # 動作序列：(名稱, 秒數, steer)
+    # action sequence: (name, seconds, steer)
     seq: list[tuple[str, float, float]] = []
     for u in STEPS:
         seq += [(f"step+{u}", args.step_s, u), ("hold0", args.gap_s, 0.0), (f"step-{u}", args.step_s, -u), ("hold0", args.gap_s, 0.0)]
@@ -62,7 +62,7 @@ def cmd_record(args) -> None:
             now = time.monotonic()
             telem, _ = rx.latest()
             if telem is not None and telem.override:
-                print("偵測到人類操作 → 中止")
+                print("human input detected → abort")
                 break
             if f is not None:
                 plan = perc.process(f)
@@ -78,14 +78,14 @@ def cmd_record(args) -> None:
                     cv2.imshow("sysid", cv2.resize(img, None, fx=0.6, fy=0.6))
                     if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                         break
-            # 狀態機
+            # state machine
             if phase == "accel":
                 steer, thr, brk = 0.0, args.throttle, 0.0
                 recent = [x for t, x in v_hist if t > now - 2.0]
                 stable = len(recent) > 10 and (max(recent) - min(recent)) < 0.4
                 if (stable and now - t_start > 4.0) or now - t_start > args.accel_timeout:
                     phase, seq_i, seg_t0 = "steps", 0, now
-                    print(f"車速穩定（{np.mean(recent) if recent else float('nan'):.1f} m/s），開始階躍")
+                    print(f"speed settled ({np.mean(recent) if recent else float('nan'):.1f} m/s), starting steps")
             elif phase == "steps":
                 name, dur, u = seq[seq_i]
                 steer = u
@@ -111,11 +111,11 @@ def cmd_record(args) -> None:
         fh.close()
         rx.stop()
         src.stop()
-    print(f"完成：{out}")
+    print(f"done: {out}")
 
 
 def fit_steps(rows: list[dict], settle_frac: float = 0.6) -> list[dict]:
-    """每個階躍段：取後 (1 - settle_frac) 的平均偏航率與車速 → κ、G；並估死時間與時間常數。"""
+    """For each step segment: mean yaw rate and speed over the last (1 - settle_frac) → κ, G; also estimates dead time and time constant."""
     segs: list[dict] = []
     cur: list[dict] = []
     for r in rows + [{"steer": None, "phase": "end"}]:
@@ -131,7 +131,7 @@ def fit_steps(rows: list[dict], settle_frac: float = 0.6) -> list[dict]:
                 if np.isfinite(yaw_ss) and np.isfinite(v_ss) and v_ss > 1.0:
                     k = yaw_ss / v_ss
                     seg = {"u": u, "v": float(v_ss), "yaw_ss": float(yaw_ss), "kappa": float(k), "G": float(-k / u)}
-                    # 死時間：偏航率首次達穩態 10%；時間常數：10%→63% 的時間
+                    # dead time: yaw rate first reaches 10% of steady state; time constant: time from 10%→63%
                     frac = yaw / yaw_ss if abs(yaw_ss) > 1e-4 else np.zeros_like(yaw)
                     i10 = np.argmax(frac >= 0.1) if np.any(frac >= 0.1) else None
                     i63 = np.argmax(frac >= 0.63) if np.any(frac >= 0.63) else None
@@ -154,13 +154,13 @@ def cmd_fit(args) -> None:
     rows.sort(key=lambda r: r["t"])
     segs = fit_steps(rows)
     if not segs:
-        print("沒有可用的階躍段（車速或偏航率量測缺失？）")
+        print("no usable step segments (missing speed or yaw-rate measurements?)")
         return
     print(f"{'u':>6} {'v m/s':>7} {'κ 1/m':>9} {'G':>7} {'proxy':>7} {'dead s':>7} {'tau s':>7}")
     for s in segs:
         print(f"{s['u']:+6.2f} {s['v']:7.2f} {s['kappa']:+9.4f} {s['G']:7.4f} {proxy_gain(s['v']):7.4f} "
               f"{s.get('dead_s', float('nan')):7.2f} {s.get('tau_s', float('nan')):7.2f}")
-    # 只用小幅階躍（線性區）估 G(v)：|u| <= 0.2
+    # estimate G(v) only from small steps (linear region): |u| <= 0.2
     lin = [s for s in segs if abs(s["u"]) <= 0.2 and s["G"] > 0]
     bins = np.array([0, 5, 10, 15, 20, 25, 30, 40], float)
     vs, gs = [], []
@@ -172,13 +172,13 @@ def cmd_fit(args) -> None:
     if len(vs) >= 2:
         table = GainTable(v=vs, g=gs)
     elif len(vs) == 1:
-        # 只有一個車速：以代理模型的形狀縮放
+        # only one speed: scale the proxy model's shape
         scale = gs[0] / proxy_gain(vs[0])
         base = GainTable()
         table = GainTable(v=base.v, g=[g * scale for g in base.g])
-        print(f"只有一個車速點，用代理模型形狀 × {scale:.2f}")
+        print(f"only one speed point; using the proxy model shape × {scale:.2f}")
     else:
-        print("線性區沒有有效資料")
+        print("no valid data in the linear region")
         return
     out = ROOT / args.out
     dead = [s["dead_s"] for s in segs if "dead_s" in s]
@@ -186,11 +186,11 @@ def cmd_fit(args) -> None:
     meta = {"segments": len(segs), "dead_s_median": float(np.median(dead)) if dead else None,
             "tau_s_median": float(np.median(tau)) if tau else None, "files": [str(p) for p in args.files]}
     table.save(out, meta)
-    print(f"\n已寫入 {out}：v={['%.1f' % x for x in table.v]} G={['%.4f' % x for x in table.g]}")
+    print(f"\nwrote {out}: v={['%.1f' % x for x in table.v]} G={['%.4f' % x for x in table.g]}")
     if dead:
-        print(f"偏航反應死時間中位數 {np.median(dead):.2f} s（含影像延遲；可與 latency_test 對照）")
+        print(f"median yaw-response dead time {np.median(dead):.2f} s (includes video latency; compare with latency_test)")
     if tau:
-        print(f"10%→63% 時間中位數 {np.median(tau):.2f} s → 可設 lateral.smooth_s")
+        print(f"median 10%→63% time {np.median(tau):.2f} s → can set lateral.smooth_s")
 
 
 def main() -> None:

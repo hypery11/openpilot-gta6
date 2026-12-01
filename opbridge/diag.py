@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""開車時旁聽 openpilot：找出 commIssue（哪個服務沒活著／頻率不對／不 valid）與 locationdTemporaryError 的原因。
+"""Listen in on openpilot while driving: find the cause of commIssue (which
+service is not alive / wrong rate / not valid) and locationdTemporaryError.
 
-和 selfdrived 用同一份 SubMaster 清單與忽略規則（SIMULATION）；另外比對送進去的陀螺儀偏航率與模型的相機里程計偏航率
-（locationd 以 30 × 相機里程計 std 為門檻，超過就丟掉陀螺儀量測，累積太多 → inputsOK = False）。
-用法（openpilot venv）：opbridge/run.sh 之外另開：python opbridge/diag.py --duration-s 60 > diag.log
+Uses the same SubMaster list and ignore rules as selfdrived (SIMULATION); also compares the gyro yaw rate we send with
+the model's camera-odometry yaw rate (locationd drops gyro measurements
+beyond 30 × the camera-odometry std; too many drops → inputsOK = False).
+Usage (openpilot venv), alongside opbridge/run.sh: python opbridge/diag.py --duration-s 60 > diag.log
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ def main() -> None:
         g = messaging.recv_one_or_none(gyro_sock)
         if g is not None:
             v = g.gyroscope.gyroUncalibrated.v
-            last_gyro = -v[0]  # locationd：device z = −v0（右正）
+            last_gyro = -v[0]  # locationd: device z = −v0 (right positive)
         if not sm.all_checks():
             for s in sm.data:
                 if s in ignore:

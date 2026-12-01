@@ -1,11 +1,11 @@
-"""行車記錄：原始影格影片＋每張影格的時間戳記＋每個控制 tick 的 JSONL。
+"""Drive recording: raw frame video + per-frame timestamps + JSONL for every control tick.
 
-輸出到 logs/drive_YYYYmmdd_HHMMSS/：
-  frames.mkv        原始畫面（感知頻率；Matroska：程式被硬砍也讀得出已寫入的部分）
-  frames.jsonl      每張影格：seq、t_capture_ns、寫入時間
-  control.jsonl     每個控制 tick：狀態、操作量、遙測
-  plan.jsonl        每張影格的感知結果摘要
-這些資料就是 sysid 與之後行為複製訓練的原料。只在自己電腦上用，不要公開散布遊戲畫面資料集。
+Output goes to logs/drive_YYYYmmdd_HHMMSS/:
+  frames.mkv        raw picture (at perception rate; Matroska: what was written stays readable even if the process is killed)
+  frames.jsonl      per frame: seq, t_capture_ns, write time
+  control.jsonl     per control tick: state, actuator values, telemetry
+  plan.jsonl        per-frame perception summary
+This data is the raw material for sysid and later behavior-cloning training. Use it on your own computer only; do not publicly distribute game-footage datasets.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def _jsonable(o):
 
 class Recorder:
     def __init__(self, root: str | Path, fourcc: str = "avc1", record_video: bool = True) -> None:
-        # 同一秒啟動多個行程（例如平行評估）時不能共用資料夾 → 名稱加上 PID
+        # Several processes started in the same second (e.g. parallel evaluation) must not share a folder -> add the PID to the name
         self.dir = Path(root) / (time.strftime("drive_%Y%m%d_%H%M%S") + f"_{os.getpid()}")
         self.dir.mkdir(parents=True, exist_ok=False)
         self.fourcc = fourcc
@@ -51,7 +51,7 @@ class Recorder:
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
         self._thread.start()
 
-    # ---- 生產者（任何執行緒） ----
+    # ---- producer (any thread) ----
     def log_frame(self, frame_bgr: np.ndarray, seq: int, t_capture_ns: int) -> None:
         self._put(("frame", frame_bgr, {"seq": seq, "t_capture_ns": t_capture_ns, "t_log_ns": time.monotonic_ns()}))
 
@@ -76,7 +76,7 @@ class Recorder:
         except queue.Full:
             self.dropped += 1
 
-    # ---- 消費者 ----
+    # ---- consumer ----
     def _run(self) -> None:
         while not self._stop.is_set() or not self._q.empty():
             try:
@@ -93,7 +93,7 @@ class Recorder:
     def _write_video(self, img: np.ndarray) -> None:
         if self._writer is None:
             h, w = img.shape[:2]
-            path = str(self.dir / "frames.mkv")  # mp4 要收尾才寫索引，被硬砍就整檔讀不出來；mkv 沒這個問題
+            path = str(self.dir / "frames.mkv")  # mp4 writes its index only on finalize, so a killed process leaves an unreadable file; mkv doesn't have this problem
             for cc in (self.fourcc, "mp4v"):
                 wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*cc), 20.0, (w, h))
                 if wr.isOpened():

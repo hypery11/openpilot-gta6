@@ -1,9 +1,9 @@
-"""監看行車：每隔幾秒從 drive.py 的網頁串流抓一張 HUD，拼成一張總覽圖，並摘要最新的控制紀錄。
+"""Watch a drive: grab a HUD frame from drive.py's web stream every few seconds, tile them into one overview image, and summarize the latest control log.
 
   uv run python tools/watch.py --seconds 30 --every 5 --out /tmp/watch.png
   uv run python tools/watch.py --seconds 20 --every 4 --port 8080 --stop-on-disengage
 
-印出：每張的時間、狀態、車速、目標車速、方向盤、來源；最後印出這段期間的解除／脫困／人類接管次數。
+Prints: time, state, speed, target speed, steering and source for each frame; at the end, the number of disengagements/recoveries/human overrides in the period.
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ def main() -> None:
             tiles.append(np.zeros_like(tiles[0]))
         rows = [np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)]
         cv2.imwrite(args.out, np.vstack(rows))
-        print(f"總覽 → {args.out}（{len(tiles)} 格）")
+        print(f"overview → {args.out} ({len(tiles)} tiles)")
 
 
 if __name__ == "__main__":

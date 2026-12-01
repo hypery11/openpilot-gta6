@@ -1,1 +1,1 @@
-"""影像來源：Remote Play 共享記憶體、鏡頭、影片檔。"""
+"""Video sources: Remote Play shared memory, camera, video file."""

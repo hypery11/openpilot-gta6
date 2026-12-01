@@ -1,4 +1,4 @@
-"""小地圖路線：合成 HUD（粉紅路線、已知幾何）→ 航向誤差、前方轉彎、找不到路線時的行為、設定存取。"""
+"""Minimap route: synthetic HUD (pink route, known geometry) -> heading error, turn ahead, behaviour when no route is found, config save/load."""
 
 import math
 import time
@@ -33,7 +33,7 @@ def test_straight(wh):
     assert r.turn_ahead == 0 and r.turn_distance_m is None
     assert r.route_len_m > 120
     assert r.confidence > 0.4
-    # 路線折線：自車座標、從自車出發、往前
+    # route polyline: ego coordinates, starting at the ego car, going forward
     p = r.route_xy
     assert np.allclose(p[0], 0.0) and p[-1, 0] > 120 and np.all(np.abs(p[:, 1]) < 1.5)
     assert r.mask is not None and r.mask.dtype == np.uint8 and r.mask.max() == 255
@@ -45,25 +45,25 @@ def test_left_curve(wh):
     r = MinimapRoute().process(render_demo_frame(_arc(R, 190.0), *wh))
     assert r.found, r.reason
     cfg = MinimapConfig()
-    # 圓弧上弧長 s 處的方位角 = s / (2R)
+    # bearing at arc length s on a circular arc = s / (2R)
     assert math.degrees(r.heading_err_rad) == pytest.approx(math.degrees(cfg.near_m / (2 * R)), abs=1.5)
     assert math.degrees(r.heading_err_far_rad) == pytest.approx(math.degrees(cfg.far_m / (2 * R)), abs=1.5)
-    assert r.heading_err_far_rad > r.heading_err_rad > 0  # 左彎：左正，越遠越偏
-    assert r.turn_ahead == 0  # 半徑 120 m 的緩彎不算「路口轉彎」
+    assert r.heading_err_far_rad > r.heading_err_rad > 0  # left bend: left positive, larger farther out
+    assert r.turn_ahead == 0  # a gentle 120 m radius bend is not an "intersection turn"
     assert 0.5 / R < r.curvature_ahead < 2.0 / R
 
 
 @pytest.mark.parametrize("wh", SIZES)
 def test_right_turn_ahead(wh):
-    # 直行 60 m 後半徑 12 m 右轉 90°：轉彎中點在 60 + 12·π/4 ≈ 69.4 m
+    # 60 m straight then a 90° right turn of radius 12 m: turn midpoint at 60 + 12·π/4 ≈ 69.4 m
     r = MinimapRoute().process(render_demo_frame(demo_route("right_turn"), *wh))
     assert r.found, r.reason
-    assert abs(math.degrees(r.heading_err_rad)) < 1.5  # 近處還是直的
+    assert abs(math.degrees(r.heading_err_rad)) < 1.5  # still straight close in
     assert r.turn_ahead == -1
     assert r.turn_distance_m == pytest.approx(60 + 12 * math.pi / 4, abs=8.0)
     assert math.degrees(r.turn_angle_rad) == pytest.approx(-90.0, abs=15.0)
     assert r.turn_radius_m is not None and r.turn_radius_m < 25.0
-    assert r.heading_err_far_rad < -math.radians(5)  # 遠前瞻點已經在轉彎後的右側
+    assert r.heading_err_far_rad < -math.radians(5)  # the far lookahead point is already on the right, past the turn
     assert r.curvature_ahead is not None and r.curvature_ahead < 0
 
 
@@ -80,11 +80,11 @@ def test_missing_route():
 
 
 def test_hud_faded_out_with_pink_world():
-    """HUD 淡出：小地圖不在了，世界裡剛好有粉紅色的東西（霓虹招牌、粉紅車）→ 不能當成路線。"""
+    """HUD faded out: the minimap is gone and the world happens to contain something pink (neon sign, pink car) -> must not be taken as the route."""
     img = render_demo_frame(None, draw_hud=False)
     cfg = MinimapConfig()
     x0, y0 = int(cfg.roi[0] * 1280), int(cfg.roi[1] * 720)
-    cv2.rectangle(img, (x0 + 80, y0 + 60), (x0 + 130, y0 + 110), (200, 64, 255), -1)  # 粉紅色塊
+    cv2.rectangle(img, (x0 + 80, y0 + 60), (x0 + 130, y0 + 110), (200, 64, 255), -1)  # pink block
     cv2.circle(img, (x0 + 40, y0 + 30), 12, (190, 70, 250), -1)
     r = MinimapRoute().process(img)
     assert not r.found
@@ -96,7 +96,7 @@ def test_partially_faded_route_lowers_or_rejects():
 
 
 def test_icon_breaks_route_still_followed():
-    """路線被圖示（白色圓點）截斷：鄰近元件要併入，轉彎仍偵測得到。"""
+    """Route cut by an icon (white dot): nearby components must be merged and the turn still detected."""
     cfg = MinimapConfig()
     img = render_demo_frame(demo_route("right_turn"), cfg=cfg)
     x0, y0 = round(cfg.roi[0] * 1280), round(cfg.roi[1] * 720)
@@ -110,7 +110,7 @@ def test_icon_breaks_route_still_followed():
 
 
 def test_route_behind_arrow_ignored():
-    """路線從自車後方穿過箭頭往前延伸：要選往前的那一段。"""
+    """Route passes from behind the ego car through the arrow and continues ahead: the forward part must be chosen."""
     x = np.linspace(-60.0, 150.0, 120)
     r = MinimapRoute().process(render_demo_frame(np.stack([x, np.zeros_like(x)], axis=1)))
     assert r.found
@@ -121,13 +121,13 @@ def test_pink_blip_far_from_route_ignored():
     cfg = MinimapConfig()
     img = render_demo_frame(demo_route("straight"), cfg=cfg)
     x0, y0 = round(cfg.roi[0] * 1280), round(cfg.roi[1] * 720)
-    cv2.circle(img, (x0 + 30, y0 + 40), 6, (200, 64, 255), -1)  # 遠處粉紅圖示
+    cv2.circle(img, (x0 + 30, y0 + 40), 6, (200, 64, 255), -1)  # distant pink icon
     r = MinimapRoute(cfg).process(img)
     assert r.found and abs(math.degrees(r.heading_err_rad)) < 1.0
 
 
 def test_offset_route_bearing_sign():
-    """路線從自車出發、20–40 m 間往左移 8 m 後平行前進 → 方位角為正（左），遠處路線方向約 0。"""
+    """Route starts at the ego car, shifts 8 m left between 20-40 m, then runs parallel -> positive (left) bearing, far route direction about 0."""
     x = np.linspace(0.0, 200.0, 201)
     y = np.interp(x, [0.0, 20.0, 40.0, 200.0], [0.0, 0.0, 8.0, 8.0])
     r = MinimapRoute().process(render_demo_frame(np.stack([x, y], axis=1)))
@@ -141,7 +141,7 @@ def test_offset_route_bearing_sign():
 
 @pytest.mark.parametrize("psi_deg", [0.0, 35.0, -120.0])
 def test_north_up_mode_uses_arrow_direction(psi_deg):
-    """北朝上的小地圖：由白色箭頭的方向決定車頭，結果應與車頭朝上相同。"""
+    """North-up minimap: the white arrow's direction gives the car heading; the result must match the heading-up case."""
     cfg = MinimapConfig(heading_up=False)
     img = render_demo_frame(demo_route("right_turn"), cfg=cfg, heading_map_rad=math.radians(psi_deg))
     r = MinimapRoute(cfg).process(img)
@@ -168,7 +168,7 @@ def test_presets_and_config_roundtrip(tmp_path):
     with pytest.raises(KeyError):
         cfg.apply_preset("nope")
     cfg.roi = (0.02, 0.7, 0.2, 0.98)
-    cfg.hsv_ranges = [[170, 80, 90, 5, 255, 255], [10, 50, 60, 20, 255, 255]]  # 跨 0 的色相
+    cfg.hsv_ranges = [[170, 80, 90, 5, 255, 255], [10, 50, 60, 20, 255, 255]]  # hue range wrapping past 0
     cfg.heading_up = False
     for name in ("mm.json", "mm.toml"):
         p = cfg.save(tmp_path / name)
@@ -187,7 +187,7 @@ def test_gtav_purple_preset_detects_purple_route():
     img = render_demo_frame(demo_route("left_turn"), cfg=cfg, route_bgr=(242, 76, 164))  # RGB(164, 76, 242)
     r = MinimapRoute(cfg).process(img)
     assert r.found and r.turn_ahead == 1
-    # 粉紅預設看不到紫色路線
+    # the pink default does not see a purple route
     assert not MinimapRoute(MinimapConfig()).process(img).found
 
 
@@ -202,7 +202,7 @@ def test_draw_and_timing():
         t0 = time.perf_counter()
         mr.process(img)
         ts.append(time.perf_counter() - t0)
-    assert np.median(ts) < 0.010  # 量測值約 1.5–2.5 ms（M4 Pro）；這裡只擋明顯退化
+    assert np.median(ts) < 0.010  # measured about 1.5-2.5 ms (M4 Pro); this only catches obvious regressions
 
 
 def test_plan_fields():
@@ -213,7 +213,7 @@ def test_plan_fields():
     assert MinimapRoute().process(render_demo_frame(None)).plan_fields() == {}
 
 
-# ---------------------------------------------------------------- 調校工具（不開視窗）
+# ---------------------------------------------------------------- tuning tool (no window)
 def _load_tuner_module():
     import importlib.util
     from pathlib import Path
@@ -231,7 +231,7 @@ def test_tuner_hsv_from_samples_wraps_hue():
     h = np.concatenate([rng.integers(172, 180, 50), rng.integers(0, 6, 50)])
     s = np.stack([h, rng.integers(150, 250, 100), rng.integers(160, 255, 100)], axis=1)
     lo_h, s_lo, v_lo, hi_h, s_hi, v_hi = mt.hsv_range_from_samples(s)
-    assert lo_h > hi_h and lo_h >= 160 and hi_h <= 15  # 跨 0
+    assert lo_h > hi_h and lo_h >= 160 and hi_h <= 15  # wraps past 0
     assert s_lo < 150 and v_lo < 160 and s_hi == v_hi == 255
     lo_h, _, _, hi_h, _, _ = mt.hsv_range_from_samples(np.array([[159, 190, 250]] * 10))
     assert lo_h <= 159 <= hi_h and hi_h - lo_h < 15
@@ -243,22 +243,22 @@ def test_tuner_roi_arrow_and_sampling(tmp_path):
     tuner = mt.Tuner(MinimapConfig(color_preset="gtav_yellow"), cfg_path)
     img = render_demo_frame(demo_route("left_turn"))
     tuner.set_frame(img)
-    assert not tuner.process().found  # 顏色不對
+    assert not tuner.process().found  # wrong color
     d = MinimapConfig()
     x0, y0, x1, y1 = d.roi[0] * 1280, d.roi[1] * 720, d.roi[2] * 1280, d.roi[3] * 720
-    # 先框一個錯的 ROI，再框回正確的
+    # first draw a wrong ROI, then the correct one
     tuner.on_key(ord("r"))
     tuner.on_mouse(mt.MAIN, cv2.EVENT_LBUTTONDOWN, 300, 300)
     tuner.on_mouse(mt.MAIN, cv2.EVENT_LBUTTONUP, 500, 500)
     assert tuner.cfg.roi[0] == pytest.approx(300 / 1280, abs=1e-3)
     tuner.on_mouse(mt.MAIN, cv2.EVENT_LBUTTONDOWN, int(x0), int(y0))
     tuner.on_mouse(mt.MAIN, cv2.EVENT_LBUTTONUP, int(x1), int(y1))
-    # 點箭頭
+    # click the arrow
     tuner.on_key(ord("a"))
     ax, ay = x0 + 0.5 * (x1 - x0), y0 + 0.62 * (y1 - y0)
     tuner.on_mouse(mt.MAIN, cv2.EVENT_LBUTTONDOWN, int(round(ax)), int(round(ay)))
     assert tuner.cfg.arrow_xy == pytest.approx((0.5, 0.62), abs=0.01)
-    # 在路線上取色（也可以在放大視窗點）
+    # pick the color on the route (can also click in the zoom window)
     tuner.on_key(ord("c"))
     tuner.render()
     z, zx0, zy0 = tuner.zoom_geom

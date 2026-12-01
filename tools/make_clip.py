@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""從 opbridge 的錄影（logs/opbridge_*/frames.mp4 + run.jsonl [+ hud.jsonl]）剪示範片段。
+"""Cut demo clips from opbridge recordings (logs/opbridge_*/frames.mp4 + run.jsonl [+ hud.jsonl]).
 
-在遊戲畫面上畫 openpilot 的視野（計畫路徑、車道線、前車、狀態），跟 tools/rp_view.py 的即時疊圖同一套
-（opbridge/hud.draw），輸出無聲 H.264 MP4（錄影本來就沒有聲音：不會有電台音樂）。什麼都不上傳；成品放在
-工作資料夾的 media/clips/（外接硬碟，不放系統碟）。
+Draws openpilot's view (planned path, lane lines, lead car, status) over the game image with the same code as the live overlay in tools/rp_view.py
+(opbridge/hud.draw) and writes a silent H.264 MP4 (the recording has no audio anyway: no radio music). Nothing is uploaded; output goes to
+media/clips/ in the working folder (external drive, not the system disk).
 
-疊圖來源：
-  hud.jsonl（--record 開著時 run.py 每 0.1 s 存的 HUD 包）→ 跟即時畫面一模一樣
-  沒有 hud.jsonl 的舊錄影 → 用 run.jsonl 重建：路徑 = openpilot 當下的計畫曲率、車道線 = 模型的左右車道線距離
-  （近似；footer 會標 "approx. overlay"）
+Overlay sources:
+  hud.jsonl (HUD packets run.py saves every 0.1 s when --record is on) → identical to the live view
+  older recordings without hud.jsonl → rebuilt from run.jsonl: path = openpilot's planned curvature at that moment, lane lines = the model's left/right lane-line distances
+  (approximate; the footer says "approx. overlay")
 
-  uv run python tools/make_clip.py --find                       # 最近一個完成的錄影：列出最好的輔助駕駛片段
-  uv run python tools/make_clip.py --find --all                 # 所有錄影
-  uv run python tools/make_clip.py --best 15                    # 自動挑最好的 15 秒 → media/clips/
+  uv run python tools/make_clip.py --find                       # latest completed recording: list the best assist segments
+  uv run python tools/make_clip.py --find --all                 # all recordings
+  uv run python tools/make_clip.py --best 15                    # pick the best 15 seconds automatically → media/clips/
   uv run python tools/make_clip.py --log logs/opbridge_X --start 312.5 --dur 15
 """
 
@@ -33,20 +33,20 @@ sys.path.insert(0, str(ROOT))
 
 from opbridge import hud  # noqa: E402
 
-FPS = 20.0  # run.py 的 record_loop 固定 20 fps 寫檔（frames.jsonl 一行一張）
+FPS = 20.0  # run.py's record_loop always writes at 20 fps (one line per frame in frames.jsonl)
 SRC_W, SRC_H = 1920, 1080
 OUT_DIR = ROOT / "media" / "clips"
-README_LIMIT_MB = 10.0  # GitHub 免費方案：README／issue 拖進去的影片上限
+README_LIMIT_MB = 10.0  # GitHub free plan: size limit for videos dragged into a README/issue
 CAPTION = "openpilot driving from the video only  |  real time, unedited"
 
 
-# ---------------------------------------------------------------- 讀錄影
+# ---------------------------------------------------------------- reading recordings
 @dataclass
 class Recording:
     dir: Path
-    frame_ids: np.ndarray  # 影片第 i 張 → camera frame id
-    tel: dict[int, dict]  # frame id → run.jsonl 那一列（只留需要的欄位）
-    hud: list[tuple[int, dict]] | None  # (frame id, HUD 包)，照 frame 排序
+    frame_ids: np.ndarray  # video frame i → camera frame id
+    tel: dict[int, dict]  # frame id → that run.jsonl row (only the needed fields)
+    hud: list[tuple[int, dict]] | None  # (frame id, HUD packet), sorted by frame
     profile: str
 
 
@@ -61,7 +61,7 @@ def video_ok(p: Path) -> bool:
 
 
 def finished_logs() -> list[Path]:
-    """有完整 frames.mp4（moov atom 寫完 = 那趟正常結束）的錄影，新的在前。"""
+    """Recordings with a complete frames.mp4 (moov atom written = the run ended normally), newest first."""
     out = []
     for d in sorted((ROOT / "logs").glob("opbridge_*"), reverse=True):
         mp4 = d / "frames.mp4"
@@ -77,7 +77,7 @@ def load(d: Path) -> Recording:
             try:
                 ids.append(json.loads(line)["frame"])
             except (ValueError, KeyError):
-                break  # 最後一行可能寫到一半
+                break  # the last line may be half-written
     tel = {}
     with open(d / "run.jsonl") as fh:
         for line in fh:
@@ -104,10 +104,10 @@ def load(d: Path) -> Recording:
     return Recording(d, np.asarray(ids, np.int64), tel, hud_pkts, profile)
 
 
-# ---------------------------------------------------------------- 挑片段
+# ---------------------------------------------------------------- picking segments
 @dataclass
 class Segment:
-    start: float  # 影片時間（s）
+    start: float  # video time (s)
     dur: float
     score: float
     v_kph: float
@@ -117,7 +117,7 @@ class Segment:
 
 
 def per_frame(rec: Recording) -> dict[str, np.ndarray]:
-    """每張影格的遙測（缺的 → 前一筆）。"""
+    """Telemetry per frame (missing → previous row)."""
     n = len(rec.frame_ids)
     act, v, lat, lead, bad = (np.zeros(n) for _ in range(5))
     last = None
@@ -131,18 +131,18 @@ def per_frame(rec: Recording) -> dict[str, np.ndarray]:
         v[i] = ve
         lat[i] = abs(float(r.get("md_curv") or 0.0)) * ve * ve
         lead[i] = 1.0 if r.get("lead") else 0.0
-        aeb = r.get("aeb")  # [mode, gap, name, ...]：mode 是 None = 只是在追蹤；brake = AEB 在煞車
+        aeb = r.get("aeb")  # [mode, gap, name, ...]: mode None = only tracking; brake = AEB is braking
         bad[i] = 1.0 if (r.get("rec") or r.get("alert") or (isinstance(aeb, list) and aeb and aeb[0] == "brake")) else 0.0
     return {"active": act, "v": v, "lat": lat, "lead": lead, "bad": bad}
 
 
 def find_segments(rec: Recording, dur: float, top: int = 5, min_kph: float = 15.0) -> list[Segment]:
-    """全程 openpilot 接合、沒有脫困／警示／AEB 的 dur 秒窗；分數 = 車速 + 彎道（側向加速度）+ 有前車。"""
+    """Windows of dur seconds fully engaged with openpilot and no recovery/alert/AEB; score = speed + curves (lateral acceleration) + a lead car."""
     f = per_frame(rec)
     n, w = len(rec.frame_ids), int(round(dur * FPS))
     if n < w:
         return []
-    # 錄影掉張（frame id 跳太多）的地方不能當連續片段
+    # where the recording dropped frames (frame id jumps too far) cannot count as a continuous segment
     gap = np.r_[0, np.diff(rec.frame_ids) > 3].astype(float)
     ok = (f["active"] > 0) & (f["bad"] == 0) & (gap == 0)
     cs = lambda a: np.r_[0.0, np.cumsum(a)]  # noqa: E731
@@ -168,7 +168,7 @@ def find_segments(rec: Recording, dur: float, top: int = 5, min_kph: float = 15.
 
 
 def longest_run(rec: Recording) -> tuple[float, float, float]:
-    """最長一段連續接合（中間不能有脫困）：(開始 s, 長度 s, 距離 m)。"""
+    """Longest continuous engaged stretch (no recovery in between): (start s, length s, distance m)."""
     f = per_frame(rec)
     ok = (f["active"] > 0)
     best = (0.0, 0.0, 0.0)
@@ -187,7 +187,7 @@ def longest_run(rec: Recording) -> tuple[float, float, float]:
     return best
 
 
-# ---------------------------------------------------------------- 畫面
+# ---------------------------------------------------------------- drawing
 class Overlay:
     def __init__(self, rec: Recording) -> None:
         self.rec = rec
@@ -207,7 +207,7 @@ class Overlay:
     def packet(self, fid: int) -> dict | None:
         if self.rec.hud:
             k = int(np.searchsorted(self.hud_frames, fid, side="right")) - 1
-            if k < 0 or fid - self.hud_frames[k] > 10:  # 0.5 s 內沒有新包 = 那時 HUD 沒在送
+            if k < 0 or fid - self.hud_frames[k] > 10:  # no new packet within 0.5 s = HUD was not being sent then
                 return None
             return self.rec.hud[k][1]
         r = self.rec.tel.get(fid)
@@ -216,13 +216,13 @@ class Overlay:
         return self._synth(r)
 
     def _synth(self, r: dict) -> dict:
-        """舊錄影：用 run.jsonl 重建 HUD 包。路徑 = 計畫曲率的圓弧；車道線 = 左右車道線的橫向距離沿同一圓弧延伸。"""
+        """Older recordings: rebuild the HUD packet from run.jsonl. Path = arc of the planned curvature; lane lines = the left/right lane-line lateral distances extended along the same arc."""
         v = float(r.get("v_ego") or 0.0)
         curv = float(r.get("md_curv") or r.get("curv") or 0.0)
-        # 計畫曲率只代表接下來一兩秒：外插太遠在彎道會畫出路外。只畫約 3.5 秒的距離
+        # the planned curvature only covers the next second or two: extrapolating too far draws off the road in curves. Draw only about 3.5 seconds of distance
         xmax = float(np.clip(v * 3.5, 12.0, 45.0))
         xs = np.linspace(0.0, xmax, 17)
-        bend = -0.5 * curv * xs * xs  # 曲率左正；device frame y 右正
+        bend = -0.5 * curv * xs * xs  # curvature positive left; device frame y positive right
         path = [xs.round(2).tolist(), bend.round(2).tolist(), [0.0] * len(xs)]
         lanes, probs = [], []
         ll, lz, lp = r.get("ll"), r.get("lz"), r.get("lane_probs") or []
@@ -257,7 +257,7 @@ def caption(img: np.ndarray, text: str) -> None:
 
 
 def hud_frames(rec: Recording, start: float, dur: float, debug: bool = False):
-    """錄影的 [start, start + dur) → 一張張 1920×1080 BGR（已畫上 openpilot 的 HUD）：yield (第幾張, 影格)。"""
+    """Recording [start, start + dur) → 1920×1080 BGR frames (with openpilot's HUD drawn): yield (frame index, frame)."""
     i0, n = int(round(start * FPS)), int(round(dur * FPS))
     n = min(n, len(rec.frame_ids) - i0)
     if n <= 0:
@@ -284,10 +284,10 @@ def hud_frames(rec: Recording, start: float, dur: float, debug: bool = False):
 
 
 def encode(frames, out: Path, size: tuple[int, int], crf: int, max_mb: float | None, fps: float = FPS) -> Path:
-    """BGR 影格（大小 = size）→ 無聲 H.264 MP4。先存高畫質中間檔；超過 max_mb 就只重編碼中間檔、crf 每次 +3。"""
+    """BGR frames (size = size) → silent H.264 MP4. Saves a high-quality intermediate first; if over max_mb, re-encodes only the intermediate, crf +3 each time."""
     w, h = size
     out.parent.mkdir(parents=True, exist_ok=True)
-    master = out.with_name(f".{out.stem}.master.mp4")  # 同資料夾（外接硬碟），不放系統碟
+    master = out.with_name(f".{out.stem}.master.mp4")  # same folder (external drive), not the system disk
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
                             "-r", f"{fps:g}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "medium", "-crf", "12",
                             "-pix_fmt", "yuv420p", str(master)], stdin=subprocess.PIPE)
@@ -392,7 +392,7 @@ def main() -> None:
         if best is None or best[2] <= 0:
             raise SystemExit("[clip] no engaged stretch found")
         rec, s0, L, dist = best
-        start = max(0.0, s0 - 3.0)  # 前後各留 3 秒：看得到按兩下 Create 接手與交還
+        start = max(0.0, s0 - 3.0)  # keep 3 seconds on each side: shows the Create double-press taking over and handing back
         dur = min(L + 6.0, len(rec.frame_ids) / FPS - start)
         a.max_mb = 0
         print(f"[clip] longest engaged run: {rec.dir.name} at {s0:.0f} s, {L / 60:.1f} min, {dist / 1000:.2f} km")

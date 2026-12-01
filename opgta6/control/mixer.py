@@ -1,4 +1,4 @@
-"""控制量 → 手把封包。自動駕駛只動左搖桿 X、R2、L2（延遲測試另外允許右搖桿）。"""
+"""Control values -> pad packet. The autopilot only moves left stick X, R2 and L2 (the latency test may also use the right stick)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from ..protocol import CMD_AUTOPILOT, CMD_ESTOP, Pad, stick_from_float, trigger_
 
 
 def make_pad(steer: float, throttle: float, brake: float, rx: float = 0.0, ry: float = 0.0) -> Pad:
-    """steer：+ = 右；throttle/brake：0..1。不會產生任何按鈕。"""
+    """steer: + = right; throttle/brake: 0..1. Never produces any buttons."""
     if throttle > 0.0 and brake > 0.0:
-        throttle = 0.0  # 互斥保險：煞車優先
+        throttle = 0.0  # mutual-exclusion safeguard: brake wins
     return Pad(
         buttons=0,
         lx=stick_from_float(steer),

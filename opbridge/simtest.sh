@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# 模擬器閉環回歸測試：openpilot（profile）＋模擬器 → opbridge 開 N 秒 → 用真值評分（opbridge/simeval.py）→ 全部關掉
+# Simulator closed-loop regression test: openpilot (profile) + simulator → opbridge runs
+# N seconds → score against ground truth (opbridge/simeval.py) → shut everything down
 #
-#   opbridge/simtest.sh simgta-vcam                      # 預設 e2e 0、120 s、NPC 6、巡航 50
+#   opbridge/simtest.sh simgta-vcam                      # defaults: e2e 0, 120 s, 6 NPCs, cruise 50
 #   opbridge/simtest.sh simgta-vcam --e2e 3 --duration 150 -- --ego-boxes gta
-#   （-- 之後的參數直接給 opbridge/run.sh）
-# 已經有 openpilot 或模擬器在跑就拒絕（一次只能一組）。結果：logs/opbridge_*（run.jsonl + gt.jsonl）。
+#   (args after -- go straight to opbridge/run.sh)
+# Refuses if openpilot or the simulator is already running (one
+# set at a time). Results: logs/opbridge_* (run.jsonl + gt.jsonl).
 set -euo pipefail
-set -m  # 背景工作各自一個 process group → 收尾時整組關掉（manager 的子程序不會留下來）
+set -m  # each background job gets its own process group → shut down whole groups at the end (no leftover manager children)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${1:?usage: opbridge/simtest.sh <sim profile> [--e2e N] [--duration S] [--npc N] [--seed N] [--cruise KPH] [-- run.py args]}"
 shift
@@ -18,7 +20,8 @@ while [ $# -gt 0 ]; do
     --npc) NPC="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --cruise) CRUISE="$2"; shift 2 ;;
-    --sim-args) SIM_EXTRA="$2"; shift 2 ;;  # 額外給模擬器（例：--camera chase:h=3.1,back=9.6,pitch=10.3 測幾何誤差）
+    # extra simulator args (e.g. --camera chase:h=3.1,back=9.6,pitch=10.3 to test geometry error)
+    --sim-args) SIM_EXTRA="$2"; shift 2 ;;
     --) shift; break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -38,7 +41,7 @@ SIM_PID=$!
 cleanup() {
   kill -TERM -- "-$OP_PID" "-$SIM_PID" 2>/dev/null || true
   wait 2>/dev/null || true
-  "$ROOT/opbridge/stop_op.sh" >/dev/null || true  # manager 的子程序在另一個 process group
+  "$ROOT/opbridge/stop_op.sh" >/dev/null || true  # manager's children are in another process group
 }
 trap cleanup EXIT
 for _ in $(seq 1 180); do

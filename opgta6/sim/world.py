@@ -1,4 +1,4 @@
-"""模擬世界：自車、NPC、鏡頭延遲、碰撞與每個 tick 的真值（決定性，由呼叫者推進時間）。"""
+"""Simulated world: ego car, NPCs, camera lag, collisions and per-tick ground truth (deterministic; the caller advances time)."""
 
 from __future__ import annotations
 
@@ -20,21 +20,21 @@ class WorldConfig:
     seed: int = 0
     npc_count: int = 6
     start_s: float = DEFAULT_START_S
-    start_lane: int = 0  # 0 = 最右車道
+    start_lane: int = 0  # 0 = rightmost lane
     start_speed: float = 0.0
-    camera: str = "chase"  # 決定鏡頭偏航延遲（chase 有、hood 無）
-    look_max_deg: float = 90.0  # 右搖桿推滿時鏡頭轉多少（延遲測試用）
+    camera: str = "chase"  # determines camera yaw lag (chase has it, hood doesn't)
+    look_max_deg: float = 90.0  # how far the camera turns with the right stick fully pushed (for latency tests)
     look_tau_s: float = 0.08
     look_return_tau_s: float = 0.35
-    auto_reset: bool = False  # 碰撞或路外太久時自動回到右車道
+    auto_reset: bool = False  # automatically return to the right lane after a collision or being off road too long
     reset_offroad_s: float = 3.0
-    # 靜止障礙物（水泥墩；YOLO 認不得）：(起點前方 m, 相對起始車道中心的橫向 m（左正）, 長, 寬, 高)。測卡住脫困用
+    # Static obstacles (concrete blocks; not recognized by YOLO): (m ahead of the start, lateral m from the starting lane center (left positive), length, width, height). For stuck-recovery tests
     blocks: tuple = ()
-    moving_speed: float = 1.0  # 統計橫向誤差時「行駛中」的速度門檻
+    moving_speed: float = 1.0  # speed threshold for "moving" when collecting lateral error stats
 
 
 def obb_overlap(ax, ay, apsi, al, aw, bx, by, bpsi, bl, bw):
-    """兩個有向矩形（中心、航向、長、寬）是否重疊。回傳 (重疊, 法向量 x, y（由 b 指向 a）, 深度)。"""
+    """Whether two oriented rectangles (center, heading, length, width) overlap. Returns (overlap, normal x, y (pointing from b to a), depth)."""
     axes = [(math.cos(apsi), math.sin(apsi)), (-math.sin(apsi), math.cos(apsi)), (math.cos(bpsi), math.sin(bpsi)), (-math.sin(bpsi), math.cos(bpsi))]
     dx, dy = ax - bx, ay - by
     best = None
@@ -81,13 +81,13 @@ class SimWorld:
         self.events: list[str] = []
         self.pad_eff = Pad()
         lay = self.course.layout
-        self.blocks = []  # (x, y, psi, 長, 寬, 高)
+        self.blocks = []  # (x, y, psi, length, width, height)
         for ds, dd, bl, bw, bh in self.cfg.blocks:
             bx, by, bpsi = self.course.pose(self.cfg.start_s + ds, lay.lane_center(self.cfg.start_lane, 1) + dd)
             self.blocks.append((bx, by, bpsi, bl, bw, bh))
         self._update_gt()
 
-    # ---------------- 重設 ----------------
+    # ---------------- reset ----------------
     def reset_ego(self, s: float, lane: int = 0, v: float = 0.0) -> None:
         lay = self.course.layout
         x, y, psi = self.course.pose(s, lay.lane_center(lane, 1))
@@ -99,12 +99,12 @@ class SimWorld:
         self.offroad = False
         self._offroad_run = 0.0
 
-    # ---------------- 推進 ----------------
+    # ---------------- stepping ----------------
     def step_pad(self, dt: float, pad: Pad) -> None:
         self.step(dt, pad.lx / STICK_MAX, pad.r2 / 255.0, pad.l2 / 255.0, pad.rx / STICK_MAX, pad)
 
     def step(self, dt: float, stick: float, r2: float, l2: float, rx: float = 0.0, pad: Pad | None = None) -> None:
-        """前進 dt 秒；輸入是遊戲「實際收到」的值（輸入延遲由呼叫者處理）。"""
+        """Advance dt seconds; inputs are the values the game "actually receives" (the caller handles input delay)."""
         self.events = []
         self.pad_eff = pad if pad is not None else Pad(lx=int(stick * STICK_MAX), r2=int(r2 * 255), l2=int(l2 * 255), rx=int(rx * STICK_MAX))
         ego = self.ego
@@ -119,7 +119,7 @@ class SimWorld:
             self._collide()
         if self.blocks:
             self._collide_blocks()
-        # 鏡頭：追尾鏡頭偏航慢半拍；右搖桿看旁邊
+        # Camera: chase camera yaw lags half a beat; right stick looks aside
         tau = self.cam_spec.yaw_tau_s
         if tau > 0:
             self.cam_yaw += wrap_angle(es.psi - self.cam_yaw) * (1.0 - math.exp(-dt / tau))
@@ -143,7 +143,7 @@ class SimWorld:
             self._update_gt()
 
     def _collide_blocks(self) -> None:
-        """靜止障礙物：把自車推出去、去掉朝障礙物的速度分量（沒有反彈）。第一次接觸算一次碰撞。"""
+        """Static obstacles: push the ego car out and remove the velocity component toward the obstacle (no bounce). The first contact counts as one collision."""
         es, vp = self.ego.s, self.vp
         for i, (bx, by, bpsi, bl, bw, _) in enumerate(self.blocks):
             cx, cy = self.ego.center()
@@ -179,7 +179,7 @@ class SimWorld:
             if npc.id not in self._contacts:
                 self.collisions += 1
                 self.events.append(f"collision:npc{npc.id}")
-            # 把自車推出去，並去掉朝 NPC 的速度分量（恢復係數 0.2）
+            # Push the ego car out and remove the velocity component toward the NPC (restitution 0.2)
             es.x += nx * depth
             es.y += ny * depth
             vx, vy = es.v * math.cos(es.psi), es.v * math.sin(es.psi)
@@ -191,7 +191,7 @@ class SimWorld:
                 es.v = vx * math.cos(es.psi) + vy * math.sin(es.psi)
         self._contacts = contacts
 
-    # ---------------- 真值 ----------------
+    # ---------------- ground truth ----------------
     def _update_gt(self, s_prev: float | None = None) -> None:
         cx, cy = self.ego.center()
         s, d = self.course.project(cx, cy, self.s)
@@ -213,12 +213,12 @@ class SimWorld:
 
     @property
     def lat_offset(self) -> float:
-        """自車中心相對「我方最右車道中心」的橫向偏移（m，左正）。"""
+        """Lateral offset of the ego center from "our rightmost lane center" (m, left positive)."""
         return self.d - self.course.layout.right_lane_center
 
     @property
     def heading_err(self) -> float:
-        """道路方向相對車頭（rad，左正；與 Plan.heading_err_rad 同號）。"""
+        """Road direction relative to the car heading (rad, left positive; same sign as Plan.heading_err_rad)."""
         return wrap_angle(self.course.heading(self.s) - self.ego.s.psi)
 
     def lane_index(self) -> int | None:
@@ -231,24 +231,24 @@ class SimWorld:
         return min(lay.lanes_per_dir - 1, int((d + lay.half_width) // lay.lane_width))
 
     def ground_truth(self, t_ns: int | None = None, game_frame: int | None = None) -> dict:
-        """目前狀態的真值（即時模擬器每個物理 tick 以一行 JSON 送到 UDP 127.0.0.1:47003）。
+        """Ground truth for the current state (the real-time simulator sends it every physics tick as one JSON line to UDP 127.0.0.1:47003).
 
-        時間：t_ns = 這個狀態的 time.monotonic_ns()；sim_t = 模擬秒數；tick = 物理步數；
-              game_frame = 這個狀態被遊戲渲染成第幾張影格（其餘 tick 為 null），此時 t_ns == 影格的 t_source_ns。
-        自車（車身幾何中心）：x, y（m，世界座標 x 東 y 北）、yaw（rad，逆時針正）、v（m/s，前進速度，倒車為負）、
-              a_long、a_lat（m/s²，左正）、yaw_rate（rad/s，左正）、curvature（實際行駛曲率 1/m，左正）、
-              steer_wheel_deg（輪角，左正）、steer_state（平滑後搖桿 -1..1，+ = 右）、gear（D/R）、
-              understeer（超出側向上限的需求 m/s²）。
-        路線：s_m（沿中心線位置，0..賽道長）、lap、progress_m（= lap·長度 + s）、odometer_m（累計行駛距離）、
-              d_m（相對中心線雙黃線，左正）、lat_offset_m（相對我方最右車道中心，左正；車道內 |e| < 1.75）、
-              heading_err_rad（道路方向 − 車頭，左正；與 Plan.heading_err_rad 同號）、
-              road_curvature（此處道路曲率，左正）、lane（0 右車道、1 左車道、-1 對向、null 邊線外）。
-              注意 Plan.lateral_offset_m（車道中心相對自車）= −lat_offset_m。
-        事件：offroad（車身中心出了柏油路面 |d| > 7.5 m）、wrong_side（d > 0）、collision（本 tick 與 NPC 接觸）、
-              collisions／offroad_s（累計）、events（本 tick 發生：offroad_enter、offroad_exit、collision:npcN、lap、reset）。
-        前車：lead = {id, dist_m（車尾到車頭）, v, rel_v, ttc_s（不接近則 null）} 或 null。
-        輸入：pad = 遊戲在 [t_ns, t_ns + dt) 實際收到的值（已含輸入延遲）{lx, rx, r2, l2}；cam_yaw = 追尾鏡頭偏航。
-        即時模擬器另加 bridge = {ap, override, watchdog, estop}（仲裁狀態，非延遲後）。
+        Time: t_ns = time.monotonic_ns() of this state; sim_t = simulated seconds; tick = physics step count;
+              game_frame = which frame the game rendered this state as (null for other ticks); then t_ns == the frame's t_source_ns.
+        Ego (body geometric center): x, y (m, world coordinates x east y north), yaw (rad, counterclockwise positive), v (m/s, forward speed, negative when reversing),
+              a_long, a_lat (m/s², left positive), yaw_rate (rad/s, left positive), curvature (actual path curvature 1/m, left positive),
+              steer_wheel_deg (wheel angle, left positive), steer_state (smoothed stick -1..1, + = right), gear (D/R),
+              understeer (demand beyond the lateral cap, m/s²).
+        Route: s_m (position along the center line, 0..course length), lap, progress_m (= lap·length + s), odometer_m (total distance driven),
+              d_m (relative to the double-yellow center line, left positive), lat_offset_m (relative to our rightmost lane center, left positive; |e| < 1.75 within the lane),
+              heading_err_rad (road direction − car heading, left positive; same sign as Plan.heading_err_rad),
+              road_curvature (road curvature here, left positive), lane (0 right lane, 1 left lane, -1 oncoming, null outside the edge lines).
+              Note Plan.lateral_offset_m (lane center relative to the ego car) = −lat_offset_m.
+        Events: offroad (body center off the asphalt, |d| > 7.5 m), wrong_side (d > 0), collision (contact with an NPC this tick),
+              collisions / offroad_s (cumulative), events (happened this tick: offroad_enter, offroad_exit, collision:npcN, lap, reset).
+        Lead car: lead = {id, dist_m (rear to front), v, rel_v, ttc_s (null if not closing)} or null.
+        Input: pad = values the game actually receives during [t_ns, t_ns + dt) (input delay included) {lx, rx, r2, l2}; cam_yaw = chase camera yaw.
+        The real-time simulator adds bridge = {ap, override, watchdog, estop} (arbitration state, not delayed).
         """
         es = self.ego.s
         cx, cy = self.ego.center()
@@ -293,7 +293,7 @@ class SimWorld:
             "cam_yaw": round(self.cam_yaw, 6),
         }
 
-    # ---------------- 渲染 ----------------
+    # ---------------- rendering ----------------
     def render_view(self) -> RenderView:
         es = self.ego.s
         cx, cy = self.ego.center()
@@ -310,7 +310,7 @@ class SimWorld:
 
 
 class RunStats:
-    """整段執行的統計（結束時印摘要）。"""
+    """Whole-run statistics (summary printed at the end)."""
 
     def __init__(self, moving_speed: float = 1.0) -> None:
         self.moving_speed = moving_speed
@@ -386,15 +386,15 @@ class RunStats:
         mean = "—" if s["mean_abs_lat_m"] is None else f"{s['mean_abs_lat_m']:.3f}"
         rms = "—" if s["rms_lat_m"] is None else f"{s['rms_lat_m']:.3f}"
         lines = [
-            "==== opgta6.sim 結束摘要 ====",
-            f"時間 {s['duration_s']:.1f} s｜行駛距離 {s['distance_m']:.1f} m（沿賽道前進 {s['progress_m']:.1f} m）",
-            f"平均速度 {s['avg_speed_mps']:.2f} m/s（{s['avg_speed_mps'] * 3.6:.1f} km/h）｜最高 {s['max_speed_mps']:.2f} m/s",
-            f"橫向誤差（相對右車道中心，v > {self.moving_speed:g} m/s 時）：平均 |e| {mean} m｜RMS {rms} m｜最大 |e| {s['max_abs_lat_m']:.3f} m",
-            f"路外 {s['offroad_s']:.2f} s｜逆向車道 {s['wrong_side_s']:.2f} s｜碰撞 {s['collisions']} 次",
+            "==== opgta6.sim summary ====",
+            f"time {s['duration_s']:.1f} s | distance {s['distance_m']:.1f} m (progress along course {s['progress_m']:.1f} m)",
+            f"avg speed {s['avg_speed_mps']:.2f} m/s ({s['avg_speed_mps'] * 3.6:.1f} km/h) | max {s['max_speed_mps']:.2f} m/s",
+            f"lateral error (vs right lane center, while v > {self.moving_speed:g} m/s): mean |e| {mean} m | RMS {rms} m | max |e| {s['max_abs_lat_m']:.3f} m",
+            f"off road {s['offroad_s']:.2f} s | wrong side {s['wrong_side_s']:.2f} s | collisions {s['collisions']}",
         ]
         if s["ap_output_s"] > 0:
             am = "—" if s["ap_mean_abs_lat_m"] is None else f"{s['ap_mean_abs_lat_m']:.3f}"
-            lines.append(f"自動駕駛輸出 {s['ap_output_s']:.1f} s｜其間平均 |e| {am} m、最大 {s['ap_max_abs_lat_m']:.3f} m")
+            lines.append(f"autopilot output {s['ap_output_s']:.1f} s | during it mean |e| {am} m, max {s['ap_max_abs_lat_m']:.3f} m")
         if extra:
-            lines.append("｜".join(f"{k} {v}" for k, v in extra.items()))
+            lines.append(" | ".join(f"{k} {v}" for k, v in extra.items()))
         return "\n".join(lines)

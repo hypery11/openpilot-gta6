@@ -8,7 +8,7 @@ dependencies = [
     "numpy>=2.0",
     "opencv-contrib-python>=4.10",
     "pillow>=13.0.0",
-    # 感知模型（openpilot ONNX、YOLO Core ML）
+    # perception models (openpilot ONNX, YOLO Core ML)
     "onnxruntime>=1.20",
     "coremltools>=8.0",
 ]

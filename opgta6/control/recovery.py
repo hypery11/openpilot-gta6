@@ -1,13 +1,13 @@
-"""卡住脫困：前進時撞到東西卡住（給油但車速 ≈ 0）→ 煞停 → 按住 R3（往後看）倒車 → 停 → 直線往前推一下 → 交回一般控制。
+"""Stuck recovery: driving forward into something and getting stuck (throttle applied but speed ≈ 0) -> brake to a stop -> hold R3 (look back) and reverse -> stop -> a short straight push forward -> hand back to normal control.
 
-後方 AEB：煞停時就按住 R3，鏡頭轉到車尾；呼叫端把「往後看」畫面裡倒車路徑上最近的障礙物傳進來（rear），
-後面有人／車就先不倒（等它離開，最多 rear_wait_s），倒車中冒出來就踩 R2 止退。
+Rear AEB: R3 is held from the braking stage so the camera turns to the rear; the caller passes in the nearest obstacle on the reversing path seen in the look-back view (rear).
+If a person or car is behind, don't reverse yet (wait for it to leave, at most rear_wait_s); if one appears while reversing, press R2 to stop backing up.
 
-倒車時方向盤反打：路徑在左（目標曲率 > 0）就往右打，倒車會讓車頭往左轉、對準路徑；路徑在右則相反。
-倒車時 GTA 的鏡頭會轉向車尾（按住 R3 立刻轉），之後往前開時鏡頭才會轉回來 → 最後的「往前推」階段
-讓追尾鏡頭先回到車後，感知（小地圖、openpilot）才看得懂。
+Counter-steer while reversing: if the path is to the left (target curvature > 0) steer right, so reversing swings the nose left toward the path; the opposite if the path is to the right.
+While reversing, GTA turns the camera to the rear (immediately while R3 is held) and only turns it back once you drive forward -> the final "push forward" stage
+lets the chase camera get back behind the car so perception (minimap, openpilot) can make sense of the view.
 
-R3 是按鈕：rpbridge 要用 --allow-buttons 開放 R3（0x0800）才會真的送出；沒開放時一樣會倒車，只是鏡頭不會立刻轉。
+R3 is a button: rpbridge only actually sends it when --allow-buttons permits R3 (0x0800); without that it still reverses, but the camera won't turn right away.
 """
 
 from __future__ import annotations
@@ -21,61 +21,61 @@ from ..protocol import BTN_R3
 @dataclass
 class RecoveryConfig:
     enabled: bool = True
-    stuck_throttle: float = 0.25  # 油門至少這麼大
-    stuck_speed_mps: float = 0.6  # 車速低於這個值
-    stuck_time_s: float = 1.5  # 持續這麼久 → 判定卡住
-    # 中間斷一下（油門短暫放開）不算解除：openpilot 卡住時油門會每隔 1–2 s 放一下（模型時而要求 −0.5），
-    # 以前一放就重新計時 → 2026-11-20 在河邊石堆前給油 12 s 都沒觸發脫困，最後開進河裡
+    stuck_throttle: float = 0.25  # throttle at least this large
+    stuck_speed_mps: float = 0.6  # speed below this value
+    stuck_time_s: float = 1.5  # for this long -> stuck
+    # A brief break (throttle released for a moment) does not clear it: when openpilot is stuck it lifts the throttle every 1–2 s (the model sometimes asks for −0.5),
+    # and the timer used to restart on every lift -> on 2026-11-20 it pushed 12 s against a rock pile by the river without triggering recovery and finally drove into the river
     stuck_gap_s: float = 1.0
-    # 重車起步慢不是卡住：最近 stuck_rising_s 秒車速還增加了 stuck_rising_dv → 在加速，先不判定（最多寬限到 stuck_max_s）。
-    # 2026-11-21 第六十六輪：廂型貨車在停車場以 0.26 油門起步，1.5 s 只到 0.39 m/s → 被當成卡住、倒車撞進船架
+    # A heavy vehicle launching slowly is not stuck: if speed rose by stuck_rising_dv over the last stuck_rising_s seconds -> it is accelerating, so hold off (grace up to stuck_max_s).
+    # 2026-11-21 run 66: a box van launched in a parking lot at 0.26 throttle and only reached 0.39 m/s after 1.5 s -> treated as stuck, reversed into a boat rack
     stuck_rising_dv: float = 0.1
     stuck_rising_s: float = 1.0
     stuck_max_s: float = 4.0
-    # 斷斷續續地推：openpilot 的計畫在 +2 和 −0.5 m/s² 之間每秒來回跳（前方幾公尺有個時有時無的「前車」），每次放開油門
-    # 超過 stuck_gap_s 連續計時就歸零 → 2026-11-21 第七十二輪推了 33 s 才脫困。累計「給油卻沒動」的時間，
-    # 車子真的動起來（≥ stuck_speed_mps 持續 stuck_moving_s）才歸零
+    # Intermittent pushing: openpilot's plan jumps between +2 and −0.5 m/s² every second (an on-and-off "lead car" a few meters ahead); each throttle release
+    # longer than stuck_gap_s reset the continuous timer -> on 2026-11-21 run 72 it pushed for 33 s before recovering. Accumulate the "throttle but no movement" time instead,
+    # and reset only once the car really moves (≥ stuck_speed_mps for stuck_moving_s)
     stuck_accum_s: float = 3.0
     stuck_moving_s: float = 0.5
-    stop_s: float = 0.6  # 1. 煞停
+    stop_s: float = 0.6  # 1. brake to a stop
     stop_brake: float = 0.5
-    still_v: float = 0.5  # m/s：低於這個算停住（煞停階段不踩 L2）
-    reverse_s: float = 3.0  # 2. 倒車（GTA：停住後踩 L2 = 倒車）
+    still_v: float = 0.5  # m/s: below this counts as stopped (no L2 during the braking stage)
+    reverse_s: float = 3.0  # 2. reverse (GTA: L2 once stopped = reverse)
     reverse_l2: float = 0.8
-    reverse_steer: float = 0.6  # 倒車方向盤量
-    reverse_steer_min_k: float = 0.003  # |目標曲率| 小於此值（路徑幾乎筆直）→ 左右交替繞（第一次車頭往左）
-    reverse_blocked_s: float = 1.0  # 倒車超過這麼久車速仍 ≈ 0 → 後面也被擋住，提早結束倒車
-    look_back: bool = True  # 倒車時按住 R3（往後看）；煞停階段就開始按，倒車前鏡頭已經轉到車尾
-    # 後方 AEB：倒車前、倒車中用「往後看」的畫面（呼叫端傳 rear = 後方最近障礙物）擋住倒車。
-    # 2026-11-21 第三十七輪：鋸木廠裡主動掉頭倒車 3 s，看不到後面 → 撞到工人 → 一星通緝、被拖下車
+    reverse_steer: float = 0.6  # steering amount while reversing
+    reverse_steer_min_k: float = 0.003  # |target curvature| below this (path nearly straight) -> alternate sides (nose left the first time)
+    reverse_blocked_s: float = 1.0  # speed still ≈ 0 after reversing this long -> blocked behind too, end reversing early
+    look_back: bool = True  # hold R3 (look back) while reversing; pressed from the braking stage so the camera is already on the rear before reversing
+    # Rear AEB: before and during reversing, block the reverse using the look-back view (the caller passes rear = nearest obstacle behind).
+    # 2026-11-21 run 37: reversed for 3 s during a deliberate turnaround in a sawmill without seeing behind -> hit a worker -> one-star wanted level, dragged out of the car
     rear_check: bool = True
-    # 按下 R3 後這麼久的偵測才是後方畫面。2026-11-21 實測（小地圖箭頭轉過 90° 的時間）：0.7–0.85 s。
-    # 呼叫端知道鏡頭何時真的轉過去（rear 的第三個值）就用那個；不知道才用這個時間
+    # Detections this long after pressing R3 show the rear view. Measured 2026-11-21 (time for the minimap arrow to turn 90°): 0.7–0.85 s.
+    # If the caller knows when the camera actually turned (rear's third value), that is used; this time is only the fallback
     look_settle_s: float = 1.0
-    rear_gap_m: float = 2.5  # 車尾到障礙物不到這麼遠就不倒（倒車中 → 止退）
-    rear_ttc_s: float = 1.2  # 或不到「車速 × 這個」
-    rear_obs_wait_s: float = 1.0  # 煞停結束還沒有後方畫面的偵測：最多多等這麼久
-    rear_wait_s: float = 3.0  # 倒車前後面有人／車：等它離開；還在就放棄這一次（交回一般控制）
-    rear_stop_s: float = 0.35  # 倒車中發現後方障礙：踩 R2 止退
+    rear_gap_m: float = 2.5  # don't reverse if an obstacle is closer than this to the rear bumper (while reversing -> stop backing up)
+    rear_ttc_s: float = 1.2  # or closer than "speed × this"
+    rear_obs_wait_s: float = 1.0  # no rear-view detection yet when braking ends: wait at most this much longer
+    rear_wait_s: float = 3.0  # person/car behind before reversing: wait for it to leave; if still there, give up this attempt (hand back to normal control)
+    rear_stop_s: float = 0.35  # obstacle found behind while reversing: press R2 to stop backing up
     rear_stop_r2: float = 0.5
-    coast_s: float = 0.8  # 3. 放開滑停
-    # 滑停時再點一下 R3：倒車時按住 R3 往後看，放開之後 GTA 的鏡頭會一直停在往後看（停著不會自己轉回來）；
-    # 再點一下約 1 s 後才跳回車後。2026-11-21 實測（第六十九輪後的手動實驗）：沒點的話往前推、接著循線時
-    # 鏡頭都還朝後 → 小地圖路線是反的、AEB 把自己的貨箱當成 1.7 m 的障礙物
-    cam_reset_gap_s: float = 0.15  # 先放開這麼久（GTA 要看到放開，才會把下一次當成新的按鍵）
+    coast_s: float = 0.8  # 3. release and coast to a stop
+    # Tap R3 again while coasting: after R3 was held to look back while reversing, GTA's camera stays looking back once released (it doesn't turn back on its own while stopped);
+    # a second tap brings it back behind the car after about 1 s. Measured 2026-11-21 (manual experiment after run 69): without the tap, the push forward and the route following after it
+    # still had the camera facing backward -> the minimap route was reversed and AEB took the vehicle's own cargo box for an obstacle 1.7 m away
+    cam_reset_gap_s: float = 0.15  # release for this long first (GTA must see the release to treat the next press as a new one)
     cam_reset_s: float = 0.4
-    forward_s: float = 1.5  # 4. 往前推（讓追尾鏡頭轉回車後），方向盤順著倒車時的那一側繼續繞
+    forward_s: float = 1.5  # 4. push forward (lets the chase camera turn back behind the car), keep steering to the same side as while reversing
     forward_r2: float = 0.3
     forward_steer: float = 0.35
-    max_attempts: int = 3  # window_s 內最多嘗試幾次，超過就放棄（解除）
+    max_attempts: int = 3  # maximum attempts within window_s; beyond that give up (disengage)
     window_s: float = 30.0
-    # 同一個 window_s 內重試要加大動作：(倒車時間 ×, 倒車方向 ×, 往前時間 ×, 往前方向 ×)，方向上限 0.95。
-    # 第二次沿同一側（換邊會把第一次轉開的車頭又轉回原方向）；第三次換另一側。
-    # 2026-11-22 離線統計 11-21/22 實機 316 次脫困：134 次倒了約 3.3 m、往前不到 3 m 又卡住，
-    # 105 起卡住裡有 20 起連試 5 次都沒脫困 —— 每次動作都一樣大、筆直時還左右交替，車頭回到原方向又撞上同一個東西
+    # Retries within the same window_s escalate: (reverse time ×, reverse steer ×, forward time ×, forward steer ×), steer capped at 0.95.
+    # The second try keeps the same side (switching would turn the nose back to where the first try moved it from); the third switches sides.
+    # 2026-11-22 offline stats over 316 real recoveries from 11-21/22: 134 times it reversed about 3.3 m and got stuck again less than 3 m forward;
+    # 20 of 105 stuck events still weren't free after 5 tries — every move was the same size and straight paths alternated sides, so the nose swung back and hit the same thing again
     escalate: tuple = ((1.0, 1.0, 1.0, 1.0), (1.5, 1.45, 1.5, 1.8), (1.5, 1.6, 1.7, 2.3))
-    # 主動掉頭（K 字迴轉）：倒車、往前都打滿，往前那段也長一點。路線在車後時用：往前打滿迴轉在窄路上會衝出路面
-    # （2026-11-21 第五十四輪：曳引車在雙線道上往前打滿掉頭 → 開下路肩、卡進樹叢和石頭）
+    # Deliberate turnaround (K-turn): full lock both reversing and forward, with a longer forward leg. Used when the route is behind the car: a full-lock forward U-turn runs off narrow roads
+    # (2026-11-21 run 54: a semi tractor did a full-lock forward U-turn on a two-lane road -> went off the shoulder and got stuck in bushes and rocks)
     turnaround_steer: float = 0.95
     turnaround_forward_s: float = 2.0
     turnaround_forward_r2: float = 0.3
@@ -84,9 +84,9 @@ class RecoveryConfig:
 @dataclass
 class RecoveryOutput:
     phase: str
-    steer: float = 0.0  # + = 右
+    steer: float = 0.0  # + = right
     throttle: float = 0.0
-    brake: float = 0.0  # L2（倒車階段 = 倒車油門）
+    brake: float = 0.0  # L2 (in the reverse stage = reverse throttle)
     buttons: int = 0
     give_up: bool = False
 
@@ -100,32 +100,32 @@ class StuckRecovery:
         self.phase = "idle"
         self.t_phase = 0.0
         self.stuck_since: float | None = None
-        self.v_hist: list[tuple[float, float]] = []  # 一般控制時最近的車速（判斷是不是還在加速）
-        self.push_accum = 0.0  # 累計給油卻沒動的時間（s）
+        self.v_hist: list[tuple[float, float]] = []  # recent speeds under normal control (to tell whether it is still accelerating)
+        self.push_accum = 0.0  # accumulated time with throttle but no movement (s)
         self.t_prev: float | None = None
         self.moving_since: float | None = None
-        self.push_t = -1e9  # 最後一次「給油但車速 ≈ 0」
+        self.push_t = -1e9  # last time with "throttle applied but speed ≈ 0"
         self.attempts: list[float] = []
         self.rev_steer = 0.0
-        self.level = 0  # 這一次是 window_s 內的第幾次重試（0 = 第一次）
-        self.last_sign = 0.0  # 上一次倒車的方向盤方向
+        self.level = 0  # which retry this is within window_s (0 = first try)
+        self.last_sign = 0.0  # steering direction of the previous reverse
         self.rev_s = self.cfg.reverse_s
         self.fwd_s = self.cfg.forward_s
         self.fwd_steer = self.cfg.forward_steer
-        self.count = 0  # 累計脫困次數（給 HUD / 記錄）
-        self.turnarounds = 0  # 主動掉頭次數
-        self.side = 1.0  # 路徑筆直時的繞行側：+1 = 倒車往右打（車頭往左），每次交替
-        self.look_t = -1e9  # 開始按住 R3（往後看）的時間
-        self.kturn = False  # 這次是主動掉頭（倒車、往前都打滿）
-        self.rear_aborts = 0  # 後方有障礙而沒倒／止退的次數（給呼叫端印訊息）
+        self.count = 0  # total recoveries (for the HUD / logs)
+        self.turnarounds = 0  # deliberate turnaround count
+        self.side = 1.0  # side to go around when the path is straight: +1 = steer right while reversing (nose goes left); alternates each time
+        self.look_t = -1e9  # time R3 (look back) started being held
+        self.kturn = False  # this is a deliberate turnaround (full lock reversing and forward)
+        self.rear_aborts = 0  # times it didn't reverse / stopped backing up because of an obstacle behind (for caller messages)
 
     @property
     def active(self) -> bool:
         return self.phase != "idle"
 
     def _rising(self, t: float, v_est: float | None) -> bool:
-        """比 stuck_rising_s 秒前（那 0.5 s 裡最慢的時候）快了 stuck_rising_dv 以上（還在加速）。
-        取最小值：起步瞬間光流常量到一小段倒退（2026-11-21 第六十七輪 −0.7 m/s），|v| 在那一刻是高的。"""
+        """Faster by stuck_rising_dv or more than stuck_rising_s seconds ago (the slowest point in that 0.5 s), i.e. still accelerating.
+        Takes the minimum: at the moment of launch optical flow often measures a short stretch of backward motion (2026-11-21 run 67: −0.7 m/s), so |v| is high at that instant."""
         c = self.cfg
         if v_est is None:
             return False
@@ -133,8 +133,8 @@ class StuckRecovery:
         return bool(old) and v_est - min(old) >= c.stuck_rising_dv
 
     def _rear(self, rear: tuple | None, v_est: float | None) -> str:
-        """後方狀態："clear" / "blocked" / "unknown"（還沒有轉頭之後的偵測）/ "off"（沒有後方感知）。
-        rear = (偵測時間, 車尾到最近障礙物的距離 m（沒有 = inf）[, 鏡頭確認朝後的時間（None = 還沒）])。"""
+        """Rear status: "clear" / "blocked" / "unknown" (no detection since the camera turned yet) / "off" (no rear perception).
+        rear = (detection time, distance from rear bumper to nearest obstacle in m (none = inf)[, time the camera was confirmed facing back (None = not yet)])."""
         c = self.cfg
         if rear is None or not (c.rear_check and c.look_back):
             return "off"
@@ -142,16 +142,16 @@ class StuckRecovery:
         t_back = rear[2] if len(rear) > 2 else None
         settled = (t_back is not None and t_back >= self.look_t and t_obs > t_back) or t_obs >= self.look_t + c.look_settle_s
         if not settled:
-            return "unknown"  # 還是轉頭前的畫面（看到的是前面那個障礙物）
+            return "unknown"  # still the frame from before the camera turned (it shows the obstacle in front)
         return "blocked" if gap < max(c.rear_gap_m, (v_est or 0.0) * c.rear_ttc_s) else "clear"
 
     def update(self, t: float, *, engaged: bool, throttle_cmd: float, v_est: float | None,
                k_target: float, rear: tuple[float, float] | None = None,
                side_hint: float | None = None) -> RecoveryOutput | None:
-        """每個控制 tick 呼叫。回傳 None = 一般控制；否則照回傳值輸出（覆蓋一般控制）。
-        rear：往後看的畫面裡、倒車路徑上最近的障礙物（偵測時間, 距離 m）；None = 沒有後方感知（照舊盲倒）。
-        side_hint：擋住車子的東西在哪一邊、應該往哪邊繞（> 0 = 往左繞，跟 k_target 同號；None = 不知道）。
-        路徑筆直時第一次嘗試用它，取代左右交替的盲猜。"""
+        """Called every control tick. Returns None = normal control; otherwise output the returned value (overrides normal control).
+        rear: nearest obstacle on the reversing path in the look-back view (detection time, distance m); None = no rear perception (reverse blind as before).
+        side_hint: which side the thing blocking the car is on, i.e. which way to go around (> 0 = go around to the left, same sign as k_target; None = unknown).
+        Used on the first attempt when the path is straight, instead of guessing by alternating sides."""
         c = self.cfg
         look = BTN_R3 if c.look_back else 0
         if not c.enabled or not engaged:
@@ -175,7 +175,7 @@ class StuckRecovery:
                 self.push_accum += dt
             if pushing:
                 self.push_t = t
-            # 給油推不動；油門短暫放開（< stuck_gap_s）但車還是沒動 → 繼續算
+            # throttle but not moving; a brief throttle release (< stuck_gap_s) while the car still hasn't moved -> keep counting
             if slow and (pushing or (self.stuck_since is not None and t - self.push_t < c.stuck_gap_s)):
                 if self.stuck_since is None:
                     self.stuck_since = t
@@ -192,12 +192,12 @@ class StuckRecovery:
                     self.kturn = False
                     lv = self.level = min(len(self.attempts) - 1, len(c.escalate) - 1)
                     mr, ms, mf, mfs = c.escalate[lv]
-                    # 倒車方向：路徑在左（k > 0）→ 往右打，倒車讓車頭往左轉；路徑幾乎筆直 → 每一起卡住左右交替。
-                    # 同一起卡住的重試：第二次同一側、加大；第三次以後換邊
+                    # Reverse direction: path to the left (k > 0) -> steer right so reversing turns the nose left; path nearly straight -> alternate sides per stuck event.
+                    # Retries for the same stuck event: second try same side, larger; third and later switch sides
                     if lv == 0 or self.last_sign == 0.0:
                         if abs(k_target) < c.reverse_steer_min_k and side_hint:
-                            # 看得到擋住的東西（違停的車、人）：往另一邊繞。離線模擬（tools/recovery_sim.py）：
-                            # 盲猜猜錯邊時要多試 1–2 次
+                            # The blocking object is visible (illegally parked car, person): go around the other side. Offline simulation (tools/recovery_sim.py):
+                            # a wrong blind guess costs 1–2 extra tries
                             sign = math.copysign(1.0, side_hint)
                         elif abs(k_target) < c.reverse_steer_min_k:
                             sign = self.side
@@ -221,19 +221,19 @@ class StuckRecovery:
         el = t - self.t_phase
         if self.phase == "stop":
             rs = self._rear(rear, v_est)
-            # 還在往前滑才踩 L2 煞；已經停住時踩 L2 = 倒車（還沒看後面就倒了）→ 只按 R3 轉頭
+            # only press L2 to brake while still rolling forward; once stopped, L2 = reverse (would back up before looking behind) -> only press R3 to turn the camera
             moving = v_est is None or v_est > c.still_v
             if el < c.stop_s:
                 return RecoveryOutput("stop", brake=c.stop_brake if moving else 0.0, buttons=look)
             if rs == "unknown" and el < c.stop_s + c.rear_obs_wait_s:
-                return RecoveryOutput("stop", buttons=look)  # 等轉頭之後的偵測
+                return RecoveryOutput("stop", buttons=look)  # wait for a detection after the camera turns
             if rs == "blocked":
                 self.rear_aborts += 1
                 self._enter("rear_wait", t)
             else:
                 self._enter("reverse", t)
         if self.phase == "rear_wait":
-            # 停著（不踩 L2：停住踩 L2 = 倒車）、繼續往後看，等後面的人／車離開
+            # stay stopped (no L2: L2 while stopped = reverse), keep looking back, wait for the person/car behind to leave
             rs = self._rear(rear, v_est)
             if rs != "blocked":
                 self._enter("reverse", t)
@@ -253,7 +253,7 @@ class StuckRecovery:
             else:
                 return RecoveryOutput("reverse", steer=self.rev_steer, brake=c.reverse_l2, buttons=look)
         if self.phase == "rear_stop":
-            # 倒車中後面冒出人／車：踩一下 R2 止退（倒退中 R2 = 煞車），再照常滑停 → 往前
+            # person/car appears behind while reversing: tap R2 to stop backing up (R2 = brake while rolling backward), then coast to a stop -> forward as usual
             if t - self.t_phase >= c.rear_stop_s:
                 self._enter("coast", t)
             else:
@@ -269,7 +269,7 @@ class StuckRecovery:
             if t - self.t_phase >= (c.turnaround_forward_s if self.kturn else self.fwd_s):
                 self._enter("idle", t)
                 return None
-            # 倒車時往右打（車頭轉向左）→ 往前時往左打，繼續從障礙物左邊繞過去
+            # steered right while reversing (nose turned left) -> steer left going forward, continuing around the obstacle's left side
             f_steer = c.turnaround_steer if self.kturn else self.fwd_steer
             fwd_steer = 0.0 if self.rev_steer == 0.0 else -math.copysign(f_steer, self.rev_steer)
             return RecoveryOutput("forward", steer=fwd_steer,
@@ -277,8 +277,8 @@ class StuckRecovery:
         return None
 
     def trigger_turnaround(self, t: float, k_target: float) -> bool:
-        """主動倒車掉頭（路線在車後方時）：跟脫困同一套流程（煞停 → 按住 R3 倒車、方向盤反打 → 往前），
-        但不算「卡住」，不計入放棄次數。k_target > 0 = 路線在左（倒車往右打 → 車頭往左轉）。"""
+        """Deliberate reverse turnaround (when the route is behind the car): same sequence as recovery (brake to a stop -> hold R3 and reverse with counter-steer -> forward),
+        but not counted as "stuck" and not counted toward giving up. k_target > 0 = route to the left (steer right while reversing -> nose turns left)."""
         if self.phase != "idle" or not self.cfg.enabled:
             return False
         c = self.cfg
@@ -291,7 +291,7 @@ class StuckRecovery:
 
     def _enter(self, phase: str, t: float) -> None:
         if phase == "stop":
-            self.look_t = t  # 煞停階段就按住 R3
+            self.look_t = t  # hold R3 from the braking stage
             self.v_hist = []
             self.push_accum = 0.0
         if phase == "idle":

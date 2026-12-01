@@ -1,39 +1,39 @@
-# GTA6（PS5 Remote Play 1080p60、遊戲 30 fps）實機校準 — 2026-11-19 第一次上路
-# 量測方式：tools/latency_test.py、tools/probe_drive.py + tools/probe_analyze.py
+# GTA6 (PS5 Remote Play 1080p60, game at 30 fps) on-console calibration: first drive 2026-11-19
+# Measured with tools/latency_test.py, tools/probe_drive.py + tools/probe_analyze.py
 
 [lateral]
-# 遊戲內左搖桿死區 4 → 0（2026-11-19）：舊曲線在死區約 0.045 時量的；扣掉死區重新縮放 u' = (u − 0.045)/0.955（估計，待 steer_cal 實測）
-# 舊（死區 4）：[[0.0, 0.0], [0.05, 0.0], [0.15, 0.0111], [0.3, 0.0693], [0.5, 0.2244], [0.7, 0.4681], [1.0, 1.0]]
-# 2026-11-19 opbridge/fit.py：9 趟閉環（v > 4 m/s、延遲 1.2 s 處相關 0.87）依 |u| 分箱的中位數效果：
-# u 0.035→0.011、0.061→0.024、0.12→0.075、0.17→0.086、0.24→0.112（比先前估計強 1.3–2 倍）；高段沿用死區 4 的量測
-# 2026-11-20 重新量（4 趟、v ≥ 8 m/s、延遲 0.7 s、8800 筆）：車身偏航率 = camodo（虛擬相機已轉到車頭方向）
-# − 沒被補償的箭頭角變化率。搖桿 ≤ 0.18 跟上面一致；0.18–0.35 實際是舊曲線的 1.3–1.7 倍（0.215→0.14、0.30→0.23）
-# → 過彎給太多方向：2026-11-20 雙向道左彎時切到對向、擦撞護欄、回正時觸發 excessiveActuation。高段依斜率外插
-# 舊：[[0.0, 0.0], [0.03, 0.009], [0.06, 0.022], [0.12, 0.062], [0.18, 0.085], [0.25, 0.112], [0.4764, 0.2244], [0.6859, 0.4681], [1.0, 1.0]]
+# In-game left-stick deadzone 4 -> 0 (2026-11-19): the old curve was measured at a deadzone of about 0.045; rescaled without the deadzone as u' = (u − 0.045)/0.955 (estimate, pending steer_cal measurement)
+# Old (deadzone 4): [[0.0, 0.0], [0.05, 0.0], [0.15, 0.0111], [0.3, 0.0693], [0.5, 0.2244], [0.7, 0.4681], [1.0, 1.0]]
+# 2026-11-19 opbridge/fit.py: 9 closed-loop runs (v > 4 m/s, correlation 0.87 at 1.2 s delay), median effect binned by |u|:
+# u 0.035→0.011, 0.061→0.024, 0.12→0.075, 0.17→0.086, 0.24→0.112 (1.3–2x stronger than the earlier estimate); upper range keeps the deadzone-4 measurements
+# 2026-11-20 re-measured (4 runs, v ≥ 8 m/s, 0.7 s delay, 8800 samples): body yaw rate = camodo (virtual camera already rotated to the car heading)
+# − uncompensated arrow-angle rate. Stick ≤ 0.18 matches the above; 0.18–0.35 is actually 1.3–1.7x the old curve (0.215→0.14, 0.30→0.23)
+# -> too much steering in turns: on 2026-11-20 a left turn on a two-way road crossed into the oncoming lane, scraped the guardrail and triggered excessiveActuation while straightening. Upper range extrapolated by slope
+# Old: [[0.0, 0.0], [0.03, 0.009], [0.06, 0.022], [0.12, 0.062], [0.18, 0.085], [0.25, 0.112], [0.4764, 0.2244], [0.6859, 0.4681], [1.0, 1.0]]
 steer_curve = [[0.0, 0.0], [0.03, 0.009], [0.065, 0.029], [0.10, 0.057], [0.15, 0.079], [0.215, 0.138], [0.30, 0.227], [0.4764, 0.38], [0.6859, 0.62], [1.0, 1.0]]
 gains = { v = [0.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0], g = [0.17, 0.17, 0.17, 0.17, 0.1521, 0.1002, 0.0696, 0.0516, 0.0409, 0.0309] }
-theta_loop_s = 0.45           # latency_test 量到指令 → 畫面 192 ms；小地圖跟著追尾鏡頭轉、鏡頭跟車頭還有約 0.3 s 的延遲 → 一起補償
-l_min_m = 20.0                # 前瞻至少 20 m（鏡頭延遲下太短會蛇行；小地圖可見約 25–35 m）
+theta_loop_s = 0.45           # latency_test measured command -> screen at 192 ms; the minimap rotates with the chase camera, which lags the car heading by about 0.3 s more -> compensate both
+l_min_m = 20.0                # look ahead at least 20 m (too short weaves under camera lag; minimap shows about 25–35 m)
 t_lookahead_s = 1.5
-stick_max = 0.6               # GTA6 滿舵很猛；控制器用不到 0.6 以上
+stick_max = 0.6               # GTA6 full lock is very aggressive; the controller never needs more than 0.6
 
 [longitudinal]
-v_cruise = 8.0                # 先慢慢開（約 29 km/h）
+v_cruise = 8.0                # drive slowly at first (about 29 km/h)
 
 [perception]
-minimap_config = "configs/minimap_gta6.json"   # 青色路線、3D 傾斜小地圖（透視校正）
-lanes = false                 # 住宅區只有中線，車道線偵測不可靠（信心 0.2–0.4、偏移亂跳）
+minimap_config = "configs/minimap_gta6.json"   # cyan route, 3D-tilted minimap (perspective-corrected)
+lanes = false                 # residential streets only have a center line; lane detection is unreliable (confidence 0.2–0.4, jumpy offset)
 detector = true
-ego_box_norm = [0.36, 0.48, 0.64, 0.90]   # 追尾鏡頭下自車固定在畫面下方中央 → 這個範圍的偵測不當成前車
-ego_front_m = 2.65            # 皮卡車身中心到前保險桿
-openpilot_shadow = false      # 看得到車道線時用 openpilot 掌舵；看不到才用小地圖
-openpilot_lane_on = 0.25      # 追尾視角下 openpilot 的車道線機率偏低（橋上約 0.3–0.6）
+ego_box_norm = [0.36, 0.48, 0.64, 0.90]   # with the chase camera the ego car sits fixed at bottom center -> detections in this box are not lead cars
+ego_front_m = 2.65            # pickup body center to front bumper
+openpilot_shadow = false      # openpilot steers when lane lines are visible; minimap only when they are not
+openpilot_lane_on = 0.25      # openpilot lane-line probability is low from the chase view (about 0.3–0.6 on bridges)
 openpilot_lane_off = 0.15
-openpilot_use_stop = false    # 追尾鏡頭下 openpilot 把自己的車頂當成停著的前車 → 前車交給 YOLO（已排除自車）
+openpilot_use_stop = false    # from the chase camera openpilot sees our own roof as a stopped lead car -> leave lead cars to YOLO (ego excluded)
 cam_hfov_deg = 70.0
-cam_height_m = 3.1            # 由自車寬（約 2.0 m）與地平線推算
-cam_pitch_deg = 9.3           # 地平線在 y≈315（1080p）
-cam_x_m = -9.6                # 追尾鏡頭在車身中心後方約 9.6 m（hfov 70 時）
+cam_height_m = 3.1            # derived from ego car width (about 2.0 m) and the horizon
+cam_pitch_deg = 9.3           # horizon at y≈315 (1080p)
+cam_x_m = -9.6                # chase camera about 9.6 m behind the body center (at hfov 70)
 
-# 轉向：GTA6 左搖桿很非線性（小推桿幾乎不轉）。第一次行車資料（steer 0.14→κ≈0.0007、0.22→0.0035、0.28→0.008–0.014）
-# 擬合成「死區 0.05 + 平方曲線」；滿舵曲率先假設 0.17 1/m（待 tools/steer_cal.py 實測後覆寫）
+# Steering: the GTA6 left stick is very nonlinear (small deflections barely turn). First drive data (steer 0.14→κ≈0.0007, 0.22→0.0035, 0.28→0.008–0.014)
+# fitted as "deadzone 0.05 + square curve"; full-lock curvature assumed 0.17 1/m for now (overwrite after measuring with tools/steer_cal.py)

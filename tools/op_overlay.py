@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""在影片或即時共享記憶體影格上跑 openpilot 駕駛模型，輸出 / 顯示 comma 風格疊圖。
+"""Run the openpilot driving model on video or live shared-memory frames and write/show a comma-style overlay.
 
-影片（以時間戳重新取樣成 20 Hz；有 ffmpeg 時直接解成 NV12，YUV 不經 RGB 來回轉）：
+Video (resampled to 20 Hz by timestamp; with ffmpeg it decodes straight to NV12, so YUV never round-trips through RGB):
 
     uv run tools/op_overlay.py clip.mp4 --hfov 70 --height 1.3 --pitch 2 --out logs/op.mp4
     uv run tools/op_overlay.py fcamera.hevc --cam comma-os04c10 --pitch -1.69 --yaw -0.37 \\
         --save-frames logs/openpilot_samples --save-at 12,25,57
 
-即時（rpbridge 或 opgta6.sim 寫入的 /rpb_frames）：
+Live (/rpb_frames written by rpbridge or opgta6.sim):
 
     uv run tools/op_overlay.py --shm rpb_frames --show --hfov 70 --pitch 3
 
---show 視窗按鍵：q 離開、空白 暫停、w/s pitch ±0.25°、a/d yaw ±0.25°、[/] HFOV ±1°、
--/= 高度 ±0.05 m、v 顯示模型取景框與地平線、r 重設遞迴狀態、p 印出目前相機參數。
+--show window keys: q quit, space pause, w/s pitch ±0.25°, a/d yaw ±0.25°, [/] HFOV ±1°,
+-/= height ±0.05 m, v show the model crop boxes and horizon, r reset recurrent state, p print the current camera parameters.
 
-結束時會印出：推論時間、模型估的相機高度、依位姿算出的建議 pitch / yaw（同 openpilot calibrationd）。
+On exit it prints: inference time, the camera height estimated by the model, and the suggested pitch / yaw from the pose (same as openpilot calibrationd).
 """
 
 from __future__ import annotations
@@ -42,15 +42,15 @@ from opgta6.models.openpilot import BACKENDS, DEFAULT_MODEL_PATH, CameraModel, O
 from opgta6.protocol import FMT_BGR24, FMT_NV12  # noqa: E402
 from opgta6.types import Frame  # noqa: E402
 
-DT = 0.05  # 模型 20 Hz
+DT = 0.05  # model runs at 20 Hz
 PRESETS = ("hfov", "comma-os04c10", "comma-ar0231", "gta-chase", "gta-hood")
 
 
 # ---------------------------------------------------------------------------
-# 影片來源
+# Video source
 # ---------------------------------------------------------------------------
 def probe(path: Path) -> tuple[int, int, float | None]:
-    """(寬, 高, fps)；裸 .hevc 串流沒有時間資訊 → fps None。"""
+    """(width, height, fps); a raw .hevc stream has no timing → fps None."""
     if shutil.which("ffprobe"):
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -70,7 +70,7 @@ def probe(path: Path) -> tuple[int, int, float | None]:
 
 
 def iter_video(path: Path, fps: float, start_s: float, decoder: str) -> Iterator[tuple[float, Frame]]:
-    """依序產生 (時間秒, Frame)。ffmpeg → NV12（原始 YUV）；cv2 → BGR。"""
+    """Yield (time in seconds, Frame) in order. ffmpeg → NV12 (raw YUV); cv2 → BGR."""
     w, h, _ = probe(path)
     use_ffmpeg = decoder == "ffmpeg" or (decoder == "auto" and shutil.which("ffmpeg"))
     i = 0
@@ -112,7 +112,7 @@ def iter_video(path: Path, fps: float, start_s: float, decoder: str) -> Iterator
 
 
 def resample_20hz(frames: Iterator[tuple[float, Frame]]) -> Iterator[tuple[float, Frame]]:
-    """每個 50 ms 區間只取第一張（來源 20/40/60 fps 時剛好等間隔；30 fps 會有 ±17 ms 抖動）。"""
+    """Take only the first frame in each 50 ms bin (evenly spaced for 20/40/60 fps sources; 30 fps gives ±17 ms jitter)."""
     last_bin = None
     for t, f in frames:
         b = math.floor(t / DT + 1e-6)
@@ -126,7 +126,7 @@ def iter_shm(name: str) -> Iterator[tuple[float, Frame]]:
 
     r = FrameRingReader(name)
     if not r.open(wait_s=5.0):
-        raise SystemExit(f"找不到共享記憶體 /{name}（rpbridge 或 opgta6.sim 有在跑嗎？）")
+        raise SystemExit(f"shared memory /{name} not found (is rpbridge or opgta6.sim running?)")
     print(f"shm /{name}: source={r.source} {r.max_w}x{r.max_h}")
     t0 = None
     try:
@@ -134,7 +134,7 @@ def iter_shm(name: str) -> Iterator[tuple[float, Frame]]:
             f = r.wait(timeout_s=0.5)
             if f is None:
                 if not r.writer_alive():
-                    print("writer 已停止")
+                    print("writer stopped")
                     return
                 continue
             t0 = f.t_capture_ns if t0 is None else t0
@@ -169,44 +169,44 @@ def open_writer(path: Path, w: int, h: int) -> cv2.VideoWriter:
         wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*fourcc), 1.0 / DT, (w, h))
         if wr.isOpened():
             return wr
-    raise RuntimeError(f"無法建立輸出影片 {path}")
+    raise RuntimeError(f"cannot create output video {path}")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("video", nargs="?", type=Path, help="影片檔（mp4 / mkv / hevc …）")
-    ap.add_argument("--shm", help="改讀即時共享記憶體影格環（例如 rpb_frames）")
-    ap.add_argument("--cmd-port", type=int, help="（ARCHITECTURE 共通參數；這個工具不送指令，忽略）")
-    ap.add_argument("--telem-port", type=int, help="（ARCHITECTURE 共通參數；這個工具不收遙測，忽略）")
+    ap.add_argument("video", nargs="?", type=Path, help="video file (mp4 / mkv / hevc …)")
+    ap.add_argument("--shm", help="read the live shared-memory frame ring instead (e.g. rpb_frames)")
+    ap.add_argument("--cmd-port", type=int, help="(common ARCHITECTURE argument; this tool sends no commands, ignored)")
+    ap.add_argument("--telem-port", type=int, help="(common ARCHITECTURE argument; this tool receives no telemetry, ignored)")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
     ap.add_argument("--backend", default="ort-cpu", choices=BACKENDS)
-    ap.add_argument("--cam", default="hfov", choices=PRESETS, help="相機預設（hfov = 只用 --hfov）")
-    ap.add_argument("--hfov", type=float, help="來源畫面水平 FOV（度），預設 70")
-    ap.add_argument("--height", type=float, help="相機離地高度 m（畫路徑用），預設 1.22")
-    ap.add_argument("--pitch", type=float, help="俯角（度，+ = 往下看）")
-    ap.add_argument("--yaw", type=float, help="偏航（度，+ = 鏡頭往左，消失點在中心右邊）")
-    ap.add_argument("--roll", type=float, help="滾轉（度）")
-    ap.add_argument("--latency", type=float, default=0.2, help="擷取 → 遊戲反應總延遲 s（action_t）")
-    ap.add_argument("--v-ego", type=float, help="已知的固定車速 m/s（換算曲率用；結束時也會用它建議 --hfov）")
+    ap.add_argument("--cam", default="hfov", choices=PRESETS, help="camera preset (hfov = use --hfov only)")
+    ap.add_argument("--hfov", type=float, help="horizontal FOV of the source image (degrees), default 70")
+    ap.add_argument("--height", type=float, help="camera height above ground in m (for drawing the path), default 1.22")
+    ap.add_argument("--pitch", type=float, help="pitch (degrees, + = looking down)")
+    ap.add_argument("--yaw", type=float, help="yaw (degrees, + = camera turned left, vanishing point right of center)")
+    ap.add_argument("--roll", type=float, help="roll (degrees)")
+    ap.add_argument("--latency", type=float, default=0.2, help="total capture → game response latency in s (action_t)")
+    ap.add_argument("--v-ego", type=float, help="known constant speed in m/s (for curvature; also used on exit to suggest --hfov)")
     ap.add_argument("--v-source", default="pose", choices=("pose", "plan"))
-    ap.add_argument("--src-fps", type=float, help="來源 fps（裸 .hevc 預設 20）")
+    ap.add_argument("--src-fps", type=float, help="source fps (default 20 for raw .hevc)")
     ap.add_argument("--decoder", default="auto", choices=("auto", "ffmpeg", "cv2"))
-    ap.add_argument("--start", type=float, default=0.0, help="從第幾秒開始")
-    ap.add_argument("--duration", type=float, help="最多處理幾秒")
-    ap.add_argument("--out", type=Path, help="輸出疊圖影片（20 fps）")
-    ap.add_argument("--out-scale", type=float, default=1.0, help="輸出影片縮放")
-    ap.add_argument("--show", action="store_true", help="開視窗即時顯示（可用按鍵調參數）")
-    ap.add_argument("--views", action="store_true", help="畫出模型 narrow / wide 取景框與地平線")
+    ap.add_argument("--start", type=float, default=0.0, help="start at this second")
+    ap.add_argument("--duration", type=float, help="process at most this many seconds")
+    ap.add_argument("--out", type=Path, help="output overlay video (20 fps)")
+    ap.add_argument("--out-scale", type=float, default=1.0, help="output video scale")
+    ap.add_argument("--show", action="store_true", help="open a live window (parameters adjustable with keys)")
+    ap.add_argument("--views", action="store_true", help="draw the model's narrow / wide crop boxes and the horizon")
     ap.add_argument("--path-style", default="accel", choices=("accel", "stock"))
-    ap.add_argument("--save-frames", type=Path, help="另存疊圖 PNG 的資料夾")
-    ap.add_argument("--save-at", help="要另存的時間點（秒，逗號分隔）")
-    ap.add_argument("--save-every", type=float, help="每隔幾秒另存一張")
-    ap.add_argument("--save-inputs", action="store_true", help="另存時也存模型實際看到的兩個視角")
-    ap.add_argument("--log", type=Path, help="每步摘要寫成 JSONL")
+    ap.add_argument("--save-frames", type=Path, help="folder for extra overlay PNGs")
+    ap.add_argument("--save-at", help="time points to save (seconds, comma-separated)")
+    ap.add_argument("--save-every", type=float, help="save one frame every this many seconds")
+    ap.add_argument("--save-inputs", action="store_true", help="when saving, also save the two views the model actually sees")
+    ap.add_argument("--log", type=Path, help="write a per-step summary as JSONL")
     args = ap.parse_args(argv)
 
     if (args.video is None) == (args.shm is None):
-        ap.error("要給影片檔或 --shm（二選一）")
+        ap.error("give a video file or --shm (one of the two)")
 
     if args.video is not None:
         w, h, fps = probe(args.video)
@@ -214,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
         frames = resample_20hz(iter_video(args.video, fps, args.start, args.decoder))
         print(f"{args.video.name}: {w}x{h} @ {fps:.2f} fps → 20 Hz")
     else:
-        frames = resample_20hz(iter_shm(args.shm))  # rpbridge 可能是 60 fps：每 50 ms 取最新一張
+        frames = resample_20hz(iter_shm(args.shm))  # rpbridge may run at 60 fps: take the newest frame every 50 ms
         w = h = None
 
     drv: OpenpilotDriver | None = None
@@ -240,12 +240,12 @@ def main(argv: list[str] | None = None) -> int:
                 drv = OpenpilotDriver(args.model, cam, args.backend, latency_s=args.latency, v_ego_source=args.v_source)
                 print(f"camera: {json.dumps(cam.to_dict())}")
                 if args.shm:
-                    print(f"暖機 {drv.warmup():.1f} s（編譯 / JIT）")
+                    print(f"warm-up {drv.warmup():.1f} s (compile / JIT)")
                 print(f"model: sha256 {drv.model_info.get('sha256', '?')[:12]}…  backend {drv.runner.name}")
             res = drv.step(frame, v_ego=args.v_ego, t_ns=int(t * 1e9) if args.video is not None else None)
             if n == 0:
                 cov = drv.packer.coverage
-                print(f"model view coverage: narrow {cov[0]:.0%}  wide {cov[1]:.0%}（< 100% 代表邊緣被重複填補）")
+                print(f"model view coverage: narrow {cov[0]:.0%}  wide {cov[1]:.0%} (< 100% means the edges are padded by repetition)")
             n += 1
             if res.valid:
                 stats["inf"].append(res.inference_ms)
@@ -286,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
                         cv2.imwrite(str(args.save_frames / f"{stem}_model_input.png"),
                                     draw_model_inputs(drv.packer.pack(frame)))
                     print(f"saved {stem}.png  curv {res.desired_curvature:+.4f}/m  v {res.v_ego * 3.6:.1f} km/h"
-                          f"（{res.v_ego_source}）")
+                          f" ({res.v_ego_source})")
             if args.show:
                 cv2.imshow("openpilot", img)
                 key = cv2.waitKey(0 if paused else 1) & 0xFF
@@ -324,24 +324,24 @@ def main(argv: list[str] | None = None) -> int:
             cv2.destroyAllWindows()
 
     el = time.perf_counter() - t_start
-    print(f"\n{n} 步，{el:.1f} s（{n / max(el, 1e-9):.1f} 步/秒）")
+    print(f"\n{n} steps, {el:.1f} s ({n / max(el, 1e-9):.1f} steps/s)")
     if stats["inf"]:
-        print(f"推論中位數 {np.median(stats['inf']):.2f} ms，前處理中位數 {np.median(stats['pre']):.2f} ms")
-        print(f"模型估計相機高度中位數 {np.median(stats['h']):.2f} m（--height 用它，路徑才會貼在路面上）")
-        print(f"模型估計速度：中位數 {np.median(stats['v']) * 3.6:.1f} km/h，最大 {np.max(stats['v']) * 3.6:.1f} km/h")
+        print(f"median inference {np.median(stats['inf']):.2f} ms, median preprocessing {np.median(stats['pre']):.2f} ms")
+        print(f"median model-estimated camera height {np.median(stats['h']):.2f} m (use it for --height so the path sits on the road)")
+        print(f"model-estimated speed: median {np.median(stats['v']) * 3.6:.1f} km/h, max {np.max(stats['v']) * 3.6:.1f} km/h")
     if args.v_ego and args.v_ego > 3 and stats["v"] and drv is not None:
-        # 模型的速度感知與假設的焦距成正比（FOV 設太大 → 畫面被縮小 → 移動看起來變慢）
+        # the model's sense of speed is proportional to the assumed focal length (FOV too large → image shrunk → motion looks slower)
         ratio = float(np.median(stats["v"])) / args.v_ego
         f_new = drv.cam.fx / ratio
         hf_new = math.degrees(2 * math.atan(drv.cam.width / 2 / f_new))
-        print(f"模型速度 / 已知速度 = {ratio:.2f} → 建議 --hfov {hf_new:.1f}（目前 {drv.cam.hfov_deg:.1f}；"
-              f"焦距 f_new = f / 比值，改完再跑一次確認比值≈1）")
+        print(f"model speed / known speed = {ratio:.2f} → suggest --hfov {hf_new:.1f} (now {drv.cam.hfov_deg:.1f}; "
+              f"focal length f_new = f / ratio; run again afterwards to confirm the ratio ≈ 1)")
     if len(stats["cal"]) >= 20 and drv is not None:
         cal = np.median(np.array(stats["cal"]), axis=0)
-        print(f"依位姿（直線、> 24 km/h，{len(stats['cal'])} 步）建議：--pitch {cal[1]:.2f} --yaw {cal[2]:.2f}"
-              f"（目前 {drv.cam.pitch_deg:.2f} / {drv.cam.yaw_deg:.2f}）")
+        print(f"suggested from pose (straight, > 24 km/h, {len(stats['cal'])} steps): --pitch {cal[1]:.2f} --yaw {cal[2]:.2f}"
+              f" (now {drv.cam.pitch_deg:.2f} / {drv.cam.yaw_deg:.2f})")
     if args.out:
-        print(f"輸出：{args.out}")
+        print(f"output: {args.out}")
     return 0
 
 

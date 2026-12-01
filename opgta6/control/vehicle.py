@@ -1,10 +1,10 @@
-"""遊戲車輛的「搖桿 → 曲率」增益模型 G(v)。
+"""Stick -> curvature gain model G(v) for the game car.
 
-預設值以 GTA V（RAGE）社群重寫的轉向邏輯為代理：
-  wheel = u · f(v) · 40°，f(v) = 1（v < 3 m/s）否則 min(1, 0.15 + 0.9^(v − 7.2))
+Defaults use the community rewrite of GTA V (RAGE) steering logic as a proxy:
+  wheel = u · f(v) · 40°, f(v) = 1 (v < 3 m/s), otherwise min(1, 0.15 + 0.9^(v − 7.2))
   κ ≈ tan(wheel) / L，L = 2.7 m
-G(v) 定義為小訊號斜率 dκ/du（u = 1 為搖桿推到底），單位 1/m。
-GTA6 解鎖後要用 tools/sysid.py 實測並覆寫成查表。
+G(v) is defined as the small-signal slope dκ/du (u = 1 is the stick pushed fully), in 1/m.
+Once GTA6 is unlocked, measure it with tools/sysid.py and override it with a lookup table.
 """
 
 from __future__ import annotations
@@ -21,20 +21,20 @@ WHEELBASE_M = 2.7
 
 
 def gta_speed_factor(v: float) -> float:
-    """GTA V 代理模型的速度遞減係數。"""
+    """Speed falloff factor of the GTA V proxy model."""
     if v < 3.0:
         return 1.0
     return min(1.0, 0.15 + 0.9 ** (v - 7.2))
 
 
 def proxy_gain(v: float) -> float:
-    """代理模型的 G(v)（1/m per unit stick）。"""
+    """G(v) of the proxy model (1/m per unit stick)."""
     return STEER_LOCK_RAD * gta_speed_factor(v) / WHEELBASE_M
 
 
 @dataclass
 class GainTable:
-    """G(v) 查表（線性內插，兩端外插為常數）。"""
+    """G(v) lookup table (linear interpolation, constant extrapolation at both ends)."""
 
     v: list[float] = field(default_factory=lambda: [0.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0])
     g: list[float] = field(default_factory=list)
@@ -43,7 +43,7 @@ class GainTable:
         if not self.g:
             self.g = [proxy_gain(x) for x in self.v]
         if len(self.v) != len(self.g) or len(self.v) < 2:
-            raise ValueError("GainTable 的 v 與 g 長度必須相同且至少 2 點")
+            raise ValueError("GainTable v and g must have the same length and at least 2 points")
 
     def __call__(self, v: float) -> float:
         return float(np.interp(abs(v), self.v, self.g))

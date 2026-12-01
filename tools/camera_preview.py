@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""鏡頭預覽：左邊是原始鏡頭畫面（標記、畫面四邊形、格線），右邊是校正後的螢幕畫面。
+"""Camera preview: the raw camera image on the left (markers, screen quadrilateral, grid), the rectified screen image on the right.
 
-用法（在專案根目錄）：
-    uv run python tools/camera_preview.py                                # 鏡頭 0，讀寫 configs/screen_calib.json
+Usage (from the project root):
+    uv run python tools/camera_preview.py                                # camera 0, reads/writes configs/screen_calib.json
     uv run python tools/camera_preview.py --device FaceTime --marker-mm 60 --layout side
     uv run python tools/camera_preview.py --intrinsics configs/camera_intrinsics.json
-    uv run python tools/camera_preview.py --video rec.mov --loop         # 沒有鏡頭時用錄影
-    uv run python tools/camera_preview.py --headless --seconds 15 --save-on-exit   # SSH／不開視窗：鎖定後存檔
-    uv run python tools/camera_preview.py --list                         # 列出鏡頭
+    uv run python tools/camera_preview.py --video rec.mov --loop         # use a recording when there is no camera
+    uv run python tools/camera_preview.py --headless --seconds 15 --save-on-exit   # SSH / no window: save after locking
+    uv run python tools/camera_preview.py --list                         # list cameras
 
-按鍵：
-    l 立刻鎖定        u 解除鎖定（重新搜尋）     s 存校正檔       r 重讀校正檔
-    m 手動 4 點校正：依序點畫面的 TL、TR、BR、BL 四角（右鍵或 Backspace 退一步，Esc 取消）；
-      看得到標記時會順便算出每個標記的精確偏移，存檔後之後只靠標記就能重建
-    p 亮度正規化開／關  n 用目前畫面當亮度參考    b 抗摩爾紋模糊開／關  g 格線  o 小地圖 ROI 疊圖
-    w 存快照到 logs/camera_preview/       空白鍵 暫停      h 說明          q／Esc 離開
+Keys:
+    l lock now        u unlock (search again)       s save calibration      r reload calibration
+    m manual 4-point calibration: click the screen's TL, TR, BR, BL corners in order (right-click or Backspace steps back, Esc cancels);
+      if markers are visible it also computes each marker's exact offset, so after saving the markers alone can rebuild it
+    p brightness normalization on/off  n use the current frame as brightness reference  b anti-moiré blur on/off  g grid  o minimap ROI overlay
+    w save a snapshot to logs/camera_preview/       space pause      h help          q/Esc quit
 
-HUD：cam = 鏡頭實際幀率；loop = 預覽迴圈幀率；age = 從 grab 到顯示的時間（不含電視與鏡頭本身的延遲）；
-proc = ScreenRectifier 處理時間。
+HUD: cam = actual camera frame rate; loop = preview loop frame rate; age = time from grab to display (excluding TV and camera latency);
+proc = ScreenRectifier processing time.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from opgta6.vision.rectify import (  # noqa: E402
 
 WINDOW = "opgta6 camera_preview"
 HUD_H = 64
-MINIMAP_ROI = (0.015, 0.73, 0.175, 0.97)  # docs/ARCHITECTURE.md：模擬器小地圖的正規化範圍
+MINIMAP_ROI = (0.015, 0.73, 0.175, 0.97)  # docs/ARCHITECTURE.md: normalized range of the simulator minimap
 HELP = [
     "l lock   u unlock   s save   r reload",
     "m manual 4-click (TL TR BR BL; right-click/Backspace undo; Esc cancel)",
@@ -58,7 +58,7 @@ def parse_size(s: str) -> tuple[int, int]:
     try:
         w, h = (int(v) for v in s.lower().split("x"))
     except ValueError as e:
-        raise argparse.ArgumentTypeError("格式是 WxH，例如 1280x720") from e
+        raise argparse.ArgumentTypeError("format is WxH, e.g. 1280x720") from e
     return w, h
 
 
@@ -88,21 +88,21 @@ def build_rectifier(args: argparse.Namespace) -> ScreenRectifier:
     calib = Path(args.calib)
     if calib.exists() and not args.no_load:
         rect = ScreenRectifier.load(calib, intrinsics=intr, **overrides)
-        print(f"讀取校正檔 {calib}（{'已鎖定' if rect.locked else '未鎖定'}，mode={rect.mode}）")
+        print(f"loaded calibration {calib} ({'locked' if rect.locked else 'unlocked'}, mode={rect.mode})")
     else:
         rect = ScreenRectifier(RectifierConfig(**overrides), intr)
     c = rect.config
     off = c.default_offset_mm()
-    print(f"標記 {c.aruco_dict} ids={list(c.marker_ids)} 邊長 {c.marker_size_mm:g} mm，layout={c.layout}，"
-          f"預設偏移 ({off[0]:.1f}, {off[1]:.1f}) mm" + (f"，個別偏移 {c.marker_offsets_mm}" if c.marker_offsets_mm else ""))
+    print(f"markers {c.aruco_dict} ids={list(c.marker_ids)} side {c.marker_size_mm:g} mm, layout={c.layout}, "
+          f"default offset ({off[0]:.1f}, {off[1]:.1f}) mm" + (f", per-marker offsets {c.marker_offsets_mm}" if c.marker_offsets_mm else ""))
     if intr is not None or rect.intrinsics is not None:
         hf, vf = (intr or rect.intrinsics).fov_deg
-        print(f"鏡頭內參：水平視角 {hf:.1f}°，垂直 {vf:.1f}°")
+        print(f"camera intrinsics: horizontal FOV {hf:.1f}°, vertical {vf:.1f}°")
     return rect
 
 
 class Rate:
-    """指數平均的速率／數值量測。"""
+    """Exponentially averaged rate/value measurement."""
 
     def __init__(self, alpha: float = 0.1) -> None:
         self.alpha = alpha
@@ -139,17 +139,17 @@ class Preview:
         self.proc_ms = Rate()
         self.age_ms = Rate()
         self.frames = 0
-        # 合成時間戳記（影片 --fast）跟牆上時鐘無關，age 沒有意義
+        # synthetic timestamps (video --fast) are unrelated to the wall clock, so age is meaningless
         self.wall_clock = not getattr(src, "synthetic_ts", False)
 
-    # ---- 共用 ----
+    # ---- shared ----
 
     def save(self) -> None:
         if self.rect.homography is None:
-            print("還沒有單應性，不存檔")
+            print("no homography yet, not saving")
             return
         self.rect.save(self.args.calib)
-        print(f"已存校正檔 {self.args.calib}（state={self.rect.state}，mode={self.rect.mode}）")
+        print(f"saved calibration {self.args.calib} (state={self.rect.state}, mode={self.rect.mode})")
 
     def cam_fps(self) -> float | None:
         v = getattr(self.src, "fps", None)
@@ -179,7 +179,7 @@ class Preview:
         return " | ".join(parts)
 
     def step(self) -> bool:
-        """讀一張、處理一張。回傳 False 表示來源結束。"""
+        """Read one frame and process it. Returns False when the source has ended."""
         f = self.src.read(0.5)
         if f is None:
             return not getattr(self.src, "finished", False)
@@ -192,7 +192,7 @@ class Preview:
             print(f"[{res.note}]")
         return True
 
-    # ---- 不開視窗 ----
+    # ---- headless ----
 
     def run_headless(self) -> None:
         a = self.args
@@ -215,7 +215,7 @@ class Preview:
         if a.snapshot_dir and self.raw is not None:
             self.snapshot()
 
-    # ---- 視窗 ----
+    # ---- window ----
 
     def on_mouse(self, event: int, x: int, y: int, flags: int, param: Any) -> None:
         self.mouse = (x, y)
@@ -237,15 +237,15 @@ class Preview:
         try:
             offsets = self.rect.set_manual_corners(self.manual, image=self.frozen)
         except ValueError as e:
-            print(f"手動校正失敗：{e}")
+            print(f"manual calibration failed: {e}")
             self.manual = []
             return
-        print(f"手動校正完成（mode={self.rect.mode}）")
+        print(f"manual calibration done (mode={self.rect.mode})")
         for k, (ox, oy) in offsets.items():
-            print(f"  {k} 標記偏移 = ({ox:.1f}, {oy:.1f}) mm")
+            print(f"  {k} marker offset = ({ox:.1f}, {oy:.1f}) mm")
         if not offsets:
-            print("  沒看到標記：只用手點的四角（無法偵測鏡頭移動）")
-        print("按 s 存檔")
+            print("  no markers seen: using only the clicked corners (camera movement cannot be detected)")
+        print("press s to save")
         self.manual = None
         self.frozen = None
 
@@ -261,10 +261,10 @@ class Preview:
             cv2.imwrite(str(d / f"{stamp}_annotated.png"), ann)
         if self.res is not None and self.res.frame is not None:
             cv2.imwrite(str(d / f"{stamp}_screen.png"), self.res.frame.data)
-        print(f"快照已存到 {d}/{stamp}_*.png")
+        print(f"snapshot saved to {d}/{stamp}_*.png")
 
     def draw_overlay(self, raw: np.ndarray, screen: np.ndarray | None) -> None:
-        """把小地圖 ROI（正規化座標）畫在兩邊：右邊直接畫，左邊用 screen_to_camera 反投影。"""
+        """Draw the minimap ROI (normalized coordinates) on both sides: directly on the right, back-projected with screen_to_camera on the left."""
         if self.rect.homography is None:
             return
         x0, y0, x1, y1 = MINIMAP_ROI
@@ -332,7 +332,7 @@ class Preview:
         return canvas
 
     def draw_loupe(self, canvas: np.ndarray, raw: np.ndarray) -> None:
-        """手動點選時，在滑鼠附近顯示 4 倍放大鏡。"""
+        """4x magnifier near the mouse during manual clicking."""
         mx, my = self.mouse
         cx, cy = int(mx / self.scale), int(my / self.scale)
         r, z = 24, 4
@@ -353,13 +353,13 @@ class Preview:
         cv2.rectangle(canvas, (x0, y0), (x0 + bw - 1, y0 + bh - 1), (255, 255, 255), 1)
 
     def handle_key(self, key: int) -> bool:
-        """回傳 False = 離開。"""
+        """Returns False = quit."""
         if key < 0:
             return True
         ch = chr(key) if 0 <= key < 128 else ""
         if self.manual is not None:
             if key == 27:
-                print("取消手動校正")
+                print("manual calibration cancelled")
                 self.manual, self.frozen = None, None
             elif key in (8, 127) and self.manual:
                 self.manual.pop()
@@ -367,38 +367,38 @@ class Preview:
         if ch == "q" or key == 27:
             return False
         if ch == "l":
-            print("鎖定" if self.rect.lock() else "還沒有可鎖定的估計（需要四個標記都看得到）")
+            print("locked" if self.rect.lock() else "no estimate to lock yet (all four markers must be visible)")
         elif ch == "u":
             self.rect.unlock()
-            print("解除鎖定，重新搜尋標記")
+            print("unlocked, searching for markers again")
         elif ch == "s":
             self.save()
         elif ch == "r":
             if Path(self.args.calib).exists():
                 self.rect.load_calibration(self.args.calib)
-                print(f"重讀 {self.args.calib}")
+                print(f"reloaded {self.args.calib}")
             else:
-                print(f"找不到 {self.args.calib}")
+                print(f"not found: {self.args.calib}")
         elif ch == "m":
             if self.raw is None:
                 return True
             self.frozen = self.raw.copy()
             self.manual = []
-            print("手動 4 點校正：依序點畫面的 TL、TR、BR、BL 四個角（點在畫面發光區域的最外緣）")
+            print("manual 4-point calibration: click the screen's TL, TR, BR, BL corners in order (on the outermost edge of the lit area)")
         elif ch == "p":
             c = self.rect.config
             c.photometric = "none" if c.photometric == "percentile" else "percentile"
-            print(f"亮度正規化：{c.photometric}")
+            print(f"brightness normalization: {c.photometric}")
         elif ch == "n":
             if self.res is not None and self.res.frame is not None:
                 saved = self.rect.config.photometric
                 self.rect.set_photometric_reference(self.res.frame.data)
                 self.rect.config.photometric = "percentile"
-                print(f"已用目前畫面當亮度參考（photometric: {saved} → percentile）")
+                print(f"using the current frame as brightness reference (photometric: {saved} → percentile)")
         elif ch == "b":
             c = self.rect.config
             c.blur_sigma = 0.0 if c.blur_sigma > 0 else (self.blur_on or 0.8)
-            print(f"抗摩爾紋模糊 σ = {c.blur_sigma}")
+            print(f"anti-moiré blur σ = {c.blur_sigma}")
         elif ch == "g":
             self.grid = not self.grid
         elif ch == "o":
@@ -435,45 +435,45 @@ class Preview:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="鏡頭預覽：標記偵測、螢幕校正、鎖定與手動 4 點校正")
-    ap.add_argument("--device", default="0", help="鏡頭索引或名稱（預設 0）")
-    ap.add_argument("--list", action="store_true", help="列出鏡頭後結束")
-    ap.add_argument("--video", help="改用影片檔／圖片資料夾當來源")
-    ap.add_argument("--loop", action="store_true", help="影片循環播放")
-    ap.add_argument("--fast", action="store_true", help="影片盡快播放")
+    ap = argparse.ArgumentParser(description="camera preview: marker detection, screen rectification, locking and manual 4-point calibration")
+    ap.add_argument("--device", default="0", help="camera index or name (default 0)")
+    ap.add_argument("--list", action="store_true", help="list cameras and exit")
+    ap.add_argument("--video", help="use a video file / image folder as the source")
+    ap.add_argument("--loop", action="store_true", help="loop the video")
+    ap.add_argument("--fast", action="store_true", help="play the video as fast as possible")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=float, default=30.0)
-    ap.add_argument("--calib", default="configs/screen_calib.json", help="校正檔（存在就讀，s 存到這裡）")
-    ap.add_argument("--no-load", action="store_true", help="不讀既有校正檔")
-    ap.add_argument("--intrinsics", help="鏡頭內參 JSON（tools/calibrate_camera.py 產生）")
-    g = ap.add_argument_group("ScreenRectifier 設定（只有指定時才覆寫校正檔裡的值）")
-    g.add_argument("--marker-mm", type=float, help="標記黑框邊長 mm")
-    g.add_argument("--layout", choices=["corner", "side"], help="標記貼法（決定預設偏移）")
-    g.add_argument("--offset-mm", type=float, nargs=2, metavar=("X", "Y"), help="內角 → 畫面角落偏移 mm（往畫面內為正）")
+    ap.add_argument("--calib", default="configs/screen_calib.json", help="calibration file (read if it exists; s saves here)")
+    ap.add_argument("--no-load", action="store_true", help="do not read an existing calibration file")
+    ap.add_argument("--intrinsics", help="camera intrinsics JSON (from tools/calibrate_camera.py)")
+    g = ap.add_argument_group("ScreenRectifier settings (override the calibration file only when given)")
+    g.add_argument("--marker-mm", type=float, help="marker black border side in mm")
+    g.add_argument("--layout", choices=["corner", "side"], help="marker placement (sets the default offset)")
+    g.add_argument("--offset-mm", type=float, nargs=2, metavar=("X", "Y"), help="inner corner → screen corner offset in mm (positive into the screen)")
     g.add_argument("--ids", type=int, nargs=4, metavar=("TL", "TR", "BR", "BL"))
-    g.add_argument("--out-size", type=parse_size, help="校正後畫面大小，例如 1280x720")
+    g.add_argument("--out-size", type=parse_size, help="rectified image size, e.g. 1280x720")
     g.add_argument("--lock-frames", type=int)
     g.add_argument("--motion-px", type=float)
-    g.add_argument("--blur", type=float, help="抗摩爾紋 Gaussian σ（0 = 關）")
+    g.add_argument("--blur", type=float, help="anti-moiré Gaussian σ (0 = off)")
     g.add_argument("--photometric", choices=["none", "percentile"])
     g.add_argument("--no-auto-relock", action="store_true")
-    ap.add_argument("--scale", type=float, default=0.5, help="視窗縮放（預設 0.5，13 吋螢幕放得下兩個畫面）")
-    ap.add_argument("--headless", action="store_true", help="不開視窗，只印狀態（SSH 上用）")
-    ap.add_argument("--frames", type=int, default=0, help="處理幾張後結束（0 = 不限）")
-    ap.add_argument("--seconds", type=float, default=0.0, help="幾秒後結束（0 = 不限）")
-    ap.add_argument("--stop-when-locked", action="store_true", help="鎖定後就結束（搭配 --save-on-exit）")
-    ap.add_argument("--save-on-exit", action="store_true", help="結束時若有單應性就存校正檔")
-    ap.add_argument("--snapshot-dir", help="快照資料夾（預設 logs/camera_preview）；headless 結束時也會存一張")
+    ap.add_argument("--scale", type=float, default=0.5, help="window scale (default 0.5, fits both images on a 13-inch screen)")
+    ap.add_argument("--headless", action="store_true", help="no window, print status only (for SSH)")
+    ap.add_argument("--frames", type=int, default=0, help="exit after this many frames (0 = unlimited)")
+    ap.add_argument("--seconds", type=float, default=0.0, help="exit after this many seconds (0 = unlimited)")
+    ap.add_argument("--stop-when-locked", action="store_true", help="exit once locked (use with --save-on-exit)")
+    ap.add_argument("--save-on-exit", action="store_true", help="on exit, save the calibration file if there is a homography")
+    ap.add_argument("--snapshot-dir", help="snapshot folder (default logs/camera_preview); headless also saves one on exit")
     args = ap.parse_args(argv)
 
     if args.list:
         cams = list_cameras()
         if not cams:
-            print("system_profiler 沒有列出任何鏡頭")
+            print("system_profiler listed no cameras")
         for c in cams:
             print(f"[{c.index}] {c.name}  uniqueID={c.unique_id}  model={c.model_id}")
-        print("（索引依 uniqueID 排序，跟 OpenCV 一致；以 swift tools/camera_caps.swift 的輸出為準）")
+        print("(indices sorted by uniqueID, same as OpenCV; the output of swift tools/camera_caps.swift is authoritative)")
         return 0
 
     rect = build_rectifier(args)
@@ -489,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(src, CameraSource):
         info = src.info or next((c for c in list_cameras() if c.index == src.index), None)
         name = f"[{src.index}] {info.name}" if info else f"index {src.index}"
-        print(f"鏡頭：{name}，{src.width}x{src.height}（OpenCV 回報 {src.reported_fps:g} fps）")
+        print(f"camera: {name}, {src.width}x{src.height} (OpenCV reports {src.reported_fps:g} fps)")
     view = Preview(args, src, rect)
     try:
         if args.headless:

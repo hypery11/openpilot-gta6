@@ -4,8 +4,8 @@ import numpy as np
 
 
 def test_wanted_detector_on_saved_hud_frames():
-    """通緝偵測（tools/wanted.py）：白色實心星、兩顆灰色空心星（警察在搜索）、亮天空上的空心星都要抓到；
-    最像星星的非通緝畫面（1,213 張存檔裡輪廓分數最高的，0.41）不能誤判。"""
+    """Wanted-level detection (tools/wanted.py): a solid white star, two hollow grey stars (police searching) and hollow stars on a bright sky must all be detected;
+    the most star-like non-wanted frame (highest contour score among 1,213 saved frames, 0.41) must not be misdetected."""
     from conftest import game_frame
     from tools.wanted import is_wanted
 

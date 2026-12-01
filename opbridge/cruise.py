@@ -1,4 +1,4 @@
-"""openpilot 的定速設定：模擬 Honda 的巡航按鈕。"""
+"""openpilot cruise setpoint: emulates Honda's cruise buttons."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from opendbc.car.honda.values import CruiseButtons
 
 
 class CruiseSetter:
-    """用 RES/ACCEL、DECEL/SET 短按把 openpilot 的巡航速度調到目標（公制：每按 1 km/h）。"""
+    """Move openpilot's cruise speed to the target with short RES/ACCEL and DECEL/SET presses (metric: 1 km/h per press)."""
 
-    HOLD_TICKS = 8  # 80 ms 按住、80 ms 放開（< 長按 0.5 s）
+    HOLD_TICKS = 8  # hold 80 ms, release 80 ms (< the 0.5 s long press)
 
     def __init__(self, target_kph: float | None) -> None:
         self.target = target_kph

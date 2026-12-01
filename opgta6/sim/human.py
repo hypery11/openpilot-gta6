@@ -1,10 +1,10 @@
-"""「人類手把」輸入：沒有手把、測試用腳本、預覽視窗鍵盤（W/S 油門煞車、A/D 轉向，平滑爬升模擬類比搖桿）。
+"""Human controller input: no controller, scripted for tests, preview-window keyboard (W/S throttle/brake, A/D steering, smooth ramps to mimic an analog stick).
 
-鍵盤在 bridge 眼中就是一支實體手把（遙測 TEL_GAMEPAD、human 欄位），超過門檻即依仲裁規則接管。
+To the bridge the keyboard is a physical controller (telemetry TEL_GAMEPAD, human field); above the thresholds it takes over per the arbitration rules.
 
-OpenCV 的 waitKey 只回報「按下／自動重複」事件、不回報放開，同時按兩個鍵時 macOS 也只會重複
-最後一個鍵。所以優先用 Quartz 的 CGEventSourceKeyState 讀真正的按鍵狀態（以 waitKey 事件自我驗證
-可用後才採信）；不可用時退回「最近收到事件就算按著」的時間窗推估。
+OpenCV's waitKey reports only "press / auto-repeat" events, never release, and with two keys held macOS repeats only
+the last one. So prefer reading the real key state with Quartz CGEventSourceKeyState (trusted only after it has verified itself
+against waitKey events); when unavailable, fall back to a time-window estimate where "a recent event means held".
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from ..protocol import STICK_MAX, Pad
 
 
 class NoHuman:
-    """沒有接手把。"""
+    """No controller connected."""
 
     present = False
 
@@ -28,7 +28,7 @@ class NoHuman:
 
 
 class ScriptedHuman:
-    """測試用：由程式直接設定手把狀態（執行緒安全）。"""
+    """For tests: controller state set directly by code (thread-safe)."""
 
     present = True
 
@@ -46,15 +46,15 @@ class ScriptedHuman:
             return Pad(p.buttons, p.lx, p.ly, p.rx, p.ry, p.l2, p.r2)
 
 
-# macOS 虛擬鍵碼（kVK_*）
+# macOS virtual key codes (kVK_*)
 _VK = {"w": 13, "a": 0, "s": 1, "d": 2, "up": 126, "down": 125, "left": 123, "right": 124}
-# cv2.waitKeyEx 在 Cocoa 後端的方向鍵碼（NSUpArrowFunctionKey 等）
+# Arrow key codes from cv2.waitKeyEx on the Cocoa backend (NSUpArrowFunctionKey, etc.)
 _CV_ARROWS = {63232: "up", 63233: "down", 63234: "left", 63235: "right"}
 _ACTIONS = {"w": "throttle", "up": "throttle", "s": "brake", "down": "brake", "a": "left", "left": "left", "d": "right", "right": "right"}
 
 
 def _key_repeat_settings() -> tuple[float, float]:
-    """macOS 的「重複前延遲」與「重複間隔」（秒）；讀不到用預設。"""
+    """macOS "delay until repeat" and "key repeat interval" (seconds); defaults if they can't be read."""
     out = []
     for name, default in (("InitialKeyRepeat", 25), ("KeyRepeat", 6)):
         try:
@@ -84,13 +84,13 @@ class _QuartzKeys:
 
 
 class KeyboardHuman:
-    """預覽視窗鍵盤 → 類比手把。feed_key()／update() 由主執行緒（cv2 視窗）呼叫；pad() 可跨執行緒讀。"""
+    """Preview-window keyboard -> analog controller. feed_key() / update() are called from the main thread (cv2 window); pad() can be read from any thread."""
 
     present = True
 
     def __init__(
         self,
-        steer_rate: float = 2.5,  # 搖桿推出速度（滿量程/秒）
+        steer_rate: float = 2.5,  # stick travel speed (full scale per second)
         steer_return: float = 4.0,
         throttle_rate: float = 2.0,
         throttle_release: float = 4.0,
@@ -107,7 +107,7 @@ class KeyboardHuman:
         self._last_any = -1e9
         self.initial_delay, self.repeat = _key_repeat_settings()
         self.quartz = _QuartzKeys() if use_quartz else None
-        self.quartz_ok: bool | None = None  # None = 尚未驗證
+        self.quartz_ok: bool | None = None  # None = not verified yet
         self._q_hits = 0
         self._q_miss = 0
         self._t_prev = time.monotonic()
@@ -115,7 +115,7 @@ class KeyboardHuman:
         self.reset_request = False
 
     def feed_key(self, key: int, now: float | None = None) -> None:
-        """處理一個 cv2.waitKeyEx 回傳值（-1 = 沒有按鍵）。now 只在測試時指定。"""
+        """Handle one cv2.waitKeyEx return value (-1 = no key). now is only given in tests."""
         if key is None or key < 0:
             return
         now = time.monotonic() if now is None else now
@@ -131,7 +131,7 @@ class KeyboardHuman:
         if name is None:
             return
         if now - self._last_evt.get(name, -1e9) > self.initial_delay + 0.25:
-            self._first_evt[name] = now  # 新的一次按下
+            self._first_evt[name] = now  # a new press
         self._last_evt[name] = now
         self._last_any = now
         if self.quartz is not None and self.quartz.fn is not None and self.quartz_ok is None:
@@ -155,7 +155,7 @@ class KeyboardHuman:
         return now - last < window
 
     def update(self, now: float | None = None) -> Pad:
-        """依按鍵狀態爬升／回落，更新手把值。now 只在測試時指定。"""
+        """Ramp up / down by key state and update the controller values. now is only given in tests."""
         now = time.monotonic() if now is None else now
         dt = min(0.1, max(0.0, now - self._t_prev))
         self._t_prev = now

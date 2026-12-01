@@ -61,8 +61,8 @@ def test_shm_nv12_roundtrip():
         assert f is not None and f.width == w and f.height == h and f.t_capture_ns == 111
         assert np.array_equal(f.data, nv12)
         assert f.gray().shape == (h, w)
-        assert r.read_latest() is None  # 沒有新影格
-        for i in range(10):  # 繞過所有槽
+        assert r.read_latest() is None  # no new frame
+        for i in range(10):  # wrap around all slots
             wr.write_nv12(nv12)
         f2 = r.read_latest()
         assert f2 is not None and f2.seq == 11

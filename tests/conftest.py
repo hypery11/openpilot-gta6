@@ -39,8 +39,8 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    """CI 的共用虛擬機比真的 Mac 慢很多：即時效能測試（影格率、延遲）在那裡只會誤報，跳過；邏輯測試照跑。
-    OPGTA6_REALTIME_TESTS=1 強制在 CI 上也跑。"""
+    """Shared CI VMs are much slower than a real Mac: real-time performance tests (frame rates, latency) only give false failures there, so skip them; logic tests still run.
+    OPGTA6_REALTIME_TESTS=1 forces them to run on CI too."""
     if os.environ.get("CI") != "true" or os.environ.get("OPGTA6_REALTIME_TESTS") == "1":
         return
     skip = pytest.mark.skip(reason="real-time performance test: CI runners are too slow; run scripts/check.sh on a Mac")

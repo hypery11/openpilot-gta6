@@ -1,4 +1,4 @@
-"""畫面：comma 風格 HUD 疊圖，以及 MJPEG 網頁（鏡頭模式時用手機或另一台電腦看）。"""
+"""Display: comma-style HUD overlay, plus an MJPEG web page (in camera mode, view on a phone or another computer)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ STATE_TEXT = {
 
 
 _FONT_PATHS = (
-    "/System/Library/Fonts/STHeiti Medium.ttc",  # 黑體-繁
+    "/System/Library/Fonts/STHeiti Medium.ttc",  # Heiti TC
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
 )
@@ -48,7 +48,7 @@ def _font(px: int):
 
 
 def _text(img, s, org, scale=0.6, color=(255, 255, 255), thick=1):
-    """畫字：ASCII 用 OpenCV，中文用 Pillow（OpenCV 的 Hershey 字型沒有中文）。org 為左下基線。"""
+    """Draw text: ASCII with OpenCV, Chinese with Pillow (OpenCV's Hershey fonts have no Chinese). org is the bottom-left baseline."""
     if s.isascii():
         cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 2, cv2.LINE_AA)
         cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
@@ -84,17 +84,17 @@ def _bar(img, x, y, w, h, value, color, centered=False):
 
 
 def draw_hud(img: np.ndarray, st: ControlStatus, fps: float, extra: list[str] | None = None) -> None:
-    """在 img（BGR，就地修改）上畫狀態邊框、速度、操作量與警示。"""
+    """Draw the status border, speed, actuator values and warnings on img (BGR, modified in place)."""
     h, w = img.shape[:2]
     color = STATE_COLORS.get(st.state, (90, 90, 90))
     t = max(4, w // 160)
-    cv2.rectangle(img, (0, 0), (w - 1, h - 1), color, t)  # comma 式狀態邊框
+    cv2.rectangle(img, (0, 0), (w - 1, h - 1), color, t)  # comma-style status border
     s = w / 1280.0
-    # 左上：狀態與速度
+    # Top left: state and speed
     _text(img, STATE_TEXT.get(st.state, "?"), (int(20 * s), int(45 * s)), 1.1 * s, color, 2)
     _text(img, f"{fmt_kmh(st.v_est)} km/h", (int(20 * s), int(85 * s)), 0.9 * s)
     _text(img, f"target {fmt_kmh(st.v_target)} ({st.limiter})", (int(20 * s), int(112 * s)), 0.55 * s)
-    # 右上：操作量
+    # Top right: actuator values
     x0, y0, bw, bh = int(w - 300 * s), int(25 * s), int(260 * s), int(14 * s)
     _text(img, "steer", (x0 - int(60 * s), y0 + bh), 0.5 * s)
     _bar(img, x0, y0, bw, bh, st.steer, (255, 200, 60), centered=True)
@@ -109,13 +109,13 @@ def draw_hud(img: np.ndarray, st: ControlStatus, fps: float, extra: list[str] | 
     ]
     for i, ln in enumerate(lines + (extra or [])):
         _text(img, ln, (x0 - int(60 * s), y0 + int((100 + 24 * i) * s)), 0.5 * s, (220, 220, 220))
-    # 下方：警示
+    # Bottom: warnings
     for i, a in enumerate(st.alerts[:3]):
         _text(img, a, (int(w / 2 - 250 * s), int(h - (30 + 34 * i) * s)), 0.75 * s, (60, 220, 255), 2)
 
 
 class MjpegServer:
-    """http://<mac>:<port>/ 看即時畫面；/status 回傳 JSON 狀態。"""
+    """http://<mac>:<port>/ shows the live view; /status returns JSON status."""
 
     def __init__(self, port: int, fps: float = 12.0) -> None:
         self.port = port
@@ -128,14 +128,14 @@ class MjpegServer:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):  # 安靜
+            def log_message(self, *a):  # quiet
                 pass
 
             def do_GET(self):
                 try:
                     self._get()
                 except (BrokenPipeError, ConnectionResetError):
-                    return  # 用戶端先斷線（監看工具、瀏覽器關分頁）：正常，不要印 traceback
+                    return  # client disconnected first (monitor tool, browser tab closed): normal, don't print a traceback
 
             def _get(self):
                 if self.path.startswith("/stream"):

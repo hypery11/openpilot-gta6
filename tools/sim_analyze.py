@@ -1,4 +1,4 @@
-"""分析 sim_eval 的紀錄：哪一段賽道誤差大、當時用哪個橫向來源、車速估計多準。
+"""Analyze sim_eval logs: which stretches of track have large errors, which lateral source was in use, how accurate the speed estimate is.
 
   uv run python tools/sim_analyze.py logs/drive_YYYYmmdd_HHMMSS
 """
@@ -23,7 +23,7 @@ def main() -> None:
     v_gt = np.array([r["v"] for r in gt])
     k_road = np.array([r["road_curvature"] for r in gt])
     off = np.array([bool(r.get("offroad")) for r in gt])
-    # 每 50 m 一段
+    # one segment per 50 m
     bins = np.arange(0, s_gt.max() + 50, 50)
     print(f"{'s_m':>6} {'R_m':>6} {'|e|max':>7} {'|e|mean':>7} {'v':>5} {'offroad':>7}  sources")
     t_plan = np.array([p["t_capture_ns"] / 1e9 for p in plans])
@@ -41,15 +41,15 @@ def main() -> None:
 
         print(f"{a:6.0f} {1 / k if k > 1e-4 else float('inf'):6.0f} {emax:7.2f} {np.nanmean(np.abs(e_gt[m])):7.2f} "
               f"{v_gt[m].mean():5.1f} {off[m].sum() / 120:7.2f}  {dict(Counter(srcs))}")
-    # 車速估計
+    # speed estimate
     t_c = np.array([c["t"] for c in ctl])
     v_e = np.array([np.nan if c["v_est"] is None else c["v_est"] for c in ctl])
     v_g = np.interp(t_c, t_gt, v_gt)
     ok = np.isfinite(v_e) & (v_g > 3)
     err = v_e[ok] - v_g[ok]
-    print(f"\n車速估計誤差（v>3）：中位數 {np.median(err):+.2f}、|e| 中位數 {np.median(np.abs(err)):.2f}、p90 {np.percentile(np.abs(err), 90):.2f} m/s")
+    print(f"\nspeed estimate error (v>3): median {np.median(err):+.2f}, median |e| {np.median(np.abs(err)):.2f}, p90 {np.percentile(np.abs(err), 90):.2f} m/s")
     big = np.abs(err) > 3
-    print(f"誤差 > 3 m/s 的比例 {big.mean():.1%}")
+    print(f"fraction with error > 3 m/s: {big.mean():.1%}")
 
 
 if __name__ == "__main__":

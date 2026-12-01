@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""下載 openpilot 目前的駕駛模型 driving_supercombo.onnx，驗證 sha256 後存到 models/openpilot/。
+"""Download openpilot's current driving model driving_supercombo.onnx, verify its sha256 and save it to models/openpilot/.
 
-網址規則與 openpilot 的 lfs.py 相同（Git LFS 物件放在 Hugging Face bucket）：
+The URL scheme is the same as openpilot's lfs.py (Git LFS objects live in a Hugging Face bucket):
 
     https://huggingface.co/buckets/{BUCKET}/resolve/sha256/{oid}
 
-BUCKET 預設 commaai/openpilot-lfs，可用環境變數 OPENPILOT_LFS_BUCKET 覆寫（與 lfs.py 一致）。
+BUCKET defaults to commaai/openpilot-lfs and can be overridden with the OPENPILOT_LFS_BUCKET environment variable (same as lfs.py).
 
-用法（在專案根目錄）：
+Usage (from the project root):
 
-    uv run tools/fetch_openpilot_model.py                 # 釘選版本（master b1a6620「Cheddar」）
-    uv run tools/fetch_openpilot_model.py --commit master # 先讀 GitHub 上的 LFS 指標檔，取得最新 oid
+    uv run tools/fetch_openpilot_model.py                 # pinned version (master b1a6620 "Cheddar")
+    uv run tools/fetch_openpilot_model.py --commit master # read the LFS pointer file on GitHub first to get the latest oid
     uv run tools/fetch_openpilot_model.py --oid <sha256> --size <bytes>
 
-下載完成會寫一份 driving_supercombo.json（oid、大小、來源 commit、網址），
-OpenpilotDriver 會讀它顯示模型版本。
+After downloading it writes driving_supercombo.json (oid, size, source commit, URL),
+which OpenpilotDriver reads to show the model version.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ DEFAULT_OUT_DIR = ROOT / "models" / "openpilot"
 MODEL_NAME = "driving_supercombo.onnx"
 MODEL_REPO_PATH = "openpilot/selfdrive/modeld/models/driving_supercombo.onnx"
 
-# 釘選：openpilot master b1a6620（2026-11-17），模型「Cheddar Model (#39255)」
+# Pinned: openpilot master b1a6620 (2026-11-17), model "Cheddar Model (#39255)"
 PINNED_COMMIT = "b1a662033f5ec5507b61be47322fa30e1504d8d8"
 PINNED_OID = "350a47ea36e554fb71634c7361b2c2a2a3da07ecb211a4c6cff3d2c3013d1d82"
 PINNED_SIZE = 69671018
@@ -49,8 +49,8 @@ POINTER_VERSION = "https://git-lfs.github.com/spec/v1"
 POINTER_RE = re.compile(
     rb"\Aversion " + re.escape(POINTER_VERSION.encode()) + rb"\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n\Z"
 )
-RANGES = 8  # 與 lfs.py 相同：最多 8 段平行下載
-RANGE_MIN = 16 << 20  # 每段至少 16 MiB
+RANGES = 8  # same as lfs.py: up to 8 parallel ranges
+RANGE_MIN = 16 << 20  # at least 16 MiB per range
 TRUE_VALUES = ("1", "ON", "YES", "TRUE")
 
 
@@ -63,7 +63,7 @@ def pointer_url(commit: str) -> str:
 
 
 def hf_request(url: str) -> urllib.request.Request:
-    """與 lfs.py 相同：有 HF token 就帶上（bucket 公開時不需要）。"""
+    """Same as lfs.py: send the HF token if there is one (not needed when the bucket is public)."""
     request = urllib.request.Request(url)
     if os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN", "").upper() not in TRUE_VALUES:
         hf_home = Path(
@@ -84,7 +84,7 @@ def parse_pointer(data: bytes) -> tuple[str, int] | None:
 
 
 def resolve_commit(ref: str) -> str:
-    """分支名稱 → commit SHA（GitHub API，失敗就回傳原字串）。"""
+    """Branch name → commit SHA (GitHub API; returns the input string on failure)."""
     if re.fullmatch(r"[0-9a-f]{40}", ref):
         return ref
     req = urllib.request.Request(
@@ -100,12 +100,12 @@ def resolve_commit(ref: str) -> str:
 
 
 def resolve_pointer(commit: str) -> tuple[str, int]:
-    """從 GitHub 讀指定 commit 的 LFS 指標檔（raw.githubusercontent 對 LFS 檔回傳指標本身）。"""
+    """Read the LFS pointer file for a commit from GitHub (raw.githubusercontent returns the pointer itself for LFS files)."""
     with urllib.request.urlopen(pointer_url(commit), timeout=30) as resp:
         data = resp.read(1024)
     parsed = parse_pointer(data)
     if parsed is None:
-        raise RuntimeError(f"{pointer_url(commit)} 不是 Git LFS 指標檔：{data[:120]!r}")
+        raise RuntimeError(f"{pointer_url(commit)} is not a Git LFS pointer file: {data[:120]!r}")
     return parsed
 
 
@@ -129,14 +129,14 @@ def _download_span(url: str, size: int, path: Path, span: tuple[int, int] | None
                 if span is not None and (
                     resp.status != 206 or resp.headers.get("Content-Range") != f"bytes {span[0]}-{span[1]}/{size}"
                 ):
-                    raise RuntimeError(f"Range 回應不正確（status={resp.status}）")
+                    raise RuntimeError(f"bad Range response (status={resp.status})")
                 out.seek(0 if span is None else span[0])
                 while chunk := resp.read(1 << 20):
                     out.write(chunk)
                     written += len(chunk)
                     progress(len(chunk))
             if written != expected:
-                raise http.client.HTTPException(f"下載不完整：{written}/{expected} bytes")
+                raise http.client.HTTPException(f"incomplete download: {written}/{expected} bytes")
             return
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
             progress(-written)
@@ -151,7 +151,7 @@ def download(oid: str, size: int, dst: Path, quiet: bool = False) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     done = [0]
     t0 = time.monotonic()
-    quiet = quiet or not sys.stdout.isatty()  # 非終端機（log、CI）不印進度列
+    quiet = quiet or not sys.stdout.isatty()  # no progress bar when not on a terminal (logs, CI)
 
     def progress(n: int) -> None:
         done[0] += n
@@ -177,12 +177,12 @@ def download(oid: str, size: int, dst: Path, quiet: bool = False) -> None:
         got_size = tmp.stat().st_size
         got_oid = sha256_file(tmp)
         if got_size != size or got_oid != oid:
-            raise RuntimeError(f"sha256/大小不符：期望 {oid} ({size} B)，得到 {got_oid} ({got_size} B)")
+            raise RuntimeError(f"sha256/size mismatch: expected {oid} ({size} B), got {got_oid} ({got_size} B)")
         os.replace(tmp, dst)
 
 
 def describe_onnx(path: Path) -> None:
-    """有 onnxruntime 的話印出輸入輸出（只讀 metadata，不跑推論）。"""
+    """If onnxruntime is available, print the inputs and outputs (reads metadata only, no inference)."""
     try:
         import onnxruntime as ort
     except ImportError:
@@ -202,21 +202,21 @@ def describe_onnx(path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--commit", help="從 GitHub 讀這個 openpilot commit/分支的 LFS 指標（例如 master）")
-    ap.add_argument("--oid", help="直接指定 sha256（需搭配 --size）")
-    ap.add_argument("--size", type=int, help="直接指定大小（bytes）")
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help=f"輸出目錄（預設 {DEFAULT_OUT_DIR}）")
-    ap.add_argument("--name", default=MODEL_NAME, help="輸出檔名")
-    ap.add_argument("--force", action="store_true", help="已存在且雜湊正確也重新下載")
+    ap.add_argument("--commit", help="read the LFS pointer from GitHub for this openpilot commit/branch (e.g. master)")
+    ap.add_argument("--oid", help="give the sha256 directly (requires --size)")
+    ap.add_argument("--size", type=int, help="give the size directly (bytes)")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help=f"output directory (default {DEFAULT_OUT_DIR})")
+    ap.add_argument("--name", default=MODEL_NAME, help="output file name")
+    ap.add_argument("--force", action="store_true", help="download again even if the file exists with a correct hash")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
     if args.oid:
         if not re.fullmatch(r"[0-9a-f]{64}", args.oid) or args.size is None:
-            ap.error("--oid 必須是 64 字元小寫 sha256，且要搭配 --size")
+            ap.error("--oid must be a 64-character lowercase sha256 and needs --size")
         oid, size, commit = args.oid, args.size, args.commit or "?"
     elif args.commit:
-        commit = resolve_commit(args.commit)  # 先固定成 SHA，避免讀指標檔時分支剛好前進
+        commit = resolve_commit(args.commit)  # pin to a SHA first so the branch cannot move while reading the pointer file
         oid, size = resolve_pointer(commit)
         print(f"{args.commit} ({commit}): oid={oid} size={size}")
     else:
@@ -224,11 +224,11 @@ def main(argv: list[str] | None = None) -> int:
 
     dst = args.out / args.name
     if dst.is_file() and not args.force and dst.stat().st_size == size and sha256_file(dst) == oid:
-        print(f"已存在且 sha256 正確：{dst}")
+        print(f"already present with correct sha256: {dst}")
     else:
-        print(f"下載 {object_url(oid)}")
+        print(f"downloading {object_url(oid)}")
         download(oid, size, dst, quiet=args.quiet)
-        print(f"已存：{dst}")
+        print(f"saved: {dst}")
 
     meta = {
         "file": dst.name,

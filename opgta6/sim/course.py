@@ -1,8 +1,8 @@
-"""賽道幾何：由直線與圓弧組成的封閉路線，含車道配置、取樣與座標投影。
+"""Course geometry: a closed route of straights and arcs, with lane layout, sampling and coordinate projection.
 
-座標系：世界座標 x 向東、y 向北（公尺），航向角逆時針為正（rad）。
-路線座標 (s, d)：s 為沿中心線（雙黃線）的距離，d 為相對中心線的橫向位移（左正）。
-右側通行：我方（s 增加方向）的兩條車道在中心線右側（d < 0），對向車道在左側。
+Coordinates: world x east, y north (meters); heading counterclockwise positive (rad).
+Route coordinates (s, d): s is the distance along the center line (double yellow), d the lateral offset from it (left positive).
+Right-hand traffic: our two lanes (direction of increasing s) are right of the center line (d < 0); oncoming lanes are on the left.
 """
 
 from __future__ import annotations
@@ -17,31 +17,31 @@ TWO_PI = 2.0 * math.pi
 
 
 def wrap_angle(a: float) -> float:
-    """把角度包到 [-π, π)。"""
+    """Wrap an angle into [-pi, pi)."""
     return (a + math.pi) % TWO_PI - math.pi
 
 
 @dataclass(frozen=True)
 class RoadLayout:
-    """道路橫斷面（全線相同）。橫向位置一律相對中心線，左正。"""
+    """Road cross-section (same along the whole course). Lateral positions are always relative to the center line, left positive."""
 
     lane_width: float = 3.5
     lanes_per_dir: int = 2
-    shoulder: float = 0.5  # 白色邊線外的柏油路肩
-    sidewalk_width: float = 2.0  # 路肩外的人行道（再往外是草地）
-    line_width: float = 0.15  # 標線寬
-    yellow_offset: float = 0.15  # 雙黃線：兩條黃線中心分別在 ±0.15 m
-    dash_len: float = 3.0  # 白虛線：線段 3 m、間隔 9 m（約 MUTCD 10 ft／30 ft）
+    shoulder: float = 0.5  # asphalt shoulder outside the white edge line
+    sidewalk_width: float = 2.0  # sidewalk outside the shoulder (grass beyond it)
+    line_width: float = 0.15  # marking width
+    yellow_offset: float = 0.15  # double yellow: the two yellow line centers at +/-0.15 m
+    dash_len: float = 3.0  # white dashes: 3 m dash, 9 m gap (about MUTCD 10 ft / 30 ft)
     dash_gap: float = 9.0
 
     @property
     def half_width(self) -> float:
-        """白色邊線中心到中心線的距離（7.0 m）。"""
+        """Distance from the white edge line center to the center line (7.0 m)."""
         return self.lane_width * self.lanes_per_dir
 
     @property
     def paved_half_width(self) -> float:
-        """柏油邊緣（含路肩）到中心線的距離（7.5 m）。"""
+        """Distance from the asphalt edge (including shoulder) to the center line (7.5 m)."""
         return self.half_width + self.shoulder
 
     @property
@@ -49,25 +49,25 @@ class RoadLayout:
         return self.paved_half_width + self.sidewalk_width
 
     def lane_center(self, lane: int, direction: int = 1) -> float:
-        """車道中心的橫向位置。lane 0 = 最右（外側）車道；direction=+1 我方、-1 對向。"""
+        """Lateral position of a lane center. lane 0 = rightmost (outer) lane; direction=+1 ours, -1 oncoming."""
         d = self.half_width - (lane + 0.5) * self.lane_width
         return -d if direction > 0 else d
 
     @property
     def right_lane_center(self) -> float:
-        """我方最右車道中心（-5.25 m）：真值橫向偏移的基準。"""
+        """Center of our rightmost lane (-5.25 m): the reference for the ground-truth lateral offset."""
         return self.lane_center(0, 1)
 
     @property
     def travel_center(self) -> float:
-        """我方行車方向兩車道合起來的中心（-3.5 m）：小地圖 GPS 路線畫在這裡。"""
+        """Center of our two travel lanes combined (-3.5 m): where the minimap GPS route is drawn."""
         return -0.5 * self.half_width
 
     def solid_white_offsets(self) -> list[float]:
         return [-self.half_width, self.half_width]
 
     def dashed_white_offsets(self) -> list[float]:
-        """同向車道之間的白虛線（兩側各 lanes_per_dir-1 條）。"""
+        """White dashed lines between same-direction lanes (lanes_per_dir-1 on each side)."""
         out = []
         for k in range(1, self.lanes_per_dir):
             out += [-k * self.lane_width, k * self.lane_width]
@@ -79,7 +79,7 @@ class RoadLayout:
 
 @dataclass(frozen=True)
 class Segment:
-    """一段直線（curvature == 0）或圓弧。所有欄位皆為起點值。"""
+    """One straight (curvature == 0) or arc segment. All fields are start values."""
 
     s0: float
     length: float
@@ -97,7 +97,7 @@ class Segment:
         return self.curvature != 0.0
 
     def pose(self, u: float) -> tuple[float, float, float]:
-        """段內距離 u 處的中心線 (x, y, 航向)。"""
+        """Center line (x, y, heading) at distance u within the segment."""
         k = self.curvature
         if k == 0.0:
             return self.x0 + u * math.cos(self.psi0), self.y0 + u * math.sin(self.psi0), self.psi0
@@ -121,7 +121,7 @@ class Segment:
         )
 
     def nearest(self, x: float, y: float) -> tuple[float, float]:
-        """點 (x, y) 在本段上的最近點：回傳（段內距離 u（已夾在 [0, length]），距離²）。"""
+        """Closest point on this segment to (x, y): returns (distance u within the segment (clamped to [0, length]), distance^2)."""
         k = self.curvature
         if k == 0.0:
             c, s = math.cos(self.psi0), math.sin(self.psi0)
@@ -130,7 +130,7 @@ class Segment:
             r = 1.0 / k
             cx = self.x0 - r * math.sin(self.psi0)
             cy = self.y0 + r * math.cos(self.psi0)
-            # 繞圓心的極角 α(u) = ψ(u) - sign(k)·π/2，且 dα/du = k
+            # Polar angle around the arc center alpha(u) = psi(u) - sign(k)*pi/2, and dalpha/du = k
             alpha = math.atan2(y - cy, x - cx)
             umid = 0.5 * self.length
             alpha_mid = self.psi0 + k * umid - math.copysign(0.5 * math.pi, k)
@@ -142,7 +142,7 @@ class Segment:
 
 @dataclass
 class CourseSamples:
-    """沿中心線等距取樣（封閉，最後一點不重複第一點）。"""
+    """Equally spaced samples along the center line (closed; the last point does not repeat the first)."""
 
     s: np.ndarray
     x: np.ndarray
@@ -152,7 +152,7 @@ class CourseSamples:
 
     @property
     def nx(self) -> np.ndarray:
-        """左法向量 x 分量。"""
+        """x component of the left normal."""
         return -np.sin(self.psi)
 
     @property
@@ -160,48 +160,48 @@ class CourseSamples:
         return np.cos(self.psi)
 
     def offset(self, d: float) -> tuple[np.ndarray, np.ndarray]:
-        """橫向位移 d（左正）的平行線。"""
+        """Parallel line at lateral offset d (left positive)."""
         return self.x - d * np.sin(self.psi), self.y + d * np.cos(self.psi)
 
 
-# 預設賽道設計：("line", 長度 | None) 或 ("arc", 半徑, 轉角°（左正）)。
-# 兩段 None 直線的長度由封閉條件自動求解（主直線約 1003 m、北向直線約 153 m）。
-# 總轉角 +360°（逆時針一圈），全長約 4.6 km，半徑 30–300 m，左右彎都有，含三組 S 彎與一組市區連續彎。
+# Default course design: ("line", length | None) or ("arc", radius, turn angle in degrees (left positive)).
+# The lengths of the two None straights are solved from the closure condition (main straight about 1003 m, north straight about 153 m).
+# Total turn +360 deg (one counterclockwise lap), about 4.6 km long, radii 30-300 m, both left and right curves, three S-bends and one set of urban back-to-back turns.
 DEFAULT_DESIGN: list[tuple] = [
-    ("line", None),  # 0 起點主直線（向東）
-    ("arc", 300.0, 40.0),  # 1 高速緩左彎
+    ("line", None),  # 0 main start straight (eastbound)
+    ("arc", 300.0, 40.0),  # 1 gentle high-speed left
     ("line", 250.0),
-    ("arc", 120.0, -35.0),  # 3 S 彎 #1（右→左）
+    ("arc", 120.0, -35.0),  # 3 S-bend #1 (right -> left)
     ("arc", 120.0, 35.0),
     ("line", 150.0),
-    ("arc", 60.0, 50.0),  # 6 中速左彎
-    ("line", None),  # 7 北向直線
-    ("arc", 30.0, 90.0),  # 8 市區急左彎（R=30）
+    ("arc", 60.0, 50.0),  # 6 medium-speed left
+    ("line", None),  # 7 north straight
+    ("arc", 30.0, 90.0),  # 8 sharp urban left (R=30)
     ("line", 200.0),
-    ("arc", 40.0, -90.0),  # 10 急右彎
+    ("arc", 40.0, -90.0),  # 10 sharp right
     ("line", 100.0),
-    ("arc", 40.0, 90.0),  # 12 急左彎
-    ("line", 500.0),  # 13 背直線（向西）
-    ("arc", 300.0, -20.0),  # 14 高速 S 彎 #2（右→直線→左）
+    ("arc", 40.0, 90.0),  # 12 sharp left
+    ("line", 500.0),  # 13 back straight (westbound)
+    ("arc", 300.0, -20.0),  # 14 high-speed S-bend #2 (right -> straight -> left)
     ("line", 120.0),
     ("arc", 300.0, 20.0),
     ("line", 200.0),
-    ("arc", 200.0, 60.0),  # 18 快速左彎
-    ("arc", 80.0, -50.0),  # 19 S 彎 #3（右→左）
+    ("arc", 200.0, 60.0),  # 18 fast left
+    ("arc", 80.0, -50.0),  # 19 S-bend #3 (right -> left)
     ("arc", 80.0, 50.0),
     ("line", 250.0),
     ("arc", 150.0, 30.0),
-    ("line", 300.0),  # 23 南向直線
-    ("arc", 100.0, 90.0),  # 24 回到主直線
+    ("line", 300.0),  # 23 south straight
+    ("arc", 100.0, 90.0),  # 24 back onto the main straight
 ]
 
-# 預設起點：主直線上、第一個彎前約 350 m
+# Default start: on the main straight, about 350 m before the first curve
 DEFAULT_START_S = 650.0
 
 
 @dataclass
 class Course:
-    """封閉賽道。"""
+    """Closed course."""
 
     segments: list[Segment]
     layout: RoadLayout = field(default_factory=RoadLayout)
@@ -212,7 +212,7 @@ class Course:
         self._s0 = [seg.s0 for seg in self.segments]
         self._samples: dict[float, CourseSamples] = {}
 
-    # ---------------- 建構 ----------------
+    # ---------------- construction ----------------
     @classmethod
     def from_design(
         cls,
@@ -222,7 +222,7 @@ class Course:
         name: str = "custom",
         min_free_len: float = 20.0,
     ) -> "Course":
-        """由設計清單建立；兩段長度為 None 的直線由封閉條件（回到起點）求解。"""
+        """Build from a design list; the two straights with length None are solved from the closure condition (return to start)."""
         layout = layout or RoadLayout()
         psi = start[2]
         items = []  # (kind, length, curvature, psi_start)
@@ -238,16 +238,16 @@ class Course:
             elif item[0] == "arc":
                 r, ang = float(item[1]), math.radians(float(item[2]))
                 if r <= 0 or ang == 0:
-                    raise ValueError(f"圓弧參數錯誤：{item}")
+                    raise ValueError(f"bad arc parameters: {item}")
                 items.append(["arc", r * abs(ang), math.copysign(1.0 / r, ang), psi])
                 psi += ang
                 turn += ang
             else:
-                raise ValueError(f"未知路段種類：{item}")
+                raise ValueError(f"unknown segment type: {item}")
         if abs(abs(turn) - TWO_PI) > 1e-9:
-            raise ValueError(f"總轉角必須為 ±360°，目前 {math.degrees(turn):.3f}°")
+            raise ValueError(f"total turn must be +/-360°, got {math.degrees(turn):.3f}°")
         if len(free) != 2:
-            raise ValueError("設計必須恰有兩段長度為 None 的直線")
+            raise ValueError("design must have exactly two straights with length None")
 
         def disp(kind: str, length: float, k: float, p: float) -> tuple[float, float]:
             if k == 0.0:
@@ -264,11 +264,11 @@ class Course:
         u2 = (math.cos(items[b][3]), math.sin(items[b][3]))
         det = u1[0] * u2[1] - u1[1] * u2[0]
         if abs(det) < 1e-6:
-            raise ValueError("兩段自由直線平行，無法求解封閉")
+            raise ValueError("the two free straights are parallel; closure cannot be solved")
         l1 = (-dx * u2[1] + dy * u2[0]) / det
         l2 = (u1[0] * -dy - u1[1] * -dx) / det
         if l1 < min_free_len or l2 < min_free_len:
-            raise ValueError(f"封閉解不合理：自由直線長度 {l1:.1f} m、{l2:.1f} m")
+            raise ValueError(f"unreasonable closure solution: free straight lengths {l1:.1f} m, {l2:.1f} m")
         items[a][1], items[b][1] = l1, l2
 
         segs = []
@@ -284,7 +284,7 @@ class Course:
     def default(cls, layout: RoadLayout | None = None) -> "Course":
         return cls.from_design(DEFAULT_DESIGN, layout=layout, name="default")
 
-    # ---------------- 查詢 ----------------
+    # ---------------- queries ----------------
     def wrap_s(self, s: float) -> float:
         return s % self.length
 
@@ -293,7 +293,7 @@ class Course:
         return max(0, bisect.bisect_right(self._s0, s) - 1)
 
     def pose(self, s: float, d: float = 0.0) -> tuple[float, float, float]:
-        """路線座標 (s, d) → 世界 (x, y, 道路航向)。"""
+        """Route coordinates (s, d) -> world (x, y, road heading)."""
         s = s % self.length
         seg = self.segments[self.segment_index(s)]
         x, y, psi = seg.pose(s - seg.s0)
@@ -309,7 +309,7 @@ class Course:
         return self.segments[self.segment_index(s)].curvature
 
     def project(self, x: float, y: float, s_hint: float | None = None, search_m: float = 60.0) -> tuple[float, float]:
-        """世界座標 → 路線座標 (s, d)。有 s_hint 時只搜尋附近路段（找不到合理解才全域搜尋）。"""
+        """World coordinates -> route coordinates (s, d). With s_hint, search only nearby segments (global search only if no sensible solution)."""
         n = len(self.segments)
         if s_hint is None:
             cand = range(n)
@@ -339,7 +339,7 @@ class Course:
         return (seg.s0 + u) % self.length, d
 
     def samples(self, ds: float = 2.0) -> CourseSamples:
-        """沿中心線等距取樣（實際間距 = length / round(length/ds)），結果快取。"""
+        """Equally spaced samples along the center line (actual spacing = length / round(length/ds)), cached."""
         if ds in self._samples:
             return self._samples[ds]
         n = max(8, int(round(self.length / ds)))
@@ -363,13 +363,13 @@ class Course:
         return cs.x.min() - margin, cs.y.min() - margin, cs.x.max() + margin, cs.y.max() + margin
 
     def describe(self) -> str:
-        lines = [f"賽道 {self.name}：全長 {self.length:.0f} m、{len(self.segments)} 段"]
+        lines = [f"course {self.name}: length {self.length:.0f} m, {len(self.segments)} segments"]
         for seg in self.segments:
             if seg.is_arc:
                 lines.append(
-                    f"  s={seg.s0:7.1f}  圓弧 R={1 / abs(seg.curvature):5.0f} m "
-                    f"{'左' if seg.curvature > 0 else '右'} {math.degrees(seg.length * abs(seg.curvature)):5.1f}°"
+                    f"  s={seg.s0:7.1f}  arc R={1 / abs(seg.curvature):5.0f} m "
+                    f"{'left' if seg.curvature > 0 else 'right'} {math.degrees(seg.length * abs(seg.curvature)):5.1f}°"
                 )
             else:
-                lines.append(f"  s={seg.s0:7.1f}  直線 {seg.length:6.1f} m")
+                lines.append(f"  s={seg.s0:7.1f}  line {seg.length:6.1f} m")
         return "\n".join(lines)

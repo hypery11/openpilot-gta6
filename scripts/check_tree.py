@@ -56,7 +56,7 @@ def main() -> int:
             for rx, what in RULES:
                 if rx.search(line):
                     errors.append(f"{rel}:{i}: {what}")
-    # 被 .gitignore 擋掉的原始碼（例如資料夾規則誤傷同名的套件資料夾：models/ 擋掉 opgta6/models/）
+    # Source files hidden by .gitignore (e.g. a folder rule that also hits a package folder: models/ hid opgta6/models/)
     try:
         out = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"], cwd=ROOT,
                              capture_output=True, check=True).stdout

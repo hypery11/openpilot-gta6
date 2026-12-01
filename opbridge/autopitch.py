@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""虛擬相機的追尾鏡頭俯角線上校正：讓模型看到的路面坡度歸零（純邏輯；取樣條件與套用在 run.py）。
+"""Online chase-camera pitch calibration for the virtual camera: drive the road slope the model sees to zero
+(pure logic; sampling conditions and applying the result live in run.py).
 
-追尾鏡頭俯角假設錯時，重投影出來的地面是斜的，模型會把它看成上坡或下坡：
-假設的俯角太大 → 坡度 > 0（模擬器 +1° → +0.45°；GTA 錄影 0.5–1.3°／°），太小 → < 0；對的時候 ≈ 0。
-- 靜止時場景不變、訊號最穩：2 s 窗口、修正 = −坡度（每次最多 1°），大誤差在起步前修掉；
-- 行駛中路面本身有起伏（GTA 回放每個窗口差 ±0.6°）：4 s 窗口、修正 = −0.6 × 坡度（每次最多 0.3°），只跟長期趨勢；
-- |坡度| < 0.15° 算收斂。
+When the assumed chase-camera pitch is wrong, the reprojected ground is tilted and the model sees an uphill or downhill:
+assumed pitch too large → slope > 0 (simulator: +1° → +0.45°; GTA recordings: 0.5–1.3° per °), too small → < 0; correct ≈ 0.
+- Standing still the scene doesn't change and the signal is steadiest: 2 s window, correction = −slope (at most 1° per
+  step), so large errors are fixed before pulling away;
+- While moving the road itself undulates (GTA replay: ±0.6° between windows): 4 s window, correction = −0.6 × slope (at
+  most 0.3° per step), following only the long-term trend;
+- |slope| < 0.15° counts as converged.
 
-**只在誤差小時成立**（2026-11-20 實測）：角色走路、坐公車時畫面不是追尾鏡頭，校正照樣在修，6.5° 一路修到上限 14°；
-上了轎車（實際約 5.5°）以後，誤差 8° 的畫面遠處整片是天空和建築，模型反而看成上坡（坡度 −2 ~ −6°），
-校正繼續往上推、卡在上限出不來。結果：模型看不到車道（2.5 s 後解除），AEB 用同一個俯角把 20 m 外的車算成 5.7 m、
-一直煞住不放。所以：
-- 只在「人在車上、鏡頭在車後」時取樣（run.py 判斷，不成立就 drop()）；
-- 換車（重新上車）就 reset() 回到起始俯角重新校正；
-- 最多離起始俯角 max_dev_deg（GTA 量到的車 5.4–7.4°，起始 6.5°）。
+**Only valid while the error is small** (measured 2026-11-20): when the character walks or rides a bus the view is not the
+chase camera, yet calibration kept correcting, from 6.5° all the way to the 14° limit. After getting into a sedan (actual
+≈ 5.5°), with an 8° error the far part of the frame is all sky and buildings, the model saw an uphill instead (slope
+−2 to −6°), and calibration kept pushing up and got stuck at the limit. Result: the model lost the lanes (disengaged after
+2.5 s), and AEB, using the same pitch, put a car 20 m away at 5.7 m and kept braking. Therefore:
+- sample only while "the player is in a car and the camera is behind it" (run.py decides; otherwise drop());
+- on a car change (getting back in) reset() to the starting pitch and recalibrate;
+- stay within max_dev_deg of the starting pitch (GTA cars measured 5.4–7.4°, start 6.5°).
 """
 
 from __future__ import annotations
@@ -25,12 +29,13 @@ import numpy as np
 
 @dataclass
 class AutoPitchConfig:
-    max_dev_deg: float = 3.0  # 離起始俯角最多這麼多
+    max_dev_deg: float = 3.0  # max deviation from the starting pitch
     lo_deg: float = 3.0
     hi_deg: float = 14.0
-    ok_deg: float = 0.15  # |坡度| 小於這個 = 收斂
-    still: tuple[float, int, float, float] = (2.0, 20, 1.0, 1.0)  # 靜止：窗口 s、最少樣本、增益、每次上限（度）
-    moving: tuple[float, int, float, float] = (4.0, 40, 0.6, 0.3)  # 行駛中
+    ok_deg: float = 0.15  # |slope| below this = converged
+    # standing still: window s, min samples, gain, max step (deg)
+    still: tuple[float, int, float, float] = (2.0, 20, 1.0, 1.0)
+    moving: tuple[float, int, float, float] = (4.0, 40, 0.6, 0.3)  # moving
 
 
 class AutoPitch:
@@ -43,25 +48,26 @@ class AutoPitch:
         self.reset()
 
     def reset(self) -> None:
-        """重新校正（換車）：清掉樣本與狀態。俯角本身由呼叫端換回 p0。"""
+        """Recalibrate (car change): clear samples and state. The caller restores the pitch itself to p0."""
         self.slopes: list[float] = []
-        self.state = "unknown"  # unknown／correcting／converged
+        self.state = "unknown"  # unknown/correcting/converged
         self.still = True
         self.t0 = 0.0
-        self.first_t: float | None = None  # 第一個樣本的時間：校正最多擋接合 30 s（run.py _pitch_block）
+        # time of the first sample: calibration blocks engagement for at most 30 s (run.py _pitch_block)
+        self.first_t: float | None = None
         self.step_t = -1e9
         self.gave_up = False
         self.last_slope: float | None = None
         self.at_limit = False
 
     def drop(self) -> None:
-        """取樣條件不成立（不在車上、鏡頭不在車後）：累積到一半的窗口作廢。"""
+        """Sampling conditions not met (not in a car, camera not behind it): discard the partly filled window."""
         self.slopes = []
 
     def add(self, now: float, slope: float, still: bool, pitch: float) -> float | None:
-        """一個坡度樣本（度）→ 該換成的俯角；None = 不用換。pitch = 目前的追尾鏡頭俯角。"""
+        """One slope sample (deg) → the pitch to switch to; None = no change. pitch = current chase-camera pitch."""
         if not self.slopes or still != self.still:
-            self.slopes, self.t0, self.still = [], now, still  # 靜止／行駛換了：重新累積
+            self.slopes, self.t0, self.still = [], now, still  # switched between still and moving: start over
         self.slopes.append(float(slope))
         if self.first_t is None:
             self.first_t = now

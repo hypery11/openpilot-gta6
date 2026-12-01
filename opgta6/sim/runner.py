@@ -1,14 +1,14 @@
-"""即時模擬主迴圈：主執行緒跑物理＋渲染＋真值（＋預覽視窗），bridge 執行緒跑指令／仲裁／遙測／影格發佈。
+"""Real-time simulation main loop: the main thread runs physics + rendering + ground truth (+ preview window); the bridge thread runs commands / arbitration / telemetry / frame publishing.
 
-時間軸（全部用 time.monotonic_ns()）：
-- 物理以 physics_hz（遊戲影格率的整數倍）固定步進，遊戲在 t 時刻收到的手把值
-  = bridge 在 t − input_delay 時刻的輸出（DelayLine）。
-- 遊戲每 1/game_fps 秒渲染一張（以該時刻的狀態），排進佇列，t + pipeline_delay 後才可發佈。
-- bridge 以 publish_fps（60 Hz）發佈「最新可發佈」的影格（30 fps 遊戲 → 每張發佈兩次），
-  slot 的 t_capture_ns = 發佈時間（同真 bridge），t_source_ns = 遊戲渲染時的狀態時間（只有模擬器有），
-  frame_index = 串流影格計數。
-- 真值每個物理 tick 一行 JSON（UDP），t_ns = 該狀態的時間；渲染的那個 tick 帶 game_frame，
-  t_ns 與影格的 t_source_ns 相同，可直接對齊。
+Timeline (all time.monotonic_ns()):
+- Physics steps at a fixed physics_hz (an integer multiple of the game frame rate); the controller value the game receives at time t
+  = the bridge output at t - input_delay (DelayLine).
+- The game renders one frame every 1/game_fps seconds (from the state at that moment) into a queue; it may be published after t + pipeline_delay.
+- The bridge publishes the "latest publishable" frame at publish_fps (60 Hz) (30 fps game -> each frame published twice);
+  the slot's t_capture_ns = publish time (same as the real bridge), t_source_ns = state time when the game rendered it (simulator only),
+  frame_index = stream frame count.
+- Ground truth is one JSON line (UDP) per physics tick, t_ns = that state's time; the rendered tick carries game_frame,
+  and its t_ns equals the frame's t_source_ns, so they align directly.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ WINDOW = "opgta6.sim"
 
 
 class GtPublisher:
-    """真值：每個 tick 一個 UDP 封包，內容是一行 JSON（結尾換行）。"""
+    """Ground truth: one UDP packet per tick, containing one line of JSON (newline-terminated)."""
 
     def __init__(self, host: str, port: int) -> None:
         self.addr = (host, port)
@@ -72,7 +72,7 @@ class RealtimeSim:
             ),
         )
         self.renderer = Renderer(self.course, cfg.width, cfg.height, cfg.camera, RenderParams(texture=cfg.texture), vp, seed=cfg.seed)
-        bgr_to_nv12(self.renderer.render(self.world.render_view()))  # 暖機：第一張比較慢，別在迴圈裡掉影格
+        bgr_to_nv12(self.renderer.render(self.world.render_view()))  # warm-up: the first frame is slow; don't drop frames in the loop
         if human is None:
             human = KeyboardHuman() if cfg.show else NoHuman()
         self.human = human
@@ -101,7 +101,7 @@ class RealtimeSim:
     def run(self) -> dict:
         cfg = self.cfg
         with contextlib.ExitStack() as stack:
-            # 先綁指令埠：若已有別的 bridge／模擬器在用，這裡就失敗，不會去 unlink 人家的共享記憶體
+            # Bind the command port first: if another bridge / simulator is using it, fail here instead of unlinking their shared memory
             cmd_rx = CommandReceiver(cfg.host, cfg.cmd_port)
             stack.callback(cmd_rx.close)
             writer = FrameRingWriter(cfg.shm, max_w=cfg.width, max_h=cfg.height, source="sim")
@@ -120,7 +120,7 @@ class RealtimeSim:
                 stack.callback(cv2.destroyAllWindows)
             if not cfg.quiet:
                 print(self._banner(), flush=True)
-            # bridge 執行緒要準時：縮短 GIL 切換間隔（預設 5 ms）
+            # The bridge thread must be punctual: shorten the GIL switch interval (default 5 ms)
             old_switch = sys.getswitchinterval()
             sys.setswitchinterval(0.0005)
             stack.callback(sys.setswitchinterval, old_switch)
@@ -129,7 +129,7 @@ class RealtimeSim:
             t_start = time.monotonic()
             try:
                 if cfg.show:
-                    # macOS 上 cv2.waitKey 每次至少 ~12 ms：主執行緒只跑視窗與鍵盤，物理＋渲染放背景執行緒
+                    # On macOS cv2.waitKey takes at least ~12 ms each call: the main thread only runs the window and keyboard; physics + rendering go to a background thread
                     th = threading.Thread(target=self._sim_thread, args=(gt_tx,), name="opgta6-sim-world", daemon=True)
                     th.start()
                     try:
@@ -138,7 +138,7 @@ class RealtimeSim:
                         self._stop.set()
                         th.join(timeout=5.0)
                     if self._sim_error is not None:
-                        raise RuntimeError("模擬執行緒錯誤") from self._sim_error
+                        raise RuntimeError("simulation thread error") from self._sim_error
                 else:
                     self._main_loop(gt_tx)
             finally:
@@ -150,13 +150,13 @@ class RealtimeSim:
     def _sim_thread(self, gt_tx: GtPublisher) -> None:
         try:
             self._main_loop(gt_tx)
-        except BaseException as e:  # 交給主執行緒重新拋出
+        except BaseException as e:  # hand over to the main thread to re-raise
             self._sim_error = e
         finally:
             self._stop.set()
 
     def _gui_loop(self, sim_thread: threading.Thread) -> None:
-        """主執行緒：顯示最新發佈的影格、讀鍵盤（人類手把）、處理 R／Esc。"""
+        """Main thread: show the latest published frame, read the keyboard (human controller), handle R / Esc."""
         h = self.human
         while not self._stop.is_set() and sim_thread.is_alive():
             self._preview()
@@ -175,11 +175,11 @@ class RealtimeSim:
     def _banner(self) -> str:
         c = self.cfg
         return (
-            f"opgta6.sim：{c.width}x{c.height} {c.camera}｜shm /{c.shm}｜指令 udp:{c.cmd_port}｜遙測 udp:{c.telem_port}｜"
-            f"真值 udp:{c.gt_port}\n"
-            f"  遊戲 {c.game_fps:g} fps、發佈 {c.publish_fps:g} fps、物理 {self.tick_hz:g} Hz｜輸入延遲 {c.input_delay_ms:g} ms、"
-            f"管線延遲 {c.pipeline_delay_ms:g} ms｜賽道 {self.course.length:.0f} m、NPC {c.npc}"
-            + ("\n  預覽視窗：W/S 油門／煞車、A/D 轉向（方向鍵亦可）、R 重設、Esc 結束" if c.show else "")
+            f"opgta6.sim: {c.width}x{c.height} {c.camera} | shm /{c.shm} | cmd udp:{c.cmd_port} | telemetry udp:{c.telem_port} | "
+            f"ground truth udp:{c.gt_port}\n"
+            f"  game {c.game_fps:g} fps, publish {c.publish_fps:g} fps, physics {self.tick_hz:g} Hz | input delay {c.input_delay_ms:g} ms, "
+            f"pipeline delay {c.pipeline_delay_ms:g} ms | course {self.course.length:.0f} m, NPC {c.npc}"
+            + ("\n  preview window: W/S throttle/brake, A/D steer (arrow keys also work), R reset, Esc quit" if c.show else "")
         )
 
     def _main_loop(self, gt_tx: GtPublisher) -> None:
@@ -195,7 +195,7 @@ class RealtimeSim:
         next_status = time.monotonic() + cfg.status_every_s
         while not self._stop.is_set():
             if bridge.error is not None:
-                raise RuntimeError("bridge 執行緒錯誤") from bridge.error
+                raise RuntimeError("bridge thread error") from bridge.error
             t_tick = t0 + int(round(tick * 1e9 / tick_hz))
             now = time.monotonic_ns()
             if now < t_tick:
@@ -204,7 +204,7 @@ class RealtimeSim:
             if self._reset_req:
                 self._reset_req = False
                 world.reset_ego(world.s, 0, 0.0)
-            if now - t_tick > 500_000_000:  # 行程被暫停之類 → 時間軸往後挪，不要狂補
+            if now - t_tick > 500_000_000:  # process was paused or similar -> shift the timeline, don't frantically catch up
                 t0 += now - t_tick
                 self.resyncs += 1
                 continue
@@ -222,7 +222,7 @@ class RealtimeSim:
                 else:
                     self.dropped += 1
             st = bridge.state
-            pad = self.delay.at(t_tick - in_delay)  # 遊戲在 [t_tick, t_tick + dt) 收到的手把值
+            pad = self.delay.at(t_tick - in_delay)  # controller value the game receives during [t_tick, t_tick + dt)
             world.pad_eff = pad
             gt = world.ground_truth(t_tick, game_frame)
             gt["bridge"] = {"ap": st.ap_output, "override": st.human_active, "watchdog": st.watchdog, "estop": st.estop}
@@ -298,11 +298,11 @@ class RealtimeSim:
     def format_summary(self) -> str:
         s = self.summary or self._make_summary()
         extra = {
-            "影格": f"渲染 {s['frames_rendered']}（{s['game_fps']} fps，掉 {s['frames_dropped']}）",
-            "發佈": f"{s['frames_published']}（{s['publish_fps']} fps）",
-            "渲染＋NV12": f"中位數 {s['render_ms_median']} ms、p95 {s['render_ms_p95']} ms",
-            "指令": s["commands"],
-            "接管": s["overrides"],
+            "frames": f"render {s['frames_rendered']} ({s['game_fps']} fps, dropped {s['frames_dropped']})",
+            "publish": f"{s['frames_published']} ({s['publish_fps']} fps)",
+            "render+NV12": f"median {s['render_ms_median']} ms, p95 {s['render_ms_p95']} ms",
+            "commands": s["commands"],
+            "overrides": s["overrides"],
             "watchdog": s["watchdog_trips"],
         }
         return self.stats.format(extra)

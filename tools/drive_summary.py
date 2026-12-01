@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""一趟 run.py 紀錄（logs/opbridge_xxx/run.jsonl）→ 摘要：自主長時間測試每輪用它找問題。
+"""Summary of one run.py log (logs/opbridge_xxx/run.jsonl): used each cycle of the long autonomous tests to find problems.
 
   uv run python tools/drive_summary.py logs/opbridge_20261120_194829 [--events]
 """
@@ -36,7 +36,7 @@ def summarize(d: Path, events: bool = False) -> dict:
         off = sorted(abs(0.5 * (a + b)) for a, b in ll)
         out["lane_off_med"] = round(off[len(off) // 2], 2)
         out["lane_off_p90"] = round(off[int(0.9 * len(off))], 2)
-    # 強減速要求（規劃器 aTarget ≤ −1.0）→ 1 s 後實際車速變化
+    # strong deceleration requests (planner aTarget ≤ −1.0) → actual speed change 1 s later
     if any("a_tgt" in r for r in R):
         v = np.array([r["v"] for r in R])
         dec = []

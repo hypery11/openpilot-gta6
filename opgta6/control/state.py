@@ -1,15 +1,15 @@
-"""駕駛狀態機（仿 openpilot selfdrived/state.py）與退化階梯。
+"""Driving state machine (modeled on openpilot selfdrived/state.py) and degradation ladder.
 
-狀態：
-  DISABLED       不輸出自動駕駛指令（bridge 放行人類輸入）
-  ENABLED        橫向＋縱向都由自動駕駛控制
-  OVERRIDING     人類正在操作（bridge 回報接管）→ 自動駕駛讓手，放開後回到 ENABLED
-  SOFT_DISABLING 感知或連線出問題 → 平緩煞停，最多 soft_disable_s 秒後 DISABLED
-規則：
-  - 人類踩 L2（煞車）超過門檻 → 直接 DISABLED（同 openpilot：煞車解除）
-  - 人類轉向或踩油門 → OVERRIDING
-  - 感知影格年齡 > stale_lift_s：鬆油門；> stale_brake_s：SOFT_DISABLING；> stale_off_s：DISABLED
-  - bridge 遙測中斷 > bridge_timeout_s → DISABLED
+States:
+  DISABLED       no autopilot commands are output (the bridge passes human input through)
+  ENABLED        both lateral and longitudinal are controlled by the autopilot
+  OVERRIDING     a human is operating (the bridge reports an override) -> the autopilot yields, returns to ENABLED on release
+  SOFT_DISABLING perception or connection problem -> gentle braking to a stop, DISABLED after at most soft_disable_s seconds
+Rules:
+  - human presses L2 (brake) above the threshold -> straight to DISABLED (as in openpilot: brake disengages)
+  - human steers or presses the throttle -> OVERRIDING
+  - perception frame age > stale_lift_s: lift the throttle; > stale_brake_s: SOFT_DISABLING; > stale_off_s: DISABLED
+  - bridge telemetry gap > bridge_timeout_s -> DISABLED
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class SafetyConfig:
     soft_disable_s: float = 3.0
     soft_decel: float = 1.8  # m/s²
     bridge_timeout_s: float = 0.5
-    human_brake_disengage: int = 25  # L2 > 25/255 → 解除
+    human_brake_disengage: int = 25  # L2 > 25/255 -> disengage
     min_confidence: float = 0.2
 
 
@@ -118,7 +118,7 @@ class Engagement:
                 if t - self.soft_t0 > c.soft_disable_s:
                     self._disable("soft disable complete")
                 elif frame_age_s < c.stale_lift_s and plan_valid and plan_confidence >= c.min_confidence:
-                    self.state = State.ENABLED  # 感知恢復
+                    self.state = State.ENABLED  # perception recovered
             elif frame_age_s > c.stale_brake_s or not plan_valid:
                 self.state = State.SOFT_DISABLING
                 self.soft_t0 = t

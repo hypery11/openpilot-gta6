@@ -1,25 +1,25 @@
-"""小地圖路線調校工具：對著實際畫面框出小地圖、點路線取色、即時看遮罩與偵測結果，存成設定檔。
+"""Minimap route tuning tool: box the minimap on a real frame, click the route to sample its color, watch the mask and detection live, save as a config file.
 
-用法（在專案根目錄）：
+Usage (from the project root):
     uv run python tools/minimap_tune.py --image shot.png
     uv run python tools/minimap_tune.py --video drive.mp4
-    uv run python tools/minimap_tune.py --shm                      # 即時：共享記憶體 /rpb_frames（rpbridge 或模擬器）
+    uv run python tools/minimap_tune.py --shm                      # live: shared memory /rpb_frames (rpbridge or simulator)
     uv run python tools/minimap_tune.py --shm opgta6_test --config configs/minimap_gta6.json
-    uv run python tools/minimap_tune.py --demo                     # 合成畫面（不需要遊戲）
+    uv run python tools/minimap_tune.py --demo                     # synthetic frame (no game needed)
 
-滑鼠（主視窗或放大視窗都可以點）：
-    模式 C（預設）取色：左鍵點路線像素加入樣本（取 5×5 區塊），右鍵復原上一個樣本
-    模式 R 框選：左鍵拖曳框出小地圖矩形
-    模式 A 箭頭：左鍵點玩家箭頭中心
-鍵盤：
-    c / r / a   切換模式               x   清除取色樣本
-    1 / 2 / 3   顏色預設 gta6_pink / gtav_purple / gtav_yellow
-    h           切換「車頭朝上」／「北朝上」   k   切換箭頭檢查（HUD 是否存在）
-    [ / ]       公尺／像素 −5% / +5%     - / =   路線線寬 −/+
-    , / .       箭頭補洞半徑 −/+         t   切換細線化／逐列掃描
-    空白         暫停／繼續（影片、共享記憶體）   n   下一張（暫停時）
-    s           存檔                     o   重新讀檔
-    q / Esc     離開
+Mouse (click in either the main window or the zoom window):
+    Mode C (default) color sampling: left-click a route pixel to add a sample (5×5 block), right-click undoes the last sample
+    Mode R select: left-drag a box around the minimap rectangle
+    Mode A arrow: left-click the center of the player arrow
+Keyboard:
+    c / r / a   switch mode                x   clear color samples
+    1 / 2 / 3   color presets gta6_pink / gtav_purple / gtav_yellow
+    h           toggle "heading up" / "north up"   k   toggle arrow check (whether the HUD is present)
+    [ / ]       meters/pixel −5% / +5%     - / =   route line width −/+
+    , / .       arrow fill radius −/+      t   toggle thinning / row scan
+    Space       pause/resume (video, shared memory)   n   next frame (when paused)
+    s           save                       o   reload file
+    q / Esc     quit
 """
 
 from __future__ import annotations
@@ -53,10 +53,10 @@ PRESET_KEYS = {ord("1"): "gta6_pink", ord("2"): "gtav_purple", ord("3"): "gtav_y
 
 
 def hsv_range_from_samples(samples: np.ndarray, h_margin: int = 4, s_margin: int = 25, v_margin: int = 30) -> list[int]:
-    """取色樣本 (N, 3) HSV → [h_lo, s_lo, v_lo, h_hi, s_hi, v_hi]；色相跨 0（紅、粉紅）時 h_lo > h_hi。"""
+    """Color samples (N, 3) HSV → [h_lo, s_lo, v_lo, h_hi, s_hi, v_hi]; h_lo > h_hi when the hue wraps past 0 (red, pink)."""
     s = np.asarray(samples, np.float64).reshape(-1, 3)
     h = s[:, 0]
-    # 色相是環狀的：比較「原樣」與「平移 90」兩種展開，取範圍較窄者
+    # hue is circular: compare the "as is" and "shifted by 90" unwrappings and take the narrower range
     best = None
     for shift in (0.0, 90.0):
         hh = np.mod(h + shift, 180.0)
@@ -75,7 +75,7 @@ def hsv_range_from_samples(samples: np.ndarray, h_margin: int = 4, s_margin: int
 
 
 class Tuner:
-    """與視窗無關的調校邏輯（方便測試）：滑鼠／鍵盤事件 → 更新 MinimapConfig；render() 產生兩個畫面。"""
+    """Window-independent tuning logic (easy to test): mouse/keyboard events → update MinimapConfig; render() produces the two images."""
 
     def __init__(self, cfg: MinimapConfig, config_path: Path, display_max_w: int = 1280) -> None:
         self.cfg = cfg
@@ -89,12 +89,12 @@ class Tuner:
         self.disp_scale = 1.0
         self.drag_start: tuple[int, int] | None = None
         self.drag_now: tuple[int, int] | None = None
-        self.zoom_geom: tuple[float, int, int] | None = None  # (倍率, ROI 左上 x, y)
+        self.zoom_geom: tuple[float, int, int] | None = None  # (zoom factor, ROI top-left x, y)
         self.paused = False
         self.message = "Mode C: click route to sample color; r = select minimap; a = click arrow; s = save"
         self.dirty = True
 
-    # ------------------------------------------------------------ 狀態
+    # ------------------------------------------------------------ state
     def set_frame(self, bgr: np.ndarray) -> None:
         self.frame = bgr
         h, w = bgr.shape[:2]
@@ -116,7 +116,7 @@ class Tuner:
             self.dirty = False
         return self.result
 
-    # ------------------------------------------------------------ 座標換算
+    # ------------------------------------------------------------ coordinate conversion
     def _frame_xy_from_main(self, x: int, y: int) -> tuple[float, float]:
         return x / self.disp_scale, y / self.disp_scale
 
@@ -125,10 +125,10 @@ class Tuner:
             return None
         z, x0, y0 = self.zoom_geom
         rw = self.mm.roi_px[2] - self.mm.roi_px[0]
-        xx = x % int(round(rw * z)) if x >= rw * z else x  # 右半邊（遮罩）也可以點
+        xx = x % int(round(rw * z)) if x >= rw * z else x  # the right half (mask) is clickable too
         return x0 + xx / z, y0 + y / z
 
-    # ------------------------------------------------------------ 事件
+    # ------------------------------------------------------------ events
     def sample_at(self, fx: float, fy: float) -> None:
         if self.frame is None:
             return
@@ -199,7 +199,7 @@ class Tuner:
             self.undo_sample()
 
     def on_key(self, k: int) -> bool:
-        """回傳 False 表示離開。"""
+        """Returns False to quit."""
         c = self.cfg
         if k in (ord("q"), 27):
             return False
@@ -242,13 +242,13 @@ class Tuner:
         elif k == ord("s"):
             p = self.cfg.save(self.config_path)
             self.message = f"Saved {p}"
-            print(f"[minimap_tune] 已存檔 {p}")
+            print(f"[minimap_tune] saved {p}")
         elif k == ord("o"):
             if self.config_path.exists():
-                self.apply_cfg(MinimapConfig.load(self.config_path), f"已讀檔 {self.config_path}")
+                self.apply_cfg(MinimapConfig.load(self.config_path), f"Reloaded {self.config_path}")
         return True
 
-    # ------------------------------------------------------------ 畫面
+    # ------------------------------------------------------------ drawing
     def render(self) -> tuple[np.ndarray, np.ndarray]:
         assert self.frame is not None
         r = self.process()
@@ -275,7 +275,7 @@ class Tuner:
         z = max(1.0, min(4.0, 420.0 / max(rh, 1)))
         self.zoom_geom = (z, x0, y0)
         big = cv2.resize(roi, None, fx=z, fy=z, interpolation=cv2.INTER_NEAREST)
-        # 右半：遮罩（灰 = 符合顏色、綠 = 選中的路線）
+        # right half: mask (gray = color match, green = selected route)
         vis = np.zeros_like(roi)
         sc = self.mm.scale
         if r is not None and r.color_mask is not None:
@@ -306,11 +306,11 @@ class Tuner:
 
 
 def _ascii(s: str) -> str:
-    """OpenCV 的 Hershey 字型只有 ASCII：中文訊息改印到終端機，畫面上只留 ASCII 部分。"""
+    """OpenCV's Hershey fonts are ASCII-only: non-ASCII messages go to the terminal, and only the ASCII part stays on screen."""
     return "".join(ch if ord(ch) < 128 else "" for ch in s).strip() or "-"
 
 
-# ====================================================================== 影像來源
+# ====================================================================== image sources
 class Source:
     def __init__(self, args: argparse.Namespace) -> None:
         self.kind = "image"
@@ -321,20 +321,20 @@ class Source:
         if args.image:
             self.img = cv2.imread(args.image)
             if self.img is None:
-                sys.exit(f"讀不到影像 {args.image}")
+                sys.exit(f"cannot read image {args.image}")
         elif args.video:
             self.kind = "video"
             self.cap = cv2.VideoCapture(args.video)
             if not self.cap.isOpened():
-                sys.exit(f"打不開影片 {args.video}")
+                sys.exit(f"cannot open video {args.video}")
         elif args.shm is not None:
             from opgta6.ipc.shm import FrameRingReader
 
             self.kind = "shm"
             self.reader = FrameRingReader(args.shm)
-            print(f"[minimap_tune] 等待共享記憶體 /{args.shm} …")
+            print(f"[minimap_tune] waiting for shared memory /{args.shm} …")
             if not self.reader.open(wait_s=10.0):
-                sys.exit(f"找不到共享記憶體 /{args.shm}（rpbridge 或模擬器有在跑嗎？）")
+                sys.exit(f"shared memory /{args.shm} not found (is rpbridge or the simulator running?)")
         else:
             self.kind = "demo"
 
@@ -367,15 +367,15 @@ class Source:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group()
-    src.add_argument("--image", help="截圖（png/jpg）")
-    src.add_argument("--video", help="錄影檔")
-    src.add_argument("--shm", nargs="?", const="rpb_frames", default=None, metavar="NAME", help="共享記憶體名稱（預設 rpb_frames）")
-    src.add_argument("--demo", action="store_true", help="合成畫面")
-    ap.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="讀寫的設定檔（.json 或 .toml）")
-    ap.add_argument("--preset", choices=sorted(COLOR_PRESETS), help="起始顏色預設（覆蓋設定檔）")
-    ap.add_argument("--max-width", type=int, default=1280, help="主視窗最大寬度（大畫面會縮小顯示）")
-    ap.add_argument("--selftest", action="store_true", help="不開視窗：模擬幾個操作後印出結果（檢查用）")
-    # 與其他工具一致的參數（本工具不送指令）
+    src.add_argument("--image", help="screenshot (png/jpg)")
+    src.add_argument("--video", help="recording")
+    src.add_argument("--shm", nargs="?", const="rpb_frames", default=None, metavar="NAME", help="shared memory name (default rpb_frames)")
+    src.add_argument("--demo", action="store_true", help="synthetic frame")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="config file to read/write (.json or .toml)")
+    ap.add_argument("--preset", choices=sorted(COLOR_PRESETS), help="starting color preset (overrides the config file)")
+    ap.add_argument("--max-width", type=int, default=1280, help="max main window width (large frames are scaled down)")
+    ap.add_argument("--selftest", action="store_true", help="no window: simulate a few actions and print the result (for checking)")
+    # arguments shared with the other tools (this tool sends no commands)
     ap.add_argument("--cmd-port", type=int, default=None)
     ap.add_argument("--telem-port", type=int, default=None)
     args = ap.parse_args()
@@ -427,7 +427,7 @@ def main() -> int:
 
 
 def _selftest(tuner: Tuner) -> int:
-    """合成畫面上：框 ROI、點箭頭、在路線上取色 → 存到暫存檔 → 讀回確認。"""
+    """On a synthetic frame: box the ROI, click the arrow, sample color on the route → save to a temp file → read back to confirm."""
     import tempfile
 
     cfg0 = MinimapConfig()
@@ -439,13 +439,13 @@ def _selftest(tuner: Tuner) -> int:
     s = tuner.disp_scale
     tuner.on_mouse(MAIN, cv2.EVENT_LBUTTONDOWN, int(x0 * s), int(y0 * s))
     tuner.on_mouse(MAIN, cv2.EVENT_LBUTTONUP, int(x1 * s), int(y1 * s))
-    tuner.on_key(ord("2"))  # 故意換成錯的預設
+    tuner.on_key(ord("2"))  # deliberately switch to the wrong preset
     assert not tuner.process().found
     tuner.on_key(ord("c"))
     ax = x0 + cfg0.arrow_xy[0] * (x1 - x0)
     ay = y0 + cfg0.arrow_xy[1] * (y1 - y0)
     mpp = cfg0.m_per_px * cfg0.ref_height / h
-    for d in (30.0, 45.0, 60.0):  # 路線上（箭頭正前方）取色
+    for d in (30.0, 45.0, 60.0):  # sample on the route (straight ahead of the arrow)
         tuner.on_mouse(MAIN, cv2.EVENT_LBUTTONDOWN, int(ax * s), int((ay - d / mpp) * s))
     r = tuner.process()
     main_img, zoom_img = tuner.render()

@@ -1,4 +1,4 @@
-"""車道線：用相機模型把已知的車道線投影成畫面 → 找回橫向偏移、航向、曲率。"""
+"""Lane lines: project known lane lines into the image through the camera model -> recover lateral offset, heading and curvature."""
 
 import math
 import time
@@ -22,9 +22,9 @@ def render_road(
     lines: bool = True,
     seed: int = 0,
 ) -> np.ndarray:
-    """模擬器風格的路面：自車車道左邊白虛線（3 m／9 m）、右邊白實線、再左邊雙黃線、右側路肩外人行道。
+    """Simulator-style road: dashed white line left of the ego lane (3 m / 9 m), solid white line on the right, double yellow further left, sidewalk beyond the right shoulder.
 
-    車道中心（相對自車，左正）：y_c(x) = offset + tan(heading)·x + ½·curvature·x²。
+    Lane center (relative to the ego car, left positive): y_c(x) = offset + tan(heading)·x + ½·curvature·x².
     """
     gx, gy, ok = cam.ground_maps()
     rng = np.random.default_rng(seed)
@@ -79,7 +79,7 @@ def test_recovers_offset_heading_curvature(offset, heading_deg, curv):
 
 
 def test_sign_convention_matches_control_layer():
-    """車道中心在自車左邊 → offset 為正；lane_to_path 的 y(x) = off + tan(h)·x + ½κx² 要通過真實中心線。"""
+    """Lane center left of the ego car -> positive offset; lane_to_path's y(x) = off + tan(h)·x + ½κx² must pass through the true center line."""
     from opgta6.control.lateral import lane_to_path
 
     cam = CameraModel.sim_chase()
@@ -117,7 +117,7 @@ def test_no_lines_is_invalid():
 
 
 def test_tracking_over_sequence_with_moving_dashes():
-    """虛線隨車移動（phase 改變），追蹤模式要穩定。"""
+    """Dashes move with the car (phase changes); tracking mode must stay stable."""
     cam = CameraModel.sim_chase()
     det = LaneDetector(cam=cam)
     offs = []
@@ -129,7 +129,7 @@ def test_tracking_over_sequence_with_moving_dashes():
 
 
 def test_ego_car_region_is_masked():
-    """自車塗成白色（白車）也不能被當成車道線。"""
+    """An ego car painted white (white car) must not be taken for a lane line."""
     cam = CameraModel.sim_chase()
     img = render_road(cam, 0.0, 0.0, 0.0, draw_car=False)
     for poly in ego_car_polygons(cam, EgoCarBox(margin_m=0.0)):
@@ -151,4 +151,4 @@ def test_draw_and_timing():
         t0 = time.perf_counter()
         det.process(img)
         ts.append(time.perf_counter() - t0)
-    assert np.median(ts) < 0.015  # 量測值約 1 ms（M4 Pro）
+    assert np.median(ts) < 0.015  # measured about 1 ms (M4 Pro)

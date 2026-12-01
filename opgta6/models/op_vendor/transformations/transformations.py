@@ -1,8 +1,8 @@
 # ---------------------------------------------------------------------------
-# 來源：commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
+# Source: commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
 #       openpilot/common/transformations/transformations.py
-# Copyright (c) 2018, Comma.ai, Inc.  MIT License（全文見本目錄 LICENSE）
-# 修改：無
+# Copyright (c) 2018, Comma.ai, Inc.  MIT License (full text in LICENSE in this directory)
+# Changes: none
 # ---------------------------------------------------------------------------
 import numpy as np
 

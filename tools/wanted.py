@@ -1,14 +1,14 @@
-"""GTA6 通緝等級（HUD 右上角的星星）：自動測試用的遊戲狀態。
+"""GTA6 wanted level (the stars at the top right of the HUD): game state for automated testing.
 
-被通緝時 openpilot 開得慢、路口停等，警察幾分鐘內就會追上逮捕（2026-11-21 三次：偷車有目擊者 → 一星 →
-開不到 4 分鐘在路口「落網」、在別處重生、目的地被清掉）。偷到車之後先看有沒有星星：有就先甩掉（開遠一點、躲起來），
-星星消失才開始測試。
+While wanted, openpilot drives slowly and waits at intersections, and the police catch up and arrest you within minutes (three times on 2026-11-21: car theft with a witness → one star →
+"busted" at an intersection within 4 minutes of driving, respawned elsewhere, destination cleared). After stealing a car, check for stars first: if there are any, lose them first (drive far away, hide),
+and start testing only once the stars are gone.
 
-星星畫在 1920×1080 畫面的右上角：第一顆中心約 (1872, 44)、直徑約 24 px，往左每顆間隔約 35 px（多顆時）。
-被看見時是白色；離開警察視線（搜索中）時變灰、會閃。用星形樣板做正規化相關比對（亮度無關 → 白、灰都抓得到）。
-樣板是程式畫出來的五角星（不是遊戲截圖）：和以前從畫面裁下來的樣板相比，494 張存檔畫面的判斷完全一致。
+The stars are drawn at the top right of the 1920×1080 frame: the first one centered at about (1872, 44), about 24 px in diameter, each further one about 35 px to the left (when there are several).
+They are white while you are seen; out of police sight (searching) they turn gray and blink. Normalized correlation against a star template (brightness-independent → catches both white and gray).
+The template is a five-pointed star drawn in code (not a game screenshot): compared with the old template cropped from the screen, decisions on 494 saved frames are identical.
 
-  uv run python tools/wanted.py frame.jpg ...     # 印出每張的星數
+  uv run python tools/wanted.py frame.jpg ...     # print the star count for each image
 """
 
 from __future__ import annotations
@@ -18,17 +18,17 @@ from pathlib import Path
 
 import numpy as np
 
-# 五角星樣板（28×26、暗底白星；外徑 13.75 px、內外徑比 0.38、中心比格子中心低 0.5 px）
+# five-pointed star template (28×26, white star on dark; outer radius 13.75 px, inner/outer ratio 0.38, center 0.5 px below the cell center)
 STAR_SIZE = (28, 26)
 STAR_R_OUT, STAR_RATIO, STAR_DY = 13.75, 0.38, 0.5
-STAR0 = (1872, 44)  # 第一顆（最右）星星中心（1920×1080）
-STEP = 35  # 往左每顆的間隔（px）
+STAR0 = (1872, 44)  # center of the first (rightmost) star (1920×1080)
+STEP = 35  # spacing of each further star to the left (px)
 MAX_STARS = 5
 _tpl: np.ndarray | None = None
 
 
 def star_template(bg: float = 12.0, fg: float = 205.0, ss: int = 16) -> np.ndarray:
-    """畫一顆五角星（ss 倍超取樣再縮小 = 反鋸齒），float32 灰階。"""
+    """Draw a five-pointed star (ss× supersampled, then downscaled = antialiased), float32 grayscale."""
     import math
 
     import cv2
@@ -53,7 +53,7 @@ def _template() -> np.ndarray:
 
 
 def star_scores(bgr: np.ndarray) -> list[float]:
-    """每個星星位置（由右往左）的樣板相關分數（−1..1）。"""
+    """Template correlation score (−1..1) at each star position (right to left)."""
     import cv2
 
     if bgr.shape[:2] != (1080, 1920):
@@ -77,7 +77,7 @@ _tpl_edge: np.ndarray | None = None
 
 
 def _edges(g: np.ndarray) -> np.ndarray:
-    """梯度大小（正規化）：只看輪廓，實心／空心星星、亮／暗背景都一樣。"""
+    """Gradient magnitude (normalized): outline only, so filled/hollow stars and bright/dark backgrounds look the same."""
     import cv2
 
     gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
@@ -86,8 +86,8 @@ def _edges(g: np.ndarray) -> np.ndarray:
 
 
 def star_edge_scores(bgr: np.ndarray) -> list[float]:
-    """同 star_scores，但比對輪廓（梯度大小）。灰色空心星星在亮的天空上，灰階樣板只有 0.2（2026-11-21 清晨），
-    輪廓比對不受填色和背景亮度影響。"""
+    """Like star_scores, but matching outlines (gradient magnitude). A gray hollow star on a bright sky scores only 0.2 against the grayscale template (early morning 2026-11-21);
+    outline matching is not affected by fill color or background brightness."""
     import cv2
 
     global _tpl_edge
@@ -112,8 +112,8 @@ def star_edge_scores(bgr: np.ndarray) -> list[float]:
 
 
 def wanted_icons(bgr: np.ndarray) -> int:
-    """被通緝時星星下面那排紅色圓形圖示（換衣服、變裝、換車的提示）：中心約 y 79、x 1807／1841／1875，
-    每個約 260–390 px。比星星穩：路燈、夜空的亮點會讓星星樣板誤判（2026-11-21 加油站的路燈 0.76），紅圓圈不會。"""
+    """The row of red round icons below the stars while wanted (hints to change clothes, disguise, switch cars): centers at about y 79, x 1807/1841/1875,
+    each about 260–390 px. More stable than the stars: streetlights and bright spots in the night sky can fool the star template (a gas-station streetlight at 0.76 on 2026-11-21), the red circles cannot."""
     import cv2
 
     if bgr.shape[:2] != (1080, 1920):
@@ -131,10 +131,10 @@ def wanted_icons(bgr: np.ndarray) -> int:
 
 
 def is_wanted(bgr: np.ndarray) -> bool:
-    """有被通緝：紅色圖示 ≥ 2 個，或第一格星星的輪廓很像（≥ 0.48），或灰階樣板很像（≥ 0.9）、相鄰兩格都有點像（≥ 0.55）。
-    警察跟丟、在搜索時星星變成灰色空心、紅色圖示也不見了，樣板分數只有 0.6 左右（2026-11-21 早上兩顆灰星：
-    0.65／0.61，之前漏判）。路燈之類的誤判只會落在一格，兩格同時像的只有真的星星。"""
-    # 輪廓比對（star_edge_scores）：1,213 張存檔畫面裡，被通緝的 ≥ 0.52、沒被通緝的最高 0.41 → 門檻 0.48
+    """Wanted: ≥ 2 red icons, or the first star slot's outline matches closely (≥ 0.48), or the grayscale template matches closely (≥ 0.9) with two adjacent slots both somewhat similar (≥ 0.55).
+    When the police lose you and search, the stars turn gray and hollow and the red icons disappear, and template scores are only about 0.6 (two gray stars on the morning of 2026-11-21:
+    0.65/0.61, previously missed). False positives such as streetlights land in only one slot; only real stars make two slots match at once."""
+    # outline matching (star_edge_scores): on 1,213 saved frames, wanted ≥ 0.52 and not wanted at most 0.41 → threshold 0.48
     if wanted_icons(bgr) >= 2 or star_edge_scores(bgr)[0] >= 0.48:
         return True
     sc = star_scores(bgr)
@@ -142,7 +142,7 @@ def is_wanted(bgr: np.ndarray) -> bool:
 
 
 def wanted_level(bgr: np.ndarray, thr: float = 0.75) -> int:
-    """星星數（0 = 沒被通緝）：由右往左連續比對成功的個數。"""
+    """Number of stars (0 = not wanted): count of consecutive successful matches from right to left."""
     n = 0
     for s in star_scores(bgr):
         if s < thr:

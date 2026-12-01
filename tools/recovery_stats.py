@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""卡住脫困的實機成效（只讀 logs/opbridge_*/run.jsonl，不需要 PS5）。
+"""Live effectiveness of stuck recovery (reads only logs/opbridge_*/run.jsonl; no PS5 needed).
 
-一次「脫困」= run.jsonl 的 rec 連續非空；一起「卡住」= 30 s 內接連的脫困。結果分類：
-  freed            結束後往前開了 >= 10 m，30 s 內沒再卡住
-  re-stuck at once 往前不到 3 m 又卡住（常見：倒開之後，一般控制又朝同一個障礙物開過去）
-  re-stuck later   開了一段又卡住
-  reverse blocked  倒車距離 < 0.5 m（後面也被擋住）
-  no progress      之後沒在推（交還、停著）
-倒車距離用 co_v（openpilot 的相機里程計，往後看時是正值）：倒車時 v／v_ego 會被截成 0。
+One "recovery" = a run of non-empty rec in run.jsonl; one "stuck event" = recoveries following each other within 30 s. Outcome categories:
+  freed            drove forward >= 10 m afterwards, not stuck again within 30 s
+  re-stuck at once stuck again after less than 3 m forward (common: after reversing, normal control drives toward the same obstacle again)
+  re-stuck later   drove a while, then got stuck again
+  reverse blocked  reversed < 0.5 m (blocked behind too)
+  no progress      not pushing afterwards (handed back, parked)
+Reverse distance uses co_v (openpilot's camera odometry, positive when looking back): while reversing, v / v_ego are clipped to 0.
 
-  uv run python tools/recovery_stats.py                    # 所有實機紀錄（gta* profile）
+  uv run python tools/recovery_stats.py                    # all live logs (gta* profiles)
   uv run python tools/recovery_stats.py --since 20261122_1300
 """
 
@@ -94,7 +94,7 @@ def main() -> None:
     print(f"{len(judged)} recoveries ({len(eps) - len(judged)} cut off by the end of a log)")
     for k, v in Counter(kind(e) for e in judged).most_common():
         print(f"  {v:4d}  {100 * v / len(judged):3.0f}%  {k}")
-    # 一起卡住 = 30 s 內接連的脫困
+    # one stuck event = recoveries following each other within 30 s
     chains, cur = [], []
     for e in judged:
         if cur and e["log"] == cur[-1]["log"] and cur[-1]["again"] is not None:

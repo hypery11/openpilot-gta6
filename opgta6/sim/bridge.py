@@ -1,12 +1,12 @@
-"""假 bridge：仲裁規則（與 rpbridge 相同）、輸入延遲線、影格釋放佇列、bridge 執行緒。
+"""Fake bridge: arbitration rules (same as rpbridge), input delay line, frame release queue, bridge thread.
 
-仲裁規則抄自 rpbridge 的 include/rpb_protocol.h（每個輸出 tick）：
-    human_active = 有手把 && (|lx|>8192 || |ly|>16384 || |rx|>8192 || |ry|>8192 || l2>30 || r2>30 || buttons!=0)，
-                   並在最後一次活動後保持 500 ms
-    ap_fresh = 最後指令的 AUTOPILOT 旗標為 1 && 指令年齡 <= 100 ms
-    if (ESTOP)                          → 輸出 human（無手把則中立）
-    else if (ap_fresh && !human_active) → 輸出指令（buttons &= 白名單；預設白名單 = 0）
-    else                                → 輸出 human（無手把則中立）
+Arbitration rules copied from rpbridge's include/rpb_protocol.h (every output tick):
+    human_active = controller present && (|lx|>8192 || |ly|>16384 || |rx|>8192 || |ry|>8192 || l2>30 || r2>30 || buttons!=0),
+                   held for 500 ms after the last activity
+    ap_fresh = last command's AUTOPILOT flag is 1 && command age <= 100 ms
+    if (ESTOP)                          -> output human (neutral if no controller)
+    else if (ap_fresh && !human_active) -> output command (buttons &= whitelist; default whitelist = 0)
+    else                                -> output human (neutral if no controller)
 """
 
 from __future__ import annotations
@@ -44,10 +44,10 @@ class ArbiterState:
 
 
 class Arbiter:
-    """rpbridge 的仲裁狀態機（純邏輯，時間由呼叫者給，方便單元測試）。
+    """rpbridge's arbitration state machine (pure logic; the caller supplies time, convenient for unit tests).
 
-    TEL_WATCHDOG 的定義（標頭檔沒寫死，這裡的選擇）：從未收到指令，或最後一筆指令年齡 > 100 ms。
-    ESTOP 以「最後一筆指令」的旗標為準（不論年齡），下一筆不帶 ESTOP 的指令即解除。
+    Definition of TEL_WATCHDOG (not fixed by the header; chosen here): no command ever received, or the last command is older than 100 ms.
+    ESTOP follows the flag of the "last command" (regardless of age); the next command without ESTOP clears it.
     """
 
     def __init__(self, button_whitelist: int = 0, watchdog_ms: int = P.WATCHDOG_MS, hold_ms: int = P.OVERRIDE_HOLD_MS) -> None:
@@ -56,7 +56,7 @@ class Arbiter:
         self.hold_ns = hold_ms * 1_000_000
         self.last_human_ns: int | None = None
         self.state = ArbiterState()
-        # 統計
+        # Statistics
         self.override_events = 0
         self.watchdog_trips = 0
         self.estop_events = 0
@@ -103,7 +103,7 @@ class Arbiter:
 
 
 class DelayLine:
-    """bridge 輸出 → 遊戲實際收到的手把狀態（時間戳記歷史，查詢 t − delay 時的值）。"""
+    """bridge output -> controller state the game actually receives (timestamped history, query the value at t - delay)."""
 
     def __init__(self, keep_s: float = 5.0) -> None:
         self._t: list[int] = []
@@ -131,15 +131,15 @@ class DelayLine:
 
 @dataclass
 class QueuedFrame:
-    release_ns: int  # 何時可以發佈（遊戲渲染時間 + 管線延遲）
-    t_source_ns: int  # 遊戲渲染這張影格時的狀態時間
+    release_ns: int  # when it may be published (game render time + pipeline delay)
+    t_source_ns: int  # state time when the game rendered this frame
     game_frame: int
     nv12: np.ndarray
-    bgr: np.ndarray | None = None  # 預覽用（--show）
+    bgr: np.ndarray | None = None  # for preview (--show)
 
 
 class FrameQueue:
-    """主執行緒（遊戲）→ bridge 執行緒（串流）。"""
+    """Main thread (game) -> bridge thread (streaming)."""
 
     def __init__(self) -> None:
         self._q: deque[QueuedFrame] = deque()
@@ -152,7 +152,7 @@ class FrameQueue:
                 self._q.popleft()
 
     def take_released(self, now_ns: int) -> QueuedFrame | None:
-        """取出所有已到釋放時間的影格，回傳最新一張（較舊的丟棄）。"""
+        """Take all frames whose release time has passed and return the newest (older ones are dropped)."""
         latest = None
         with self._lock:
             while self._q and self._q[0].release_ns <= now_ns:
@@ -170,7 +170,7 @@ class BridgeConfig:
 
 
 class FakeBridge:
-    """bridge 執行緒：收指令 → 仲裁 → 輸出到延遲線；60 Hz 發佈影格（重複）；100 Hz 遙測。"""
+    """Bridge thread: receive commands -> arbitrate -> output to the delay line; publish frames at 60 Hz (repeated); telemetry at 100 Hz."""
 
     def __init__(
         self,
@@ -220,7 +220,7 @@ class FakeBridge:
     def _run(self) -> None:
         try:
             self._loop()
-        except BaseException as e:  # 讓主執行緒知道 bridge 掛了
+        except BaseException as e:  # let the main thread know the bridge died
             self.error = e
             raise
 
@@ -245,7 +245,7 @@ class FakeBridge:
                 self.ap_time_ns += now - prev_now
             self.run_time_ns += now - prev_now
             prev_now = now
-            # 影格發佈（60 Hz；同一張遊戲影格會發佈兩次）
+            # Frame publishing (60 Hz; each game frame is published twice)
             t_pub = t0 + int(k_pub * pub_period)
             if now >= t_pub:
                 f = self.frames.take_released(now)
@@ -266,19 +266,19 @@ class FakeBridge:
                         self._pub_times.popleft()
                     last_hb = t_cap
                 k_pub += 1
-                if now - t_pub > 4 * pub_period:  # 落後太多 → 重新對齊，不要連發
+                if now - t_pub > 4 * pub_period:  # too far behind -> realign, don't burst
                     k_pub = int((now - t0) / pub_period) + 1
             if now - last_hb > 50_000_000:
                 self.writer.heartbeat()
                 last_hb = now
-            # 遙測（100 Hz）
+            # Telemetry (100 Hz)
             t_tel = t0 + int(k_tel * tel_period)
             if now >= t_tel:
                 self._send_telemetry(now, st)
                 k_tel += 1
                 if now - t_tel > 4 * tel_period:
                     k_tel = int((now - t0) / tel_period) + 1
-            # 等到下一個事件或指令到達（最多 2 ms，讓逾時判斷夠即時）
+            # Wait for the next event or an incoming command (at most 2 ms, so timeout checks stay prompt)
             nxt = min(t0 + int(k_pub * pub_period), t0 + int(k_tel * tel_period), now + 2_000_000)
             timeout = max(0.0, (nxt - time.monotonic_ns()) / 1e9)
             if timeout > 0:

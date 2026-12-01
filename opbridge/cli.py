@@ -1,9 +1,21 @@
-"""opbridge/run.py 的命令列參數（全部集中在這裡；每個參數也可以寫在 configs/opbridge*.toml 的 [run] 段）。"""
+"""Command-line arguments for opbridge/run.py (all defined here; each
+can also be set in the [run] section of configs/opbridge*.toml)."""
 
 from __future__ import annotations
 
 import argparse
 from opbridge.engage import BUTTONS as ARM_BUTTONS
+
+GAME_DEADZONE = 0.25  # GTA6's default left-stick deadzone (setting 4) as a fraction of full travel
+
+
+def game_deadzone(arg: float | None, sim: bool) -> float:
+    """--game-deadzone, or the default for the profile: the simulator's stick has no deadzone. Compensating one it
+    does not have turns every small steering command into a large one (2026-12-01: the simulator test left the road
+    at 16 km/h)."""
+    if arg is not None:
+        return arg
+    return 0.0 if sim else GAME_DEADZONE
 
 
 def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
@@ -58,6 +70,37 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
                     help="end the run after the HUD has shown a wanted level this long (autonomous testing; exit code 5)")
     ap.add_argument("--throttle-max", type=float, default=0.5, help="R2 cap (GTA throttle is strong)")
     ap.add_argument("--lat-min-speed", type=float, default=6.0, help="below this speed (m/s) keep the wheel straight")
+    ap.add_argument("--game-deadzone", type=float, default=None,
+                    help="the game's left-stick deadzone as a fraction of full travel; steering is sent just past it. "
+                         f"Default {GAME_DEADZONE} on live profiles (GTA6's default, Settings > Controller > Deadzone "
+                         "(left stick) = 4) and 0 on simulator profiles (the simulator has none); "
+                         "set 0 if you turned the in-game deadzone off")
+    ap.add_argument("--speed-xcheck", choices=["legacy", "strict", "off"], default="legacy",
+                    help="when the optical-flow speed disagrees with openpilot's camera odometry: legacy = take the "
+                         "odometry value; strict = only if the odometry itself is steady (low transStd, agrees with "
+                         "its last frames); off = flow only. The odometry is far noisier than the flow in GTA")
+    ap.add_argument("--speed-predict", choices=["on", "off"], default="off",
+                    help="experimental: add the speed change our own throttle/brake should have caused but the camera "
+                         "has not seen yet (about 1.3 s). Off by default: with one fixed car model it made the surge "
+                         "worse on a live drive (2026-11-30)")
+    ap.add_argument("--speed-lead-s", type=float, default=0.0,
+                    help="older, weaker alternative to --speed-predict: extrapolate the measured speed (v + a*t); "
+                         "only used with --speed-predict off (0 = off)")
+    ap.add_argument("--cones", choices=["on", "off"], default="on",
+                    help="treat orange traffic cones/barrels/barricades (colour, daylight) as AEB obstacles")
+    ap.add_argument("--auto-exposure", type=float, default=None, metavar="Y",
+                    help="brighten the virtual camera (gamma on luma) so the road below the horizon averages Y "
+                         "(0-255); for night driving. Default: off")
+    ap.add_argument("--path-check", choices=["act", "log", "off"], default="log",
+                    help="minimap look-ahead: when openpilot's path runs onto terrain a few metres ahead, 'act' disengages "
+                         "and brakes, 'log' only prints it (default: the minimap's roads are too imprecise at night)")
+    ap.add_argument("--steer-boost", type=float, default=1.0,
+                    help="multiply openpilot's curvature before mapping it to the stick (the game car under-turns)")
+    ap.add_argument("--steer-slew", type=float, default=3.0,
+                    help="max stick change per second while openpilot steers (full travel = 1)")
+    ap.add_argument("--style", choices=["normal", "aggressive"], default="normal",
+                    help="driving style: aggressive adds configs/style_aggressive.toml (sharper, faster steering, "
+                         "higher speeds) under your own --settings files")
     ap.add_argument("--no-recovery", dest="recovery", action="store_false", help="disable stuck recovery (R3 reverse)")
     ap.add_argument("--record", nargs="?", const="all", default="off", choices=["off", "all", "drive", "turns"],
                     help="save the frames sent to openpilot (frames.mp4 + frames.jsonl + hud.jsonl) for replay A/B "
@@ -74,11 +117,13 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
                     help="opgta6 config files (repeatable); default: the profile's configs")
     ap.add_argument("--lost-lane-s", type=float, default=2.5,
                     help="no lane or road edge for this long while moving -> --lost-lane-action (0 = off)")
-    # 2026-11-20 實測：模型的車道角度被鏡頭落後帶偏的斜率 1.06 → 0.29、彎道假偏差 4.7° → 2.3°、車道 p90 0.91 → 0.55 m
+    # 2026-11-20 measured: slope of the model's lane angle skewed by camera
+    # lag 1.06 → 0.29, false curve offset 4.7° → 2.3°, lane p90 0.91 → 0.55 m
     ap.add_argument("--vcam-yaw", choices=["on", "off"], default="on",
                     help="virtual camera: turn the view to the car heading (minimap arrow) instead of the chase cam's")
-    # 2026-11-20 錄影 A/B（tools/vcam_ab.py，排隊路段 1200 張）：前車偵測 0.70 → 0.97、假前車 0.22 → 0.28、
-    # 模型的前車距離約為 YOLO 估計的 0.76（跟車較保守）；空路上的車道指標不變
+    # 2026-11-20 recording A/B (tools/vcam_ab.py, 1200 frames on a queueing stretch): lead detection 0.70 → 0.97, false
+    # leads 0.22 → 0.28, model lead distance ≈ 0.76 of the YOLO estimate
+    # (more conservative following); lane metrics on empty roads unchanged
     ap.add_argument("--lat-gain-adapt", choices=["on", "off"], default="on",
                     help="learn this vehicle's steering gain per speed band while openpilot steers (actual / requested curvature)")
     ap.add_argument("--vcam-bb", choices=["on", "off"], default="on",

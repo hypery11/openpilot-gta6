@@ -1,10 +1,10 @@
-"""縱向控制：目標車速 → R2（油門）／L2（煞車）。
+"""Longitudinal control: target speed -> R2 (throttle) / L2 (brake).
 
-GTA 專屬規則：
-  - L2 在接近靜止時會變成倒車 → 車速 < stop_speed 且目標 < 1 m/s 時進入 STOPPED 並放開 L2
-  - 兩個扳機互斥，切換前停留 switch_hold_s
-  - 起步第一秒 R2 不超過 launch_throttle_max，避免低速打滑
-沒有可靠車速估計時（v_est=None）退化為「固定油門＋危險時煞車」。
+GTA-specific rules:
+  - Near standstill L2 turns into reverse -> when speed < stop_speed and target < 1 m/s, enter STOPPED and release L2
+  - The two triggers are mutually exclusive; hold switch_hold_s before switching
+  - During the first second of a launch R2 stays at or below launch_throttle_max, to avoid wheelspin at low speed
+Without a reliable speed estimate (v_est=None) it falls back to "fixed throttle + brake on danger".
 """
 
 from __future__ import annotations
@@ -17,27 +17,27 @@ from dataclasses import dataclass
 class LongitudinalConfig:
     v_cruise: float = 13.9  # m/s（50 km/h）
     v_max: float = 30.0
-    a_lat_max: float = 2.5  # 彎道限速用的側向加速度上限
+    a_lat_max: float = 2.5  # lateral acceleration cap used for curve speed limits
     accel_max: float = 1.5  # m/s²
     decel_comfort: float = 2.5
     decel_max: float = 7.0
-    t_follow: float = 1.45  # 跟車時距 s
-    d_stop: float = 6.0  # 停車距離 m
-    ttc_brake_s: float = 3.0  # 開始煞車的 TTC
+    t_follow: float = 1.45  # following time gap, s
+    d_stop: float = 6.0  # stopping distance, m
+    ttc_brake_s: float = 3.0  # TTC at which braking starts
     ttc_emergency_s: float = 1.3
-    kp: float = 0.6  # 加速度命令 per (m/s) 速度誤差
+    kp: float = 0.6  # acceleration command per (m/s) of speed error
     ki: float = 0.08
     i_limit: float = 1.0
-    throttle_per_accel: float = 0.22  # 前饋：每 m/s² 需要的 R2（sysid 後覆寫）
-    throttle_hold: float = 0.12  # 維持定速所需的基礎油門（克服阻力，sysid 後覆寫）
-    brake_per_decel: float = 0.12  # 每 m/s² 需要的 L2
+    throttle_per_accel: float = 0.22  # feedforward: R2 needed per m/s² (overridden after sysid)
+    throttle_hold: float = 0.12  # base throttle to hold a steady speed (overcomes drag; overridden after sysid)
+    brake_per_decel: float = 0.12  # L2 needed per m/s²
     throttle_max: float = 0.8
     brake_max: float = 1.0
     launch_throttle_max: float = 0.4
     launch_time_s: float = 1.0
     switch_hold_s: float = 0.1
     stop_speed: float = 0.5
-    blind_throttle: float = 0.25  # 沒有車速估計時的固定油門
+    blind_throttle: float = 0.25  # fixed throttle when there is no speed estimate
 
 
 @dataclass
@@ -55,11 +55,11 @@ class LongitudinalController:
 
     def reset(self) -> None:
         self.i_term = 0.0
-        self.pedal = "none"  # 目前踩著的踏板："throttle" | "brake" | "none"
-        self.last_pedal = "none"  # 最後一次踩過的踏板
-        self.release_t = -1e9  # 最後一次放開踏板的時間
+        self.pedal = "none"  # pedal currently pressed: "throttle" | "brake" | "none"
+        self.last_pedal = "none"  # last pedal pressed
+        self.release_t = -1e9  # time the pedal was last released
         self.t = 0.0
-        self.stopped = True  # 假設從靜止起步
+        self.stopped = True  # assume we start from standstill
         self.launch_t0: float | None = None
         self.debug = LongitudinalDebug()
 
@@ -73,7 +73,7 @@ class LongitudinalController:
         perception_limit: float | None = None,
         stop_request: bool = False,
     ) -> tuple[float, str]:
-        """取各限制的最小值。回傳（目標車速, 限制來源）。"""
+        """Take the minimum over all limits. Returns (target speed, limiting source)."""
         c = self.cfg
         v_t, why = min(c.v_cruise, c.v_max), "cruise"
         if perception_limit is not None and perception_limit < v_t:
@@ -83,7 +83,7 @@ class LongitudinalController:
             if v_curve < v_t:
                 v_t, why = v_curve, "curve"
         if lead_dist_m is not None and v_est is not None:
-            # 期望距離 = d_stop + t_follow·v；距離不足就降速
+            # desired gap = d_stop + t_follow·v; slow down if the gap is short
             gap = lead_dist_m - c.d_stop
             v_gap = max(0.0, gap / c.t_follow)
             if v_gap < v_t:
@@ -105,7 +105,7 @@ class LongitudinalController:
         emergency: bool = False,
         hold_brake: float | None = None,
     ) -> tuple[float, float]:
-        """回傳（throttle, brake），兩者 ∈ [0, 1] 且互斥。"""
+        """Returns (throttle, brake), both in [0, 1] and mutually exclusive."""
         c = self.cfg
         self.t += dt
         d = self.debug
@@ -115,17 +115,17 @@ class LongitudinalController:
             if v_est is not None and v_est < c.stop_speed:
                 return self._out(0.0, 0.0, "estop_stopped")
             return self._out(0.0, c.brake_max, "emergency")
-        if hold_brake is not None:  # 軟性解除：固定減速度煞停
+        if hold_brake is not None:  # soft disengage: brake to a stop at a fixed deceleration
             self.i_term = 0.0
             if v_est is not None and v_est < c.stop_speed:
                 return self._out(0.0, 0.0, "soft_stopped")
             return self._out(0.0, min(c.brake_max, hold_brake * c.brake_per_decel), "soft_brake")
         if v_est is None:
-            # 沒有車速：固定小油門；目標為 0 時輕煞
+            # no speed: small fixed throttle; light brake when the target is 0
             if v_target < 0.5:
                 return self._out(0.0, 0.3, "blind_stop")
             return self._out(min(c.blind_throttle, c.throttle_max), 0.0, "blind")
-        # 靜止狀態機：防止 L2 變倒車
+        # standstill state machine: keeps L2 from becoming reverse
         if v_est < c.stop_speed and v_target < 1.0:
             self.stopped = True
             self.i_term = 0.0
@@ -138,7 +138,7 @@ class LongitudinalController:
         a_cmd = c.kp * err + self.i_term
         a_cmd = max(-c.decel_max, min(c.accel_max, a_cmd))
         d.a_cmd = a_cmd
-        if a_cmd >= -0.3:  # 小幅減速靠收油門
+        if a_cmd >= -0.3:  # small decelerations come from lifting off the throttle
             thr = c.throttle_hold * min(1.0, v_target / 10.0) + c.throttle_per_accel * max(0.0, a_cmd)
             if a_cmd < 0:
                 thr = max(0.0, thr + c.throttle_per_accel * a_cmd * 2.0)
@@ -150,11 +150,11 @@ class LongitudinalController:
         return self._out(0.0, brk, "brake")
 
     def _out(self, thr: float, brk: float, state: str) -> tuple[float, float]:
-        """扳機互斥＋「換踏板」時的停留（同一個踏板放開再踩不需停留）。"""
+        """Trigger mutual exclusion + hold when switching pedals (releasing and re-pressing the same pedal needs no hold)."""
         c = self.cfg
         want = "throttle" if thr > 0.0 else ("brake" if brk > 0.0 else "none")
         if want != "none" and self.last_pedal not in ("none", want):
-            if self.pedal != "none":  # 正踩著另一個踏板 → 先放開
+            if self.pedal != "none":  # another pedal is pressed -> release it first
                 self.pedal = "none"
                 self.release_t = self.t
             if self.t - self.release_t < c.switch_hold_s:

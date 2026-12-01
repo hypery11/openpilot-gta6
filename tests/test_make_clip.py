@@ -1,4 +1,4 @@
-"""tools/make_clip.py 的片段挑選與 opbridge/hud.draw 的幾何（不需要錄影檔或遊戲畫面）。"""
+"""Clip selection in tools/make_clip.py and the geometry of opbridge/hud.draw (no recording or game footage needed)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _rec(active: np.ndarray, v: float = 12.0) -> make_clip.Recording:
 
 def test_find_segments_only_returns_fully_engaged_windows():
     act = np.zeros(1200, bool)
-    act[300:700] = True  # 20 s 接合
+    act[300:700] = True  # 20 s engaged
     segs = make_clip.find_segments(_rec(act), dur=15.0)
     assert segs, "a 20 s engaged stretch holds a 15 s window"
     for s in segs:
@@ -35,12 +35,12 @@ def test_find_segments_only_returns_fully_engaged_windows():
 
 def test_find_segments_skips_recovery_and_short_runs():
     act = np.zeros(1200, bool)
-    act[100:350] = True  # 12.5 s：不夠 15 s
+    act[100:350] = True  # 12.5 s: short of 15 s
     rec = _rec(act)
     assert make_clip.find_segments(rec, dur=15.0) == []
     act2 = np.ones(1200, bool)
     rec2 = _rec(act2)
-    for f in range(200, 1100, 250):  # 每 12.5 s 一次脫困：沒有完整的 15 s 窗
+    for f in range(200, 1100, 250):  # a recovery every 12.5 s: no complete 15 s window
         rec2.tel[f]["rec"] = "reverse"
     assert make_clip.find_segments(rec2, dur=15.0) == []
 
@@ -62,24 +62,24 @@ def _yellow_x(img: np.ndarray) -> float:
 
 
 def test_lead_marker_side_follows_openpilot_yrel_left_positive():
-    # radard 的 yRel 左正（= −模型 y）：yRel > 0 的前車要畫在畫面左半邊
+    # radard's yRel is left-positive (= −model y): a lead with yRel > 0 must be drawn on the left half of the image
     for y_rel, left in ((3.0, True), (-3.0, False)):
         img = np.zeros((720, 1280, 3), np.uint8)
         hud.draw(img, {**GEO, "state": "engaged", "lead": [30.0, y_rel]}, debug=False)
-        x = _yellow_x(img[100:])  # 上方狀態列的 "lead 30 m" 不是黃色，但跳過以免誤抓
+        x = _yellow_x(img[100:])  # the "lead 30 m" in the top status bar isn't yellow, but skip it to avoid a false hit
         assert (x < 640) == left, (y_rel, x)
 
 
 def test_path_is_drawn_on_the_road_not_at_camera_height():
-    # modelV2.position 的 z ≈ 0（相機高度）；畫的時候要加相機離地高度，路徑才會在地平線下方的路面上
+    # modelV2.position has z ≈ 0 (camera height); drawing must add the camera's height above ground so the path lands on the road below the horizon
     img = np.zeros((720, 1280, 3), np.uint8)
     xs = np.linspace(0, 40, 17)
     pkt = {**GEO, "state": "engaged", "path": [xs.tolist(), [0.0] * 17, [0.0] * 17]}
     hud.draw(img, pkt, debug=False)
     g = (img[..., 1] > 30) & (img[..., 0] < img[..., 1])
     rows = np.nonzero(g[120:].any(axis=1))[0] + 120
-    x0 = xs[xs > GEO["r2c"]][0]  # 第一個畫出來的點（車頭前方）
+    x0 = xs[xs > GEO["r2c"]][0]  # first drawn point (ahead of the car)
     road = hud.project(np.array([[x0, 0.0, GEO["vcam"]["h"]]]), pkt, 1280, 720)[0][1]
     floating = hud.project(np.array([[x0, 0.0, 0.0]]), pkt, 1280, 720)[0][1]
     assert abs(rows.max() - road) <= 3, (rows.max(), road)
-    assert road - floating > 40  # 兩者差很多：沒加高度的話會浮在半空
+    assert road - floating > 40  # the two differ a lot: without the height it would float in mid-air

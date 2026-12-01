@@ -1,5 +1,5 @@
-# opgta6.sim --camera hood（引擎蓋鏡頭：車頭、離地 1.2 m、俯角 0、HFOV 60）給 opbridge 用的覆寫
-# 用法：opbridge/run.sh --config configs/default.toml --config configs/sim_hood.toml ...
+# opbridge overrides for opgta6.sim --camera hood (hood camera: at the front, 1.2 m above ground, pitch 0, HFOV 60)
+# Usage: opbridge/run.sh --config configs/default.toml --config configs/sim_hood.toml ...
 [perception]
 cam_hfov_deg = 60.0
 cam_height_m = 1.2

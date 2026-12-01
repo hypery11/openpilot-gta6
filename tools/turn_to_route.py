@@ -1,8 +1,8 @@
-"""原地附近掉頭／轉向，直到小地圖導航路線指向正前方（用於車頭朝錯方向、目的地在背後時）。
+"""Turn around / turn near the current spot until the minimap navigation route points straight ahead (for when the car faces the wrong way and the destination is behind).
 
   uv run python tools/turn_to_route.py --dir right
-以低速前進＋滿舵轉向，每張畫面量路線方向（tools/align_camera.route_angle_deg）；
-路線方向進到 ±tol 度內就回正並輕踩煞車。接在 Mac 上的手把一動就中止。
+Drives forward slowly at full steering lock and measures the route direction in every frame (tools/align_camera.route_angle_deg);
+once the route direction is within ±tol degrees it straightens the wheel and brakes lightly. Any input on a controller connected to the Mac aborts.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def main() -> None:
     args = ap.parse_args()
     cfg = MinimapConfig.load(ROOT / args.minimap)
     rd = FrameRingReader()
-    assert rd.open(wait_s=3.0), "沒有影格"
+    assert rd.open(wait_s=3.0), "no frames"
     tx = CommandSender(claim="turn_to_route")
     tr = TelemetryReceiver(takeover=True).start()
     steer = 1.0 if args.dir == "right" else -1.0
@@ -44,7 +44,7 @@ def main() -> None:
     while time.monotonic() - t0 < args.timeout:
         tel, _ = tr.latest()
         if tel is not None and tel.override:
-            print("人類接管 → 中止")
+            print("human takeover → abort")
             break
         f = rd.wait(0.03)
         if f is not None:
@@ -54,13 +54,13 @@ def main() -> None:
             else:
                 good = 0
         if good >= 3:
-            print(f"路線轉到正前方（{angle:+.1f}°）→ 回正、煞車")
+            print(f"route now points straight ahead ({angle:+.1f}°) → straighten, brake")
             break
         tx.send(Pad(lx=stick_from_float(steer), r2=trigger_from_float(args.throttle)), CMD_AUTOPILOT)
         if time.monotonic() - last_print > 0.5:
             last_print = time.monotonic()
-            print(f"{time.monotonic() - t0:4.1f}s 路線方向 {angle if angle is None else round(angle, 1)}")
-    for _ in range(int(0.6 * 60)):  # 回正＋輕煞
+            print(f"{time.monotonic() - t0:4.1f}s route direction {angle if angle is None else round(angle, 1)}")
+    for _ in range(int(0.6 * 60)):  # straighten + light brake
         tx.send(Pad(l2=trigger_from_float(0.35)), CMD_AUTOPILOT)
         time.sleep(1 / 60)
     for _ in range(10):

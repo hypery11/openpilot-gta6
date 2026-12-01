@@ -1,6 +1,6 @@
-"""卡住脫困的輸入：障礙物在哪一邊、往後看時的後方 AEB。
+"""Stuck recovery inputs: which side the obstacle is on, rear AEB while looking back.
 
-從 opbridge/run.py 拆出來的 GTA6Bridge 的一部分：self 是 GTA6Bridge，狀態都在 GTA6Bridge.__init__ 建立。
+Part of GTA6Bridge split out of opbridge/run.py: self is the GTA6Bridge; all state is created in GTA6Bridge.__init__.
 """
 
 from __future__ import annotations
@@ -10,16 +10,19 @@ import math
 
 class StuckMixin:
     def _stuck_side(self, now: float) -> float | None:
-        """卡住脫困往哪邊繞（StuckRecovery 的 side_hint）：最近在車前近處看過的障礙物的另一邊。"""
+        """Which way stuck recovery steers around (StuckRecovery
+        side_hint): opposite the obstacle recently seen close ahead."""
         return self.aeb.stuck_side(now) if self.aeb is not None else None
 
     def _rear_obs(self) -> tuple[float, float] | None:
-        """後方 AEB 的輸入：脫困時煞停階段起就按住 R3（鏡頭往後看），這時 YOLO 執行緒算出的「路徑上最近的障礙物」
-        就是倒車路徑上的車、人（偵測時間, 距車尾 m；沒有 = inf）。StuckRecovery 只採用按 R3 之後的偵測。"""
+        """Rear AEB input: recovery holds R3 (camera looks back) from the braking phase on, so the "nearest obstacle on
+        the path" computed by the YOLO thread is then a car or person on the reversing path (detection time, distance
+        from the rear in m; none = inf). StuckRecovery only uses detections after R3 was pressed."""
         if self.aeb is None or not self.recovery.active:
             return None
         o = self.aeb.obs
-        # 鏡頭真的轉到車後了沒：小地圖箭頭（車頭相對鏡頭）超過 120°。實測按下 R3 後 0.7–0.85 s 才轉過去
+        # Has the camera actually turned behind the car: minimap arrow (car heading relative to camera) above 120°.
+        # Measured: it takes 0.7–0.85 s after pressing R3 to swing around
         a = self.arrow
         if a is not None and a[1] is not None and abs(a[1]) > 120.0:
             if self.look_back_t is None:

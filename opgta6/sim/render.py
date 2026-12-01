@@ -1,8 +1,8 @@
-"""CPU 渲染器（numpy + OpenCV）：天空、遠山、草地、人行道、路面、標線、NPC、自車、HUD 小地圖。
+"""CPU renderer (numpy + OpenCV): sky, distant hills, grass, sidewalks, road, markings, NPCs, ego car, HUD minimap.
 
-地面上的東西都是把世界座標的 3D 多邊形（帶狀路面、標線）投影到影像；先以近平面與左右防護
-平面裁切（Sutherland–Hodgman），再用 cv2.fillPoly 一次畫完（偶奇填色）。地面紋理用地面單應性
-矩陣把一張可平鋪的雜訊貼圖 warp 到畫面，再以乘法調變亮度（給光流測速用）。
+Everything on the ground is a world-space 3D polygon (road bands, markings) projected into the image; it is first clipped
+against the near plane and the left/right guard planes (Sutherland-Hodgman), then drawn in one cv2.fillPoly call (even-odd fill).
+The ground texture warps a tileable noise map onto the picture with the ground homography, then modulates brightness multiplicatively (for optical-flow speed measurement).
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from .vehicle import VehicleParams
 
 @dataclass
 class CarView:
-    """要畫的一台車（車身中心、航向、尺寸、顏色 BGR）。"""
+    """One car to draw (body center, heading, size, BGR color)."""
 
     x: float
     y: float
@@ -31,41 +31,41 @@ class CarView:
     height: float = 1.45
     color: tuple[int, int, int] = (170, 170, 165)
     braking: bool = False
-    block: bool = False  # 靜止障礙物（水泥墩）：一個實心方塊，沒有車窗、輪胎、車燈
+    block: bool = False  # static obstacle (concrete block): one solid box, no windows, tires or lights
 
 
 @dataclass
 class RenderView:
-    """一張影格所需的世界狀態快照。"""
+    """Snapshot of the world state needed for one frame."""
 
     car: CarView
-    cam_yaw: float  # 追尾鏡頭（已含延遲）的偏航；引擎蓋鏡頭忽略
-    look: float = 0.0  # 右搖桿看旁邊的偏移（rad，左正）
-    s_car: float = 0.0  # 自車沿賽道位置（小地圖路線起點）
-    map_heading: float | None = None  # 小地圖朝上方向（None = 車頭）
+    cam_yaw: float  # chase camera yaw (lag included); ignored for the hood camera
+    look: float = 0.0  # look-aside offset from the right stick (rad, left positive)
+    s_car: float = 0.0  # ego position along the course (start of the minimap route)
+    map_heading: float | None = None  # minimap up direction (None = car heading)
     npcs: list[CarView] = field(default_factory=list)
 
 
 @dataclass
 class RenderParams:
-    draw_dist: float = 450.0  # 地面多邊形繪製半徑（m）
-    mark_dist: float = 300.0  # 虛線繪製半徑
-    sample_ds: float = 2.0  # 路面取樣間距
-    near: float = 0.5  # 近平面（m）
-    guard_deg: float = 78.0  # 左右防護平面（避免像素座標過大）
+    draw_dist: float = 450.0  # ground polygon draw radius (m)
+    mark_dist: float = 300.0  # dashed-line draw radius
+    sample_ds: float = 2.0  # road sample spacing
+    near: float = 0.5  # near plane (m)
+    guard_deg: float = 78.0  # left/right guard planes (keep pixel coordinates from growing too large)
     antialias: bool = True
     texture: bool = True
-    texel_m: float = 0.03  # 紋理每 texel 公尺數
+    texel_m: float = 0.03  # meters per texture texel
     texture_size: int = 1024
-    texture_amp: float = 0.16  # 亮度調變幅度
-    texture_max_dist: float = 90.0  # 超過此距離紋理淡出（避免疊紋）
-    fog_dist: float = 650.0  # 霧氣距離常數
+    texture_amp: float = 0.16  # brightness modulation amplitude
+    texture_max_dist: float = 90.0  # texture fades out beyond this distance (avoids moire)
+    fog_dist: float = 650.0  # fog distance constant
     fog_max: float = 0.85
     hills: bool = True
-    scenery: bool = True  # 路邊景物：市區路燈、郊區反光柱與樹
+    scenery: bool = True  # roadside scenery: street lights in town, reflector posts and trees outside
     scenery_dist: float = 260.0
-    scenery_seed: int = 20261119  # 景物位置固定（與 --seed 無關），樣本才可重現
-    # 顏色（BGR）
+    scenery_seed: int = 20261119  # fixed scenery positions (independent of --seed) so samples are reproducible
+    # Colors (BGR)
     sky_top: tuple[int, int, int] = (196, 140, 82)
     haze: tuple[int, int, int] = (222, 214, 203)
     grass: tuple[int, int, int] = (74, 128, 98)
@@ -75,7 +75,7 @@ class RenderParams:
     white: tuple[int, int, int] = (226, 228, 228)
     yellow: tuple[int, int, int] = (40, 184, 226)
     player_color: tuple[int, int, int] = (38, 36, 168)
-    urban_max_radius: float = 60.0  # 半徑 ≤ 此值的彎與其相鄰直線視為市區（有人行道）
+    urban_max_radius: float = 60.0  # curves with radius <= this and their adjacent straights count as urban (with sidewalks)
 
 
 def _mix(a, b, t):
@@ -83,7 +83,7 @@ def _mix(a, b, t):
 
 
 class Renderer:
-    """產生 BGR 影格。render() 回傳內部緩衝區（下一次 render 會覆寫，需要保留請複製）。"""
+    """Produces BGR frames. render() returns an internal buffer (overwritten by the next render; copy it to keep it)."""
 
     def __init__(
         self,
@@ -97,7 +97,7 @@ class Renderer:
         seed: int = 0,
     ) -> None:
         if width % 2 or height % 2:
-            raise ValueError("寬高必須為偶數（NV12）")
+            raise ValueError("width and height must be even (NV12)")
         self.course = course
         self.W, self.H = width, height
         self.p = params or RenderParams()
@@ -114,21 +114,21 @@ class Renderer:
         cs = course.samples(self.p.sample_ds)
         self.cs = cs
         self.cnx, self.cny = cs.nx, cs.ny
-        # 市區路段（有人行道）
+        # Urban sections (with sidewalks)
         urban_seg = []
         segs = course.segments
         for i, seg in enumerate(segs):
             tight = seg.is_arc and 1.0 / abs(seg.curvature) <= self.p.urban_max_radius
             urban_seg.append(tight)
         urban_seg2 = list(urban_seg)
-        for i, seg in enumerate(segs):  # 相鄰的短直線（≤ 220 m）也算市區
+        for i, seg in enumerate(segs):  # short adjacent straights (<= 220 m) also count as urban
             if not seg.is_arc and seg.length <= 220.0 and (urban_seg[i - 1] or urban_seg[(i + 1) % len(segs)]):
                 urban_seg2[i] = True
         seg_idx = np.searchsorted(np.array([s.s0 for s in segs]), cs.s, side="right") - 1
         self.urban = np.array(urban_seg2)[seg_idx]
 
         w2 = lay.line_width / 2
-        # 帶狀圖層：(d_low, d_high, 顏色, 只在市區)
+        # Band layers: (d_low, d_high, color, urban only)
         self.base_layers = [
             (-lay.sidewalk_outer, lay.sidewalk_outer, self.p.sidewalk, True),
             (-lay.paved_half_width - 0.25, lay.paved_half_width + 0.25, self.p.curb, True),
@@ -136,7 +136,7 @@ class Renderer:
         ]
         self.line_layers = [(d - w2, d + w2, self.p.white) for d in lay.solid_white_offsets()]
         self.line_layers += [(d - w2, d + w2, self.p.yellow) for d in lay.yellow_offsets()]
-        # 白虛線：預先算好世界座標四邊形
+        # White dashes: precompute world-space quads
         qx, qy = [], []
         period = lay.dash_len + lay.dash_gap
         nd = int(course.length // period)
@@ -158,13 +158,13 @@ class Renderer:
         self._hill_phase = rng.uniform(0, 2 * math.pi, size=(2, 6))
         self._build_scenery()
 
-    # ------------------------------------------------------------------ 預先計算
+    # ------------------------------------------------------------------ precomputation
     def _build_background(self) -> None:
         H, W = self.H, self.W
         hv = self.cam.horizon_v
         bg = np.empty((H, W, 3), np.uint8)
         rows = np.arange(H, dtype=np.float64)
-        t = np.clip((hv - rows) / max(hv + 0.35 * H, 1.0), 0.0, 1.0) ** 0.6  # 0 = 地平線、1 = 天頂
+        t = np.clip((hv - rows) / max(hv + 0.35 * H, 1.0), 0.0, 1.0) ** 0.6  # 0 = horizon, 1 = zenith
         top, haze = np.array(self.p.sky_top, float), np.array(self.p.haze, float)
         sky = haze[None, :] * (1 - t[:, None]) + top[None, :] * t[:, None]
         bg[:] = sky[:, None, :].astype(np.uint8)
@@ -174,7 +174,7 @@ class Renderer:
         self.ground_v0 = max(0, g0)
 
     def _build_fog(self) -> None:
-        """地平線附近幾十列：依地面距離往霧色混合（乘法 + 加法，各一張預算好的影像）。"""
+        """A few dozen rows near the horizon: blend toward fog color by ground distance (multiply + add, one precomputed image each)."""
         cam = self.cam
         v0 = self.ground_v0
         v1 = int(min(self.H, math.ceil(cam.row_for_distance(40.0)) + 1))
@@ -198,12 +198,12 @@ class Renderer:
             return
         n = p.texture_size
         acc = np.zeros((n, n), np.float32)
-        # 多層次雜訊（環狀補邊後模糊 → 可無縫平鋪；warp 時用 BORDER_WRAP 無限延伸）
+        # Multi-octave noise (wrap-padded then blurred -> tiles seamlessly; BORDER_WRAP in the warp extends it infinitely)
         for sigma, amp in ((1.0, 0.35), (3.0, 0.5), (9.0, 0.8), (27.0, 0.9)):
             z = rng.standard_normal((n, n)).astype(np.float32)
             k = int(sigma * 6) | 1
             pad = k // 2 + 1
-            zp = np.pad(z, pad, mode="wrap")  # 環狀補邊 → 模糊後仍可無縫平鋪
+            zp = np.pad(z, pad, mode="wrap")  # wrap padding -> still tiles seamlessly after blurring
             z = cv2.GaussianBlur(zp, (k, k), sigma)[pad:-pad, pad:-pad]
             z /= z.std() + 1e-6
             acc += amp * z
@@ -217,7 +217,7 @@ class Renderer:
         self.tex_buf = np.empty((rows, self.W), np.uint8)
         self.tex_mod = np.empty((rows, self.W), np.uint8)
         self.tex_mod3 = np.empty((rows, self.W, 3), np.uint8)
-        # 淡出：距離 > 0.5·max 起線性降到 0（只影響前幾十列）
+        # Fade out: linear down to 0 from distance > 0.5*max (affects only the first few dozen rows)
         dist = cam.row_ground_distance(np.arange(v0, self.H) + 0.5)
         fade = np.clip((p.texture_max_dist - dist) / (0.5 * p.texture_max_dist), 0.0, 1.0)
         nf = int(np.argmax(fade >= 0.999)) if (fade >= 0.999).any() else rows
@@ -226,7 +226,7 @@ class Renderer:
             self.tex_fade_w = np.repeat(fade[:nf, None], self.W, axis=1).astype(np.float32)
 
     def _build_scenery(self) -> None:
-        """路邊景物（世界座標，固定亂數）：市區每 30 m 一支路燈；郊區每 25 m 反光柱，外側隨機的樹。"""
+        """Roadside scenery (world coordinates, fixed random): a street light every 30 m in town; reflector posts every 25 m outside, with random trees further out."""
         self.sc_kind = np.zeros(0, np.int8)
         if not self.p.scenery:
             return
@@ -248,7 +248,7 @@ class Renderer:
             hs.append(h)
             rs.append(r)
             cols.append(col)
-            side = 1.0 if d > 0 else -1.0  # 路燈燈臂朝道路中心
+            side = 1.0 if d > 0 else -1.0  # street light arm points toward the road center
             ox.append(-side * -math.sin(psi))
             oy.append(-side * math.cos(psi))
 
@@ -268,7 +268,7 @@ class Renderer:
                     g = float(rng.uniform(0.75, 1.15))
                     add(2, s, d, float(rng.uniform(2.0, 3.5)), float(rng.uniform(1.6, 3.4)), (int(46 * g), int(98 * g), int(58 * g)))
                 s += float(rng.exponential(22.0)) + 4.0
-        # 樹不能長在路上：離所有路段中心線都要 > 柏油半寬 + 樹冠
+        # Trees can't grow on the road: must be > asphalt half-width + canopy from every segment's center line
         kind_a = np.array(kind, np.int8)
         xs_a, ys_a = np.array(xs), np.array(ys)
         keep = np.ones(len(kind_a), bool)
@@ -284,7 +284,7 @@ class Renderer:
         self.sc_col = [c for c, k in zip(cols, keep) if k]
         self.sc_ox, self.sc_oy = np.array(ox)[keep], np.array(oy)[keep]
 
-    # ------------------------------------------------------------------ 相機
+    # ------------------------------------------------------------------ camera
     def camera_pose_for(self, view: RenderView) -> tuple[float, float, float]:
         c = view.car
         if self.spec.mode == "chase":
@@ -293,7 +293,7 @@ class Renderer:
         yaw = c.psi + view.look
         return c.x + self.spec.forward * math.cos(c.psi), c.y + self.spec.forward * math.sin(c.psi), yaw
 
-    # ------------------------------------------------------------------ 主流程
+    # ------------------------------------------------------------------ main flow
     def render(self, view: RenderView) -> np.ndarray:
         cam = self.cam
         cam.set_pose(*self.camera_pose_for(view))
@@ -302,7 +302,7 @@ class Renderer:
         if self.p.hills:
             self._draw_hills(img)
         self._draw_ground(img)
-        if self.fog_rows is not None:  # 地面霧氣（依列＝依地面距離）；物體各自依距離調色
+        if self.fog_rows is not None:  # ground fog (per row = per ground distance); objects are tinted by their own distance
             v0, v1 = self.fog_rows
             roi = img[v0:v1]
             cv2.multiply(roi, self.fog_mul, dst=roi, scale=1.0 / 255.0)
@@ -315,12 +315,12 @@ class Renderer:
         self.minimap.render(img, view.car.x, view.car.y, heading, view.s_car, arrow_yaw=view.car.psi)
         return img
 
-    # ------------------------------------------------------------------ 遠山（無限遠，只隨偏航移動）
+    # ------------------------------------------------------------------ distant hills (at infinity, move only with yaw)
     def _draw_hills(self, img: np.ndarray) -> None:
         cam = self.cam
         n = 96
         half = math.atan((self.W / 2 + 40) / cam.f)
-        alpha = np.linspace(-half, half, n)  # 相對光軸的水平角（右正）
+        alpha = np.linspace(-half, half, n)  # horizontal angle relative to the optical axis (right positive)
         az = cam.yaw - alpha
         layers = (
             (np.radians(1.6), np.radians([0.9, 0.6, 0.35, 0.2, 0.12, 0.06]), (3, 5, 9, 17, 31, 57), 0.30, (150, 140, 128)),
@@ -344,7 +344,7 @@ class Renderer:
             color = _mix(self.p.haze, col, mix)
             cv2.fillPoly(img, [np.round(pts * SUBPIX_SCALE).astype(np.int32)], color, self.lt, SUBPIX)
 
-    # ------------------------------------------------------------------ 地面
+    # ------------------------------------------------------------------ ground
     def _visible_runs(self) -> list[np.ndarray]:
         cam, cs, R = self.cam, self.cs, self.p.draw_dist
         dx = cs.x - cam.px
@@ -356,7 +356,7 @@ class Renderer:
         for idx in _runs(m):
             if len(idx) < 2:
                 continue
-            ext = np.concatenate([[idx[0] - 1], idx, [idx[-1] + 1]]) % n  # 頭尾各多一點避免缺口
+            ext = np.concatenate([[idx[0] - 1], idx, [idx[-1] + 1]]) % n  # one extra point at each end to avoid gaps
             runs.append(ext)
         return runs
 
@@ -437,21 +437,21 @@ class Renderer:
         cv2.fillPoly(img, q, self.p.white, self.lt, SUBPIX)
 
     def _apply_texture(self, img: np.ndarray) -> None:
-        """地面紋理：warp 可平鋪的雜訊貼圖，乘法調變 tex_v0 以下的所有列。"""
+        """Ground texture: warp the tileable noise map and multiply all rows below tex_v0 by it."""
         cam, p = self.cam, self.p
         G = cam.ground_homography()
-        Hinv = np.linalg.inv(G)  # 像素 → 地面
+        Hinv = np.linalg.inv(G)  # pixels -> ground
         period = p.texel_m * p.texture_size
         ox = math.floor(cam.px / period) * period
         oy = math.floor(cam.py / period) * period
         T = np.array([[1.0 / p.texel_m, 0, -ox / p.texel_m], [0, 1.0 / p.texel_m, -oy / p.texel_m], [0, 0, 1.0]])
-        S = np.array([[1.0, 0, 0], [0, 1.0, self.tex_v0], [0, 0, 1.0]])  # ROI 列偏移
+        S = np.array([[1.0, 0, 0], [0, 1.0, self.tex_v0], [0, 0, 1.0]])  # ROI row offset
         M = T @ Hinv @ S
         cv2.warpPerspective(
             self.tex, M, (self.W, self.H - self.tex_v0), dst=self.tex_buf,
             flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_WRAP,
         )
-        # m = 128 + amp·(tex − 128)，乘到影像上（scale 1/128）
+        # m = 128 + amp*(tex - 128), multiplied onto the image (scale 1/128)
         a = p.texture_amp
         cv2.addWeighted(self.tex_buf, a, self.tex_buf, 0.0, 128.0 * (1.0 - a), dst=self.tex_mod)
         nf = self.tex_fade_rows
@@ -462,7 +462,7 @@ class Renderer:
         roi = img[self.tex_v0 :]
         cv2.multiply(roi, self.tex_mod3, dst=roi, scale=1.0 / 128.0)
 
-    # ------------------------------------------------------------------ 車輛
+    # ------------------------------------------------------------------ vehicles
     def _fog_alpha(self, dist: float) -> float:
         return self.p.fog_max * (1.0 - math.exp(-dist / self.p.fog_dist))
 
@@ -473,10 +473,10 @@ class Renderer:
         return (int(col[0] + (hz[0] - col[0]) * a), int(col[1] + (hz[1] - col[1]) * a), int(col[2] + (hz[2] - col[2]) * a))
 
     def _draw_objects(self, img: np.ndarray, cars: list[CarView]) -> None:
-        """NPC 車與路邊景物一起由遠到近畫（畫家演算法）。景物幾何整批向量化計算，逐個只呼叫 cv2。"""
+        """NPC cars and roadside scenery drawn together far to near (painter's algorithm). Scenery geometry is vectorized in bulk; only the cv2 calls are per item."""
         cam = self.cam
         g = math.tan(math.radians(self.p.guard_deg))
-        items = []  # (距離², 種類, 資料)
+        items = []  # (distance^2, kind, data)
         R2 = self.p.draw_dist**2
         for c in cars:
             dx, dy = c.x - cam.px, c.y - cam.py
@@ -515,7 +515,7 @@ class Renderer:
                 cv2.fillConvexPoly(img, sc["refl"][j], self._tint((40, 40, 200), a), lt, SUBPIX)
 
     def _scenery_batch(self) -> dict | None:
-        """把相機前方的景物一次投影完：看板四角 (K,4,2)、樹冠圓心與半徑、燈臂、反光片。"""
+        """Project all scenery in front of the camera at once: billboard corners (K,4,2), canopy centers and radii, lamp arms, reflectors."""
         cam, p = self.cam, self.p
         dx = self.sc_x - cam.px
         dy = self.sc_y - cam.py
@@ -528,14 +528,14 @@ class Renderer:
             return None
         kind = self.sc_kind[idx]
         x, y, h, r = self.sc_x[idx], self.sc_y[idx], self.sc_h[idx], self.sc_r[idx]
-        rx, ry = cam.sin_y, -cam.cos_y  # 相機右方（地面）：看板永遠正對相機
+        rx, ry = cam.sin_y, -cam.cos_y  # camera right (on the ground): billboards always face the camera
         tree = kind == 2
 
         def board(cx, cy, w, z0, z1):
             hw = (0.5 * w)[:, None]
             sgn = np.array([-1.0, 1.0, 1.0, -1.0])[None, :]
             X, Y, Z = cam.to_cam(cx[:, None] + sgn * hw * rx, cy[:, None] + sgn * hw * ry, np.stack([z0, z0, z1, z1], axis=1))
-            Z = np.maximum(Z, p.near)  # 選取時已保證在前方；保險起見
+            Z = np.maximum(Z, p.near)  # selection already guarantees it is in front; just to be safe
             u = (cam.cx + cam.f * X / Z) * SUBPIX_SCALE
             v = (cam.cy + cam.f * Y / Z) * SUBPIX_SCALE
             return np.round(np.stack([u, v], axis=2)).astype(np.int32)
@@ -547,7 +547,7 @@ class Renderer:
         out["fog"] = (p.fog_max * (1.0 - np.exp(-dist / p.fog_dist))).tolist()
         out["col"] = [(40, 58, 74) if kind[j] == 2 else self.sc_col[i] for j, i in enumerate(idx)]
         out["col2"] = [self.sc_col[i] for i in idx]
-        # 樹冠：兩個圓（主體 + 亮面）
+        # Canopy: two circles (body + highlight)
         X, Y, Z = cam.to_cam(np.stack([x, x], 1), np.stack([y, y], 1), np.stack([h + 0.75 * r, h + 0.95 * r], 1))
         Z = np.maximum(Z, p.near)
         u, v = cam.cx + cam.f * X / Z, cam.cy + cam.f * Y / Z
@@ -563,7 +563,7 @@ class Renderer:
             1,
         ).astype(np.int64)
         out["crown"] = crown.tolist()
-        # 路燈燈臂（伸向路中 1.8 m）與燈頭；反光柱的反光片
+        # Street light arms (reaching 1.8 m toward the road) and lamp heads; reflectors on reflector posts
         ox, oy = self.sc_ox[idx], self.sc_oy[idx]
         ex, ey = x + 1.8 * ox, y + 1.8 * oy
         X, Y, Z = cam.to_cam(
@@ -576,16 +576,16 @@ class Renderer:
         return out
 
     def _draw_car(self, img: np.ndarray, c: CarView, color, shadow: bool = True, fog: float = 0.0) -> None:
-        """以幾個盒子組成的車：陰影、輪胎、下車身、車廂、車窗、尾燈／頭燈。
+        """A car built from a few boxes: shadow, tires, lower body, cabin, windows, tail lights / headlights.
 
-        先依相機在車身座標系的位置決定看得到哪些面（背面剔除；畫的順序 = 由下而上、由內而外），
-        再把整台車的所有面一次轉換、投影（向量化），最後逐面 fillConvexPoly。
+        First decide which faces are visible from the camera's position in the body frame (back-face culling; draw order = bottom up, inside out),
+        then transform and project all faces of the car at once (vectorized), and finally fillConvexPoly face by face.
         """
         cam = self.cam
         L, W, H = c.length, c.width, c.height
         cp, sp = math.cos(c.psi), math.sin(c.psi)
         dxc, dyc = cam.px - c.x, cam.py - c.y
-        cl_x = dxc * cp + dyc * sp  # 相機在車身座標系的位置
+        cl_x = dxc * cp + dyc * sp  # camera position in the body frame
         cl_y = -dxc * sp + dyc * cp
         cl_z = cam.h
         fx: list = []
@@ -623,30 +623,30 @@ class Renderer:
             return (int(26 * k), int(26 * k), int(28 * k))
 
         hl, hw = L / 2, W / 2
-        if shadow:  # 顏色 None = 半透明陰影
+        if shadow:  # color None = translucent shadow
             add((-hl - 0.25, hl + 0.25, hl + 0.25, -hl - 0.25), (hw + 0.15, hw + 0.15, -hw - 0.15, -hw - 0.15), (0.0,) * 4, None)
         wb = 0.5 * min(self.car_p.wheelbase, L * 0.6)
-        for ax in (() if c.block else (-wb, wb)):  # 輪胎（上半部會被車身蓋住）
+        for ax in (() if c.block else (-wb, wb)):  # tires (the upper half is hidden by the body)
             for side in (-1, 1):
                 ya, yb = sorted((side * (hw - 0.30), side * (hw - 0.02)))
                 box(ax - 0.34, ax + 0.34, ya, yb, 0.0, 0.62, tire)
         z0, z1 = 0.30, 0.55 * H + 0.15
         if c.block:
             box(-hl, hl, -hw, hw, 0.0, H, shade)
-            z1 = H  # 下面的車廂、車窗、車燈都不畫
+            z1 = H  # don't draw the cabin, windows or lights below
         else:
-            box(-hl, hl, -hw, hw, z0, z1, shade)  # 下車身
+            box(-hl, hl, -hw, hw, z0, z1, shade)  # lower body
         cx0, cx1 = -hl + 0.85, hl - 1.25
         cw = hw - 0.12
         if not c.block:
-            box(cx0, cx1, -cw, cw, z1, H, roof)  # 車廂
+            box(cx0, cx1, -cw, cw, z1, H, roof)  # cabin
             self._car_details(c, add, cl_x, cl_y, cx0, cx1, cw, z1, H, hl, hw)
         if not cols:
             return
-        LX, LY, LZ = np.array(fx), np.array(fy), np.array(fz)  # (K, 4) 車身座標
+        LX, LY, LZ = np.array(fx), np.array(fy), np.array(fz)  # (K, 4) body coordinates
         X, Y, Z = cam.to_cam(c.x + LX * cp - LY * sp, c.y + LX * sp + LY * cp, LZ)
         g = math.tan(math.radians(self.p.guard_deg))
-        if (Z > self.p.near).all() and (np.abs(X) <= g * Z).all():  # 常見情況：整台車都在前方，不用裁切
+        if (Z > self.p.near).all() and (np.abs(X) <= g * Z).all():  # common case: the whole car is in front, no clipping needed
             u = (cam.cx + cam.f * X / Z) * SUBPIX_SCALE
             v = (cam.cy + cam.f * Y / Z) * SUBPIX_SCALE
             q = np.round(np.stack([u, v], axis=2)).astype(np.int32)
@@ -665,24 +665,24 @@ class Renderer:
                 cv2.fillConvexPoly(img, pts, self._tint(cc, fog), self.lt, SUBPIX)
 
     def _car_details(self, c: CarView, add, cl_x, cl_y, cx0, cx1, cw, z1, H, hl, hw) -> None:
-        """車窗、尾燈、車牌、頭燈（靜止障礙物不畫）。"""
+        """Windows, tail lights, license plate, headlights (not drawn for static obstacles)."""
         glass = (70, 52, 40)
         gz = (z1 + 0.05, z1 + 0.05, H - 0.07, H - 0.07)
-        if cl_x < cx0:  # 後窗
+        if cl_x < cx0:  # rear window
             add((cx0,) * 4, (-cw + 0.12, cw - 0.12, cw - 0.12, -cw + 0.12), gz, glass)
-        if cl_x > cx1:  # 前擋
+        if cl_x > cx1:  # windshield
             add((cx1,) * 4, (cw - 0.12, -cw + 0.12, -cw + 0.12, cw - 0.12), gz, glass)
-        for side in (-1, 1):  # 側窗
+        for side in (-1, 1):  # side windows
             if side * cl_y > cw:
                 add((cx0 + 0.12, cx1 - 0.12, cx1 - 0.12, cx0 + 0.12), (side * cw,) * 4, (z1 + 0.06, z1 + 0.06, H - 0.08, H - 0.08), glass)
         zl = (z1 - 0.20, z1 - 0.20, z1 - 0.04, z1 - 0.04)
-        if cl_x < -hl:  # 尾燈（煞車時變亮）與車牌
+        if cl_x < -hl:  # tail lights (brighter when braking) and license plate
             lc = (40, 40, 255) if c.braking else (36, 32, 150)
             for side in (-1, 1):
                 ya, yb = side * (hw - 0.06), side * (hw - 0.42)
                 add((-hl,) * 4, (ya, yb, yb, ya), zl, lc)
             add((-hl,) * 4, (-0.26, 0.26, 0.26, -0.26), (0.42, 0.42, 0.58, 0.58), (215, 215, 210))
-        if cl_x > hl:  # 頭燈
+        if cl_x > hl:  # headlights
             for side in (-1, 1):
                 ya, yb = side * (hw - 0.08), side * (hw - 0.40)
                 add((hl,) * 4, (yb, ya, ya, yb), zl, (200, 236, 246))
@@ -702,7 +702,7 @@ class Renderer:
 
 
 def _true_slices(mask: np.ndarray) -> list[slice]:
-    """布林陣列（非循環）中連續 True 的 slice。"""
+    """Slices of consecutive True in a (non-circular) boolean array."""
     if not mask.any():
         return []
     m = np.concatenate([[False], mask, [False]]).astype(np.int8)

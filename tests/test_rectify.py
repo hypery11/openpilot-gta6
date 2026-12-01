@@ -1,5 +1,5 @@
-"""ScreenRectifier 的合成測試：隨機姿態下的角點精度、相似度、反投影、鎖定與鏡頭移動偵測、
-存讀檔、手動 4 點校正、標記轉向、亮度正規化、鏡頭畸變。"""
+"""Synthetic tests for ScreenRectifier: corner accuracy under random poses, similarity, back-projection, locking and camera-motion detection,
+save/load, manual 4-point calibration, marker rotation, brightness normalization, lens distortion."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ def blurred(img: np.ndarray, sigma: float = 1.5) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 精度與相似度
+# Accuracy and similarity
 # ---------------------------------------------------------------------------
 
 
@@ -80,7 +80,7 @@ def test_recovers_picture_corners_random_poses(layout: str, seed: int) -> None:
     assert f is not None
     assert (f.width, f.height, f.fmt, f.source) == (1280, 720, FMT_BGR24, "camera-rectified")
     assert f.data.shape == (720, 1280, 3) and f.data.dtype == np.uint8
-    assert f.t_capture_ns == 42 and f.seq == 7  # 保留原始擷取時間
+    assert f.t_capture_ns == 42 and f.seq == 7  # original capture time is kept
     assert ncc(f.data, game) > 0.93
     assert ncc(f.data, blurred(game)) > 0.98
 
@@ -97,21 +97,21 @@ def test_lock_after_stable_frames_median_and_similarity() -> None:
         detected.append(res.detected)
     assert states[:9] == [ACQUIRING] * 9 and states[9] == LOCKED and all(s == LOCKED for s in states[9:])
     assert rect.lock_count == 1
-    assert detected[9] is True  # 湊滿的那一張本身有偵測
-    assert detected[10:] == [False, False, False, False, True] * 3  # 鎖定後每 5 張驗證一次
+    assert detected[9] is True  # the frame that completes the set is itself detected
+    assert detected[10:] == [False, False, False, False, True] * 3  # after locking, verify once every 5 frames
     gt = ground_truth_corners(SCENE, G)
     err = np.linalg.norm(rect.corners_cam - gt, axis=1)
     assert err.max() < 1.5, err
     H_locked = rect.homography
     res = rect.process(cam_frame(noisy(4.0, rng)[0]))
-    assert np.array_equal(res.homography, H_locked)  # 鎖定後不再抖動
+    assert np.array_equal(res.homography, H_locked)  # no more jitter after locking
     assert res.reproj_err_px is not None and res.reproj_err_px < 0.5
     assert ncc(res.frame.data, GAME) > 0.95
     assert ncc(res.frame.data, blurred(GAME)) > 0.985
 
 
 def test_screen_points_map_to_true_camera_points() -> None:
-    """螢幕像素（= 遊戲像素）→ 鏡頭像素，跟合成真值比對；這就是疊圖要用的幾何。"""
+    """Screen pixels (= game pixels) -> camera pixels, compared with the synthetic ground truth; this is the geometry the overlay uses."""
     rng = np.random.default_rng(1)
     rect = ScreenRectifier(RectifierConfig(lock_frames=5))
     for _ in range(5):
@@ -127,7 +127,7 @@ def test_screen_points_map_to_true_camera_points() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 反投影
+# Back-projection
 # ---------------------------------------------------------------------------
 
 
@@ -152,13 +152,13 @@ def test_inverse_mapping_round_trip(with_distortion: bool) -> None:
     assert np.abs(back - s).max() < 1e-4
     c = rng.uniform([150, 100], [1100, 600], (500, 2))
     assert np.abs(rect.screen_to_camera(rect.camera_to_screen(c)) - c).max() < 1e-4
-    # 正規化座標與形狀
+    # normalized coordinates and shape
     n = rng.uniform(0, 1, (10, 1, 2))
     out = rect.screen_to_camera(n, normalized=True)
     assert out.shape == (10, 1, 2)
     assert np.abs(rect.camera_to_screen(out, normalized=True) - n).max() < 1e-7
     assert rect.screen_to_camera([640.0, 360.0]).shape == (2,)
-    # 畫面四角（邊緣）↔ corners_cam
+    # picture corners (edges) ↔ corners_cam
     edges = np.array([[-0.5, -0.5], [1279.5, -0.5], [1279.5, 719.5], [-0.5, 719.5]])
     assert np.abs(rect.screen_to_camera(edges) - rect.corners_cam).max() < 1e-6
     assert np.abs(rect.screen_to_camera([[0, 0], [1, 1]], normalized=True) - rect.corners_cam[[0, 2]]).max() < 1e-6
@@ -175,7 +175,7 @@ def test_mapping_requires_homography() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 鎖定、鏡頭移動、遮擋
+# Locking, camera motion, occlusion
 # ---------------------------------------------------------------------------
 
 
@@ -186,7 +186,7 @@ def test_motion_detection_and_auto_relock() -> None:
     for _ in range(12):
         res = rect.process(noisy(2.0, rng)[0])
     assert res.locked and not res.moved
-    # 鏡頭被撞了一下：偏航 +1°（畫面平移約 19 px）
+    # the camera gets bumped: yaw +1° (picture shifts about 19 px)
     moved_at = None
     for i in range(cfg.revalidate_every + cfg.motion_confirm + 1):
         img, G_b = noisy(3.0, rng)
@@ -194,9 +194,9 @@ def test_motion_detection_and_auto_relock() -> None:
         if res.moved:
             moved_at = i
             break
-    assert moved_at is not None, "沒有偵測到鏡頭移動"
+    assert moved_at is not None, "camera motion was not detected"
     assert rect.motion_events == 1
-    assert res.state == ACQUIRING  # 自動重新累積，同時已用本張的即時估計
+    assert res.state == ACQUIRING  # re-accumulates automatically, while already using this frame's live estimate
     gt_b = ground_truth_corners(SCENE, G_b)
     assert np.linalg.norm(res.corners_cam - gt_b, axis=1).max() < 2.0
     for _ in range(cfg.lock_frames):
@@ -213,11 +213,11 @@ def test_jitter_and_occlusion_keep_lock() -> None:
         rect.process(noisy(-2.0, rng)[0])
     assert rect.locked
     H = rect.homography
-    # 次像素抖動（0.02° ≈ 0.4 px）：不算移動
+    # sub-pixel jitter (0.02° ≈ 0.4 px): not counted as motion
     for _ in range(6):
         res = rect.process(noisy(-2.02, rng)[0])
         assert res.locked and not res.moved
-    # 手擋住一個標記：仍然鎖定
+    # a hand covers one marker: still locked
     clean, G = _clean(-2.0)
     tl_card = apply_homography(G, SCENE.card(0))
     for _ in range(4):
@@ -225,7 +225,7 @@ def test_jitter_and_occlusion_keep_lock() -> None:
         cv2.fillConvexPoly(img, np.round(tl_card).astype(np.int32), (60, 50, 40))
         res = rect.process(img)
         assert res.locked and not res.moved and 0 not in res.markers and len(res.markers) == 3
-    # 全部擋住（例如關燈）：維持鎖定、照常輸出
+    # all covered (e.g. lights off): stays locked and keeps outputting
     dark = np.full((720, 1280, 3), 5, np.uint8)
     for _ in range(4):
         res = rect.process(dark)
@@ -258,13 +258,13 @@ def test_manual_lock_and_unlock_keep_output() -> None:
     assert rect.state == ACQUIRING and 0 < rect.lock_progress < 1
     assert rect.lock() and rect.locked
     rect.unlock()
-    assert rect.state == SEARCHING and rect.homography is not None  # 輸出不中斷
+    assert rect.state == SEARCHING and rect.homography is not None  # output is not interrupted
     rect.reset()
     assert rect.homography is None
 
 
 # ---------------------------------------------------------------------------
-# 存讀檔、手動校正、標記轉向
+# Save/load, manual calibration, marker rotation
 # ---------------------------------------------------------------------------
 
 
@@ -286,12 +286,12 @@ def test_save_load_roundtrip(tmp_path) -> None:
     img = noisy(5.0, rng)[0]
     a, b = rect.process(img), loaded.process(img)
     assert np.array_equal(a.frame.data, b.frame.data)
-    assert b.detected  # 讀檔後第一張就驗證
+    assert b.detected  # verifies on the first frame after loading
     assert ScreenRectifier.load(path, blur_sigma=0.8).config.blur_sigma == 0.8
 
 
 def test_manual_corners_calibrate_marker_offsets(tmp_path) -> None:
-    """標記實際離畫面角落 (25, 18) mm，設定卻用預設值：手動點四角後反推出正確偏移。"""
+    """The markers are actually (25, 18) mm from the picture corners but the config uses the default: clicking the four corners manually recovers the correct offset."""
     scene = TVScene(offset_mm=(25.0, 18.0))
     rng = np.random.default_rng(9)
     K = camera_matrix()
@@ -301,19 +301,19 @@ def test_manual_corners_calibrate_marker_offsets(tmp_path) -> None:
 
     naive = ScreenRectifier()
     est = naive.estimate_corners(naive.detect_markers(cam))
-    assert np.linalg.norm(est - gt, axis=1).max() > 5.0  # 偏移不對 → 角點差很多
+    assert np.linalg.norm(est - gt, axis=1).max() > 5.0  # wrong offset -> corners are far off
 
     rect = ScreenRectifier()
     clicks = gt + rng.normal(0, 0.3, gt.shape)
     offsets = rect.set_manual_corners(clicks, image=cam)
     assert set(offsets) == {"TL", "TR", "BR", "BL"}
-    for o in offsets.values():  # 點選雜訊 0.3 px ≈ 0.5 mm，加上 SUBPIX 角點偏差
+    for o in offsets.values():  # click noise 0.3 px ≈ 0.5 mm, plus SUBPIX corner bias
         assert abs(o[0] - 25.0) < 2.0 and abs(o[1] - 18.0) < 2.0, offsets
     assert rect.locked and rect.mode == "markers"
     path = tmp_path / "screen.json"
     rect.save(path)
 
-    # 換個姿態，只靠標記（用校正過的偏移）也能找回畫面四角
+    # with a different pose, markers alone (using the calibrated offset) also recover the picture corners
     G2 = plane_to_camera(scene, K, -5.0, 3.0, -2.0, 0.58)
     cam2 = degrade(render_camera_view(scene, GAME, G2), rng)
     fresh = ScreenRectifier.load(path)
@@ -329,14 +329,14 @@ def test_manual_corners_without_markers() -> None:
     assert rect.set_manual_corners(q, image=img) == {}
     assert rect.locked and rect.mode == "manual"
     res = rect.process(img)
-    assert res.frame is not None and not res.detected  # 沒有參考標記就不偵測
+    assert res.frame is not None and not res.detected  # no detection without reference markers
     assert np.abs(rect.corners_cam - q).max() < 1e-9
     with pytest.raises(ValueError):
-        rect.set_manual_corners(q[[1, 0, 2, 3]], image=img)  # 順序錯
+        rect.set_manual_corners(q[[1, 0, 2, 3]], image=img)  # wrong order
 
 
 def test_auto_orient_rotated_markers() -> None:
-    scene = TVScene(rotations=(1, 0, 2, 3))  # TL 轉 90°、BR 轉 180°、BL 轉 270°
+    scene = TVScene(rotations=(1, 0, 2, 3))  # TL turned 90°, BR 180°, BL 270°
     rng = np.random.default_rng(10)
     G = plane_to_camera(scene, camera_matrix(), 4.0, 2.0, -2.0, 0.64)
     cam = degrade(render_camera_view(scene, GAME, G), rng)
@@ -348,14 +348,14 @@ def test_auto_orient_rotated_markers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 前處理：亮度正規化、鏡頭畸變
+# Preprocessing: brightness normalization, lens distortion
 # ---------------------------------------------------------------------------
 
 
 def test_photometric_normalization_against_exposure_change() -> None:
     rng = np.random.default_rng(12)
     clean, _ = _clean(1.0)
-    # 自動曝光把畫面壓暗、黑位抬高，白平衡偏藍
+    # auto exposure darkens the picture and lifts the black level; white balance shifts blue
     dim = degrade(clean, rng, gain=0.55, offset=28.0, channel_gain=(1.12, 1.0, 0.9))
     plain = ScreenRectifier(RectifierConfig(lock_frames=1))
     norm = ScreenRectifier(RectifierConfig(lock_frames=1, photometric="percentile", photo_alpha=1.0))
@@ -371,7 +371,7 @@ def test_photometric_normalization_against_exposure_change() -> None:
 
 @lru_cache(maxsize=2)
 def _distort_maps(k1: float, k2: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """原始（有畸變）像素 → 理想像素的 remap 表，用來把理想影像「加上」畸變。"""
+    """Remap table from raw (distorted) pixels -> ideal pixels, used to "add" distortion to an ideal image."""
     dist = np.array([k1, k2, 0.0, 0.0, 0.0])
     w, h = CAM_SIZE
     grid = np.stack(np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64)), -1)
@@ -412,7 +412,7 @@ def test_intrinsics_for_size_and_fov() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 其他
+# Other
 # ---------------------------------------------------------------------------
 
 
@@ -440,7 +440,7 @@ def test_rectified_source_wraps_frame_source() -> None:
     src = RectifiedSource(_ListSource(frames))
     assert src.name == "camera-rectified"
     src.start()
-    f = src.read(0.2)  # 第一張沒有標記會被略過
+    f = src.read(0.2)  # the first frame has no markers and is skipped
     assert f is not None and f.seq == 2 and f.t_capture_ns == 1000 and f.source == "camera-rectified"
     assert src.last_raw.seq == 2 and src.last_result.state == ACQUIRING
     assert src.read(0.0).seq == 3

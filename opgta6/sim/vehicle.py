@@ -1,17 +1,17 @@
-"""仿 GTA 的車輛模型（以 GTA V／RAGE 社群重製邏輯為代理，GTA VI 可能不同）。
+"""GTA-like vehicle model (using community re-creations of GTA V / RAGE logic as a proxy; GTA VI may differ).
 
-轉向鏈（research_notes/.../control_and_latency.md 第 1 節）：
-    搖桿 X ∈ [-1, 1]（lx/32767，+ = 右）
-      → 死區（可選，重新縮放）
-      → 一階平滑 τ = 0.22 s
-      → 速度衰減 f(v) = 1（v < 3 m/s），否則 min(1, 0.15 + 0.9^(v − 7.2))
-      → 輪角 δ = 輸入·f(v)·40°
-      → 運動學自行車模型（軸距 2.7 m，參考點 = 後軸中心）：κ = tan(δ)/L
-      → 側向加速度上限約 8 m/s²（超過後軟性飽和 = 轉向不足）
-縱向：R2 驅動（最大 4 m/s²，功率受限，極速約 45 m/s）、L2 煞車（最大 8 m/s²）、
-      停止時持續按 L2 → 倒車（約 2 m/s²，GTA 行為）、倒車中按 R2 = 煞車；空氣阻力 + 滾動阻力。
+Steering chain (research_notes/.../control_and_latency.md, section 1):
+    stick X ∈ [-1, 1] (lx/32767, + = right)
+      → deadzone (optional, rescaled)
+      → first-order smoothing τ = 0.22 s
+      → speed reduction f(v) = 1 (v < 3 m/s), else min(1, 0.15 + 0.9^(v − 7.2))
+      → wheel angle δ = input·f(v)·40°
+      → kinematic bicycle model (wheelbase 2.7 m, reference point = rear axle center): κ = tan(δ)/L
+      → lateral acceleration cap about 8 m/s² (soft saturation beyond it = understeer)
+Longitudinal: R2 drive (max 4 m/s², power-limited, top speed about 45 m/s), L2 brake (max 8 m/s²),
+      holding L2 while stopped → reverse (about 2 m/s², GTA behavior), R2 while reversing = brake; air drag + rolling resistance.
 
-符號：角度、曲率、輪角皆左正；速度 v 為車身前進方向速度（倒車為負）。
+Signs: angles, curvature and wheel angle are all left positive; speed v is along the body's forward direction (negative when reversing).
 """
 
 from __future__ import annotations
@@ -25,53 +25,53 @@ GEAR_REVERSE = -1
 
 @dataclass
 class VehicleParams:
-    """車輛參數（全部可調；CLI 用 --veh 名稱=值 覆寫）。"""
+    """Vehicle parameters (all tunable; override from the CLI with --veh NAME=VALUE)."""
 
-    # 尺寸
+    # Dimensions
     wheelbase: float = 2.7
     length: float = 4.6
     width: float = 1.9
     height: float = 1.45
-    # 轉向鏈
-    stick_deadzone: float = 0.0  # 搖桿死區（0..1，死區外重新縮放到 0..1）
-    steer_tau_s: float = 0.22  # 輸入一階平滑時間常數
-    steer_center_tau_s: float = 0.22  # 搖桿回中（輸入 ≈ 0）時的時間常數
-    steer_reduction_v0: float = 3.0  # 低於此速度（m/s）不衰減
+    # Steering chain
+    stick_deadzone: float = 0.0  # stick deadzone (0..1, rescaled to 0..1 outside the deadzone)
+    steer_tau_s: float = 0.22  # input first-order smoothing time constant
+    steer_center_tau_s: float = 0.22  # time constant when the stick returns to center (input ≈ 0)
+    steer_reduction_v0: float = 3.0  # no reduction below this speed (m/s)
     steer_reduction_base: float = 0.15  # f(v) = min(1, base + rate^(v − vref))
     steer_reduction_rate: float = 0.9
     steer_reduction_vref: float = 7.2
     max_steer_deg: float = 40.0  # fSteeringLock
-    # 側向
-    lat_accel_max: float = 8.0  # 柏油路面側向加速度上限（m/s²）
-    lat_accel_knee: float = 0.85  # 需求超過 knee·上限才開始軟性飽和（1.0 = 硬截斷）
-    understeer_scrub: float = 0.15  # 轉向不足時，超出的側向需求有多少比例變成縱向減速
-    # 縱向
-    drive_accel_max: float = 4.0  # R2 全開的最大驅動加速度（低速）
-    top_speed: float = 45.0  # R2 全開的平衡速度（由此反推功率）
-    brake_decel_max: float = 8.0  # L2 全按的煞車減速度
-    reverse_accel_max: float = 2.0  # 倒車加速度
+    # Lateral
+    lat_accel_max: float = 8.0  # lateral acceleration cap on asphalt (m/s²)
+    lat_accel_knee: float = 0.85  # soft saturation starts when demand exceeds knee·cap (1.0 = hard clip)
+    understeer_scrub: float = 0.15  # fraction of excess lateral demand that becomes longitudinal deceleration when understeering
+    # Longitudinal
+    drive_accel_max: float = 4.0  # max drive acceleration at full R2 (low speed)
+    top_speed: float = 45.0  # equilibrium speed at full R2 (power is derived from it)
+    brake_decel_max: float = 8.0  # braking deceleration at full L2
+    reverse_accel_max: float = 2.0  # reverse acceleration
     reverse_top_speed: float = 12.0
-    rolling_decel: float = 0.25  # 滾動阻力（m/s²）
-    drag_coeff: float = 0.0005  # 空氣阻力 a = c·v²（1/m）
-    engine_brake_decel: float = 0.3  # 放開油門時的引擎煞車（m/s²）
-    trigger_deadzone: float = 0.0  # 扳機死區（0..1，重新縮放）
-    throttle_tau_s: float = 0.10  # 油門反應時間常數
-    brake_tau_s: float = 0.05  # 煞車反應時間常數
-    trigger_on: float = 0.1  # 視為「按著」扳機的門檻（換檔判斷用）
-    stop_speed: float = 0.3  # 低於此速度視為停止（m/s）
-    reverse_engage_s: float = 0.25  # 停止後持續按 L2 多久切入倒車
-    # 路外（草地／人行道）
+    rolling_decel: float = 0.25  # rolling resistance (m/s²)
+    drag_coeff: float = 0.0005  # air drag a = c·v² (1/m)
+    engine_brake_decel: float = 0.3  # engine braking when off the throttle (m/s²)
+    trigger_deadzone: float = 0.0  # trigger deadzone (0..1, rescaled)
+    throttle_tau_s: float = 0.10  # throttle response time constant
+    brake_tau_s: float = 0.05  # brake response time constant
+    trigger_on: float = 0.1  # threshold for a trigger counting as "pressed" (for gear decisions)
+    stop_speed: float = 0.3  # below this speed counts as stopped (m/s)
+    reverse_engage_s: float = 0.25  # how long L2 must be held after stopping to switch into reverse
+    # Off road (grass / sidewalk)
     offroad_rolling_decel: float = 1.5
     offroad_lat_accel_max: float = 5.0
 
     @property
     def rear_to_center(self) -> float:
-        """後軸中心到車身幾何中心的距離（假設前後懸相同 → 軸距中點）。"""
+        """Distance from the rear axle center to the body's geometric center (assumes equal overhangs -> wheelbase midpoint)."""
         return 0.5 * self.wheelbase
 
     @property
     def drive_power(self) -> float:
-        """比功率（W/kg = m²/s³）：讓 R2 全開時在 top_speed 與阻力平衡。"""
+        """Specific power (W/kg = m²/s³): balances drag at top_speed with full R2."""
         v = self.top_speed
         return v * (self.rolling_decel + self.drag_coeff * v * v)
 
@@ -86,7 +86,7 @@ class VehicleParams:
 
 
 def apply_deadzone(x: float, dz: float) -> float:
-    """死區＋重新縮放：|x| ≤ dz → 0；滿量程仍為 ±1。"""
+    """Deadzone + rescale: |x| ≤ dz → 0; full scale stays ±1."""
     if dz <= 0.0:
         return x
     ax = abs(x)
@@ -96,14 +96,14 @@ def apply_deadzone(x: float, dz: float) -> float:
 
 
 def speed_reduction(v: float, p: VehicleParams) -> float:
-    """GTA 的速度相關轉向衰減 f(v)。v 為前進速度（倒車 < 0 → 1）。"""
+    """GTA's speed-dependent steering reduction f(v). v is forward speed (reversing < 0 → 1)."""
     if v < p.steer_reduction_v0:
         return 1.0
     return min(1.0, p.steer_reduction_base + p.steer_reduction_rate ** (v - p.steer_reduction_vref))
 
 
 def soft_limit(x: float, lim: float, knee: float) -> float:
-    """C1 連續的軟性飽和：|x| ≤ knee·lim 時原值，之後以 tanh 漸近 lim。"""
+    """C1-continuous soft saturation: unchanged for |x| ≤ knee·lim, then approaches lim via tanh."""
     ax = abs(x)
     k = knee * lim
     if ax <= k:
@@ -115,21 +115,21 @@ def soft_limit(x: float, lim: float, knee: float) -> float:
 
 
 def wheel_angle(stick: float, v: float, p: VehicleParams) -> float:
-    """穩態輪角（rad，左正）：平滑已收斂時，搖桿 stick（+ = 右）在速度 v 的輪角。"""
+    """Steady-state wheel angle (rad, left positive): wheel angle for stick (+ = right) at speed v once smoothing has converged."""
     return -apply_deadzone(stick, p.stick_deadzone) * speed_reduction(v, p) * math.radians(p.max_steer_deg)
 
 
 def steady_state_curvature(stick: float, v: float, p: VehicleParams, offroad: bool = False) -> float:
-    """穩態行駛曲率（1/m，左正）＝控制層要辨識的 G(v)·u（含側向上限）。
+    """Steady-state path curvature (1/m, left positive) = the G(v)·u the control layer must identify (with the lateral cap).
 
-    小角度時 κ ≈ −stick·f(v)·δmax/L；|v²κ| 超過上限時軟性飽和到 lat_accel_max/v²。
+    For small angles κ ≈ −stick·f(v)·δmax/L; when |v²κ| exceeds the cap it soft-saturates to lat_accel_max/v².
     """
     kappa = math.tan(wheel_angle(stick, v, p)) / p.wheelbase
     return limit_curvature(kappa, v, p, offroad)[0]
 
 
 def limit_curvature(kappa_cmd: float, v: float, p: VehicleParams, offroad: bool = False) -> tuple[float, float]:
-    """套用側向加速度上限。回傳（實際曲率, 超出的側向需求 m/s²）。"""
+    """Apply the lateral acceleration cap. Returns (actual curvature, excess lateral demand m/s²)."""
     v2 = v * v
     if v2 < 1e-6:
         return kappa_cmd, 0.0
@@ -141,61 +141,61 @@ def limit_curvature(kappa_cmd: float, v: float, p: VehicleParams, offroad: bool 
 
 @dataclass
 class VehicleState:
-    """車輛狀態。x, y 為後軸中心（世界座標），psi 為車身航向。"""
+    """Vehicle state. x, y are the rear axle center (world coordinates), psi the body heading."""
 
     x: float = 0.0
     y: float = 0.0
     psi: float = 0.0
-    v: float = 0.0  # 前進速度（m/s，倒車為負）
-    steer: float = 0.0  # 平滑後的搖桿值（-1..1，+ = 右）
-    r2: float = 0.0  # 平滑後的油門（0..1）
-    l2: float = 0.0  # 平滑後的煞車（0..1）
+    v: float = 0.0  # forward speed (m/s, negative when reversing)
+    steer: float = 0.0  # smoothed stick value (-1..1, + = right)
+    r2: float = 0.0  # smoothed throttle (0..1)
+    l2: float = 0.0  # smoothed brake (0..1)
     gear: int = GEAR_DRIVE
     rev_timer: float = 0.0
-    # 上一步的衍生量（真值輸出用）
-    delta: float = 0.0  # 輪角（rad，左正）
-    kappa: float = 0.0  # 實際行駛曲率（1/m，左正）
+    # Derived values from the last step (for ground-truth output)
+    delta: float = 0.0  # wheel angle (rad, left positive)
+    kappa: float = 0.0  # actual path curvature (1/m, left positive)
     yaw_rate: float = 0.0  # rad/s
-    a_long: float = 0.0  # 縱向加速度 m/s²
-    a_lat: float = 0.0  # 側向加速度 m/s²（左正）
-    understeer: float = 0.0  # 超出的側向需求 m/s²
-    braking: bool = False  # 煞車燈
+    a_long: float = 0.0  # longitudinal acceleration m/s²
+    a_lat: float = 0.0  # lateral acceleration m/s² (left positive)
+    understeer: float = 0.0  # excess lateral demand m/s²
+    braking: bool = False  # brake lights
 
 
 class Vehicle:
-    """單一車輛的時間積分（決定性，與實際時間無關）。"""
+    """Time integration of a single vehicle (deterministic, independent of wall-clock time)."""
 
     def __init__(self, params: VehicleParams | None = None, state: VehicleState | None = None) -> None:
         self.p = params or VehicleParams()
         self.s = state or VehicleState()
 
-    # ---- 座標 ----
+    # ---- coordinates ----
     def center(self) -> tuple[float, float]:
-        """車身幾何中心（世界座標）。"""
+        """Body geometric center (world coordinates)."""
         c = self.p.rear_to_center
         return self.s.x + c * math.cos(self.s.psi), self.s.y + c * math.sin(self.s.psi)
 
     def set_center_pose(self, x: float, y: float, psi: float, v: float = 0.0) -> None:
-        """以車身中心設定位置（重設車況）。"""
+        """Set the position by body center (resets the vehicle state)."""
         c = self.p.rear_to_center
         self.s = VehicleState(x=x - c * math.cos(psi), y=y - c * math.sin(psi), psi=psi, v=v)
 
-    # ---- 積分 ----
+    # ---- integration ----
     def step(self, dt: float, stick: float, r2: float, l2: float, offroad: bool = False) -> None:
-        """前進 dt 秒。stick ∈ [-1, 1]（+ = 右）、r2/l2 ∈ [0, 1]（已是遊戲實際收到的值）。"""
+        """Advance dt seconds. stick ∈ [-1, 1] (+ = right), r2/l2 ∈ [0, 1] (already the values the game actually receives)."""
         p, s = self.p, self.s
         stick = max(-1.0, min(1.0, stick))
         r2 = apply_deadzone(max(0.0, min(1.0, r2)), p.trigger_deadzone)
         l2 = apply_deadzone(max(0.0, min(1.0, l2)), p.trigger_deadzone)
 
-        # ---- 轉向：死區 → 一階平滑 → 速度衰減 → 輪角 ----
+        # ---- steering: deadzone → first-order smoothing → speed reduction → wheel angle ----
         u = apply_deadzone(stick, p.stick_deadzone)
         tau = p.steer_tau_s if abs(u) > 1e-3 else p.steer_center_tau_s
         s.steer += (u - s.steer) * (1.0 - math.exp(-dt / tau)) if tau > 0 else (u - s.steer)
         s.delta = -s.steer * speed_reduction(s.v, p) * math.radians(p.max_steer_deg)
         kappa_cmd = math.tan(s.delta) / p.wheelbase
 
-        # ---- 縱向 ----
+        # ---- longitudinal ----
         s.r2 += (r2 - s.r2) * (1.0 - math.exp(-dt / p.throttle_tau_s)) if p.throttle_tau_s > 0 else (r2 - s.r2)
         s.l2 += (l2 - s.l2) * (1.0 - math.exp(-dt / p.brake_tau_s)) if p.brake_tau_s > 0 else (l2 - s.l2)
         v0 = s.v
@@ -225,14 +225,14 @@ class Vehicle:
         roll = p.offroad_rolling_decel if offroad else p.rolling_decel
         resist = roll + p.drag_coeff * v0 * v0 + engine_brake + p.understeer_scrub * excess
         v1 = v0 + drive * dt
-        fr = (brake + resist) * dt  # 摩擦類力：只會讓速度趨向 0，不會反向
+        fr = (brake + resist) * dt  # friction-type forces: only drive speed toward 0, never reverse it
         if v1 > 0.0:
             v1 = max(0.0, v1 - fr)
         elif v1 < 0.0:
             v1 = min(0.0, v1 + fr)
         s.braking = brake > 0.5 or (s.gear == GEAR_REVERSE and s.r2 > 0.1)
 
-        # ---- 位置（後軸沿圓弧精確積分）----
+        # ---- position (exact rear-axle integration along the arc) ----
         vm = 0.5 * (v0 + v1)
         kappa, excess = limit_curvature(kappa_cmd, vm, p, offroad)
         ds = vm * dt

@@ -1,12 +1,12 @@
-"""用 Mac 鍵盤透過 bridge 開車：驗證「Python → rpbridge → Remote Play → PS5」這條控制路徑。
+"""Drive through the bridge with the Mac keyboard: verifies the "Python → rpbridge → Remote Play → PS5" control path.
 
-  uv run python tools/manual_drive.py            # 接 rpbridge（或 opgta6.sim）
-按鍵（在影像視窗裡）：
-  A / D   方向盤往左 / 右推一格（放開會慢慢回正）
-  W / S   油門 / 煞車（每按一下 +0.15，會慢慢放開）
-  空白鍵  全部歸零
-  Q / Esc 離開（離開時送中立值）
-指令帶 CMD_AUTOPILOT 旗標，所以會被 bridge 當成自動駕駛輸出；實體手把一動就會被人類接管。
+  uv run python tools/manual_drive.py            # connect to rpbridge (or opgta6.sim)
+Keys (in the video window):
+  A / D   push the steering one step left / right (recenters slowly when released)
+  W / S   throttle / brake (+0.15 per press, releases slowly)
+  Space   reset everything to zero
+  Q / Esc quit (sends neutral values on exit)
+Commands carry the CMD_AUTOPILOT flag, so the bridge treats them as self-driving output; any input on a physical controller takes over as human.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def main() -> None:
     ap.add_argument("--shm", default=SHM_DEFAULT_NAME)
     ap.add_argument("--cmd-port", type=int, default=CMD_PORT)
     ap.add_argument("--telem-port", type=int, default=TELEM_PORT)
-    ap.add_argument("--scale", type=float, default=0.6, help="視窗縮放")
+    ap.add_argument("--scale", type=float, default=0.6, help="window scale")
     ap.add_argument("--max-throttle", type=float, default=0.6)
     args = ap.parse_args()
 
@@ -52,7 +52,7 @@ def main() -> None:
             if f is not None:
                 img = f.bgr()
                 lat_ms = (time.monotonic_ns() - f.t_capture_ns) / 1e6
-            # 自動回正／放開
+            # auto recenter / release
             steer -= min(abs(steer), 1.2 * dt) * (1 if steer > 0 else -1)
             throttle = max(0.0, throttle - 0.3 * dt)
             brake = max(0.0, brake - 0.6 * dt)
@@ -75,7 +75,7 @@ def main() -> None:
                 t, _ = rx.latest()
                 s1 = f"steer {steer:+.2f}  R2 {throttle:.2f}  L2 {brake:.2f}   frame age {lat_ms:.0f} ms"
                 if t is None:
-                    s2 = "沒有 bridge 遙測".encode("ascii", "replace").decode() + " (no telemetry)"
+                    s2 = "no bridge telemetry"
                 else:
                     s2 = (f"session={'ok' if t.session else 'down'} override={t.override} "
                           f"out lx={t.output.lx} r2={t.output.r2} l2={t.output.l2} fps={t.decode_fps:.1f}")

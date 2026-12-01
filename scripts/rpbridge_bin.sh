@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# rpbridge 執行檔在哪（給其他腳本 source）：$RPBRIDGE → bridge/build/rpbridge（同一個資料夾裡的原始碼）
-# → third_party/rpbridge/build/rpbridge（scripts/get_rpbridge.sh 下載建置的）。找不到 → RPBRIDGE_BIN 為空。
+# Locate the rpbridge binary (sourced by other scripts): $RPBRIDGE → bridge/build/rpbridge (source in the same folder)
+# → third_party/rpbridge/build/rpbridge (downloaded and built by scripts/get_rpbridge.sh). Not found → RPBRIDGE_BIN is empty.
 _opgta6_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RPBRIDGE_BIN=""
 for _c in "${RPBRIDGE:-}" "$_opgta6_root/bridge/build/rpbridge" "$_opgta6_root/third_party/rpbridge/build/rpbridge"; do

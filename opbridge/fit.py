@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""從 opbridge 閉環紀錄（logs/opbridge_*/run.jsonl，20 Hz）擬合遊戲車輛的油門與轉向對應。
+"""Fit the game vehicle's throttle and steering response from opbridge closed-loop logs (logs/opbridge_*/run.jsonl, 20 Hz).
 
-油門：a(t+L) = α·R2(t) − β·v(t) − γ（只用沒踩煞車、車速 > 0.5 m/s、openpilot 或脫困往前推的片段）
-      → R2 = (a + β·v + γ)/α，也就是 PedalConfig 的 throttle_hold = γ/α、throttle_per_speed = β/α、throttle_per_accel = 1/α
-轉向：量測曲率 κ = −yaw/v（右正，與搖桿同號）在 t+L 對搖桿 u(t)；效果 = κ / G(v)（G = 該車速滿舵曲率）
-      → 依 |u| 分箱的中位數效果 = 新的 steer_curve 點；最佳 L = 搖桿到鏡頭偏航率的總延遲
-用法（專案 venv）：uv run python opbridge/fit.py logs/opbridge_2026*   （開環回放的紀錄會自動略過）
+Throttle: a(t+L) = α·R2(t) − β·v(t) − γ (only segments with no brake, speed > 0.5 m/s, openpilot or unstuck pushing forward)
+      → R2 = (a + β·v + γ)/α, i.e. PedalConfig throttle_hold = γ/α, throttle_per_speed = β/α, throttle_per_accel = 1/α
+Steering: measured curvature κ = −yaw/v (right positive, same sign as the stick) at
+t+L against stick u(t); effect = κ / G(v) (G = full-lock curvature at that speed)
+      → median effect per |u| bin = new steer_curve points; best L = total delay from stick to camera yaw rate
+Usage (project venv): uv run python opbridge/fit.py logs/opbridge_2026*   (open-loop replay logs are skipped automatically)
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ def load(d: Path) -> list[dict] | None:
 
 
 def central_accel(v: np.ndarray, half: int = 5) -> np.ndarray:
-    """±half 筆（±0.25 s）的中央差分加速度；兩端 NaN。"""
+    """Central-difference acceleration over ±half samples (±0.25 s); NaN at both ends."""
     a = np.full_like(v, np.nan)
     a[half:-half] = (v[2 * half:] - v[:-2 * half]) / (2 * half * DT)
     return a
@@ -101,11 +102,11 @@ def fit_steer(runs: list[list[dict]], gains) -> dict:
     for lo, hi in zip(bins[:-1], bins[1:]):
         m = (np.abs(us) >= lo) & (np.abs(us) < hi)
         if m.sum() >= 8:
-            # 同號化：效果 / sign(u)
+            # make signs agree: effect / sign(u)
             e = eff[m] * np.sign(us[m])
             table.append({"u": round(float(np.median(np.abs(us[m]))), 3), "effect": round(float(np.median(e)), 4), "n": int(m.sum())})
     best["curve_bins"] = table
-    # 全段線性：effect ≈ s·u
+    # linear over the whole range: effect ≈ s·u
     s = float(np.sum(us * eff) / max(np.sum(us * us), 1e-9))
     best["linear_effect_per_u"] = s
     return best

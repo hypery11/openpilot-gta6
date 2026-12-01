@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""「接合開關」：像量產車往下撥兩下排檔桿開啟駕駛輔助。實體手把（接在 Mac 上的 DualSense）：
+"""Engage switch: like tapping the stalk down twice to turn on driver assistance
+in a production car. Physical controller (DualSense connected to the Mac):
 
-  Create 鍵按兩下（0.6 s 內）  → 開啟自動駕駛（openpilot 接手，含 AEB、導航轉彎、卡住脫困）
-  再按兩下                      → 關閉
-  開著時踩煞車、打方向、按其他鍵（超過 0.25 s）→ 立刻關閉，交還給駕駛（量產車也是：踩煞車或扭方向盤就解除）
-  只踩油門 → 不關閉：rpbridge 把油門疊加在自動駕駛上（加速，方向盤仍由 openpilot 控制；openpilot 也是這樣）。
-  遙測沒有 TEL_GAS_OVERRIDE（舊版 bridge、--no-merge-gas）時踩油門 = 整個交還，所以照舊關閉
+  Create pressed twice (within 0.6 s) → turn on self-driving (openpilot
+  takes over, including AEB, navigation turns, getting unstuck)
+  Press twice again                    → turn off
+  While on, braking, steering, or pressing another button (for over 0.25 s) → turn off immediately
+  and hand back to the driver (production cars too: braking or turning the wheel disengages)
+  Gas only → stays on: rpbridge adds the throttle on top of self-driving
+  (speeds up; openpilot keeps steering, as openpilot itself does).
+  Without TEL_GAS_OVERRIDE in telemetry (older bridge, --no-merge-gas)
+  pressing the gas = full handback, so it still turns off
 
-Create 鍵在 rpbridge 被攔截（--intercept-buttons，預設 0x2000）：不會傳給 PS5，所以按兩下對遊戲沒有任何影響。
-手把狀態來自 rpbridge 的遙測（human = 實體手把原始狀態，仲裁前）。
+rpbridge intercepts the Create button (--intercept-buttons, default 0x2000):
+it never reaches the PS5, so double-pressing has no effect in the game.
+Controller state comes from rpbridge telemetry (human = raw physical controller state, before arbitration).
 """
 
 from __future__ import annotations
@@ -23,8 +29,8 @@ BUTTONS = {"create": P.BTN_SHARE, "down": P.BTN_DPAD_DOWN, "touchpad": P.BTN_TOU
 @dataclass
 class EngageConfig:
     arm_button: int = P.BTN_SHARE
-    double_s: float = 0.6  # 兩下之間最多隔多久
-    override_s: float = 0.25  # 駕駛輸入（搖桿、扳機、其他按鍵）持續這麼久 → 關閉
+    double_s: float = 0.6  # max gap between the two presses
+    override_s: float = 0.25  # driver input (sticks, triggers, other buttons) held this long → turn off
 
 
 class EngageSwitch:
@@ -37,14 +43,15 @@ class EngageSwitch:
         self._ov_since: float | None = None
 
     def update(self, now: float, human: P.Pad | None, gas_merged: bool = False) -> str | None:
-        """一筆實體手把狀態 → "engage" / "disengage" / None（沒變化）。沒有手把資料 → 不變。
-        gas_merged：bridge 正把這個油門疊加在自動駕駛上（遙測 TEL_GAS_OVERRIDE）→ 油門不算接管。"""
+        """One physical controller state → "engage" / "disengage" / None (no change). No controller data → no change.
+        gas_merged: the bridge is adding this throttle on top of self-driving
+        (telemetry TEL_GAS_OVERRIDE) → the gas does not count as a takeover."""
         if human is None:
             return None
         c = self.cfg
         ev = None
         pressed = bool(human.buttons & c.arm_button)
-        if pressed and not self._prev:  # 按下的瞬間
+        if pressed and not self._prev:  # moment of press
             if self._t_press is not None and now - self._t_press <= c.double_s:
                 self.armed = not self.armed
                 ev = "engage" if self.armed else "disengage"

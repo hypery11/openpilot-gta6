@@ -1,14 +1,14 @@
-"""遊戲畫面上的文字（繁中＋英文）：macOS Vision 文字辨識（tools/ocr_text.swift）的常駐包裝。
+"""Text on the game screen (Traditional Chinese + English): a long-running wrapper around macOS Vision text recognition (tools/ocr_text.swift).
 
-GTA6 的互動提示是繁中（「□ 破窗」「△ 複製鑰匙」…），tesseract 沒有中文資料；Vision 內建、離線，
-1080p 整張約 30 ms（第一次載入模型較久）。
+GTA6's interaction prompts are in Traditional Chinese ("□ break window", "△ copy key"…), and tesseract has no Chinese data; Vision is built in and offline,
+about 30 ms for a full 1080p frame (the first load of the model takes longer).
 
   from tools.ocr import Ocr
   ocr = Ocr()
-  for t in ocr.read(bgr, roi=(0.2, 0.25, 0.8, 0.85)):   # roi：正規化 (x0, y0, x1, y1)
-      print(t.text, t.conf, t.box)                       # box：整張畫面的正規化座標、左上原點
+  for t in ocr.read(bgr, roi=(0.2, 0.25, 0.8, 0.85)):   # roi: normalized (x0, y0, x1, y1)
+      print(t.text, t.conf, t.box)                       # box: normalized full-frame coordinates, top-left origin
 
-  uv run python tools/ocr.py a.jpg b.jpg      # 印出每張讀到的文字
+  uv run python tools/ocr.py a.jpg b.jpg      # print the text read from each image
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ BIN = ROOT / "tools" / "bin" / "ocr_text"
 class Text:
     text: str
     conf: float
-    box: tuple[float, float, float, float]  # 整張畫面的正規化座標 (x0, y0, x1, y1)，左上原點
+    box: tuple[float, float, float, float]  # normalized full-frame coordinates (x0, y0, x1, y1), top-left origin
 
     @property
     def cx(self) -> float:
@@ -45,7 +45,7 @@ class Text:
 
 
 def ensure_binary() -> Path:
-    """沒有編好的執行檔（或 .swift 比較新）就用 swiftc 編一次。"""
+    """Build the binary with swiftc once if there is none (or the .swift is newer)."""
     if not BIN.exists() or BIN.stat().st_mtime < SRC.stat().st_mtime:
         BIN.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["swiftc", "-O", str(SRC), "-o", str(BIN)], check=True, capture_output=True)
@@ -54,10 +54,10 @@ def ensure_binary() -> Path:
 
 class Ocr:
     def __init__(self, timeout_s: float = 3.0, cold_timeout_s: float = 40.0) -> None:
-        """timeout_s：暖機後每次的上限；cold_timeout_s：剛啟動（Vision 模型載入）的第一次。
-        冷啟動有時要 14 s（2026-11-22：另一個大模型佔了 10 GB 記憶體之後）；以前固定 3 s 逾時 → 殺掉重開 → 又是冷啟動，
-        永遠讀不到字（get_car 走到車門都說「沒有破窗提示」）。"""
-        import json  # noqa: F401  （先確定可用）
+        """timeout_s: limit per call after warm-up; cold_timeout_s: the first call right after start (Vision model loading).
+        A cold start sometimes takes 14 s (2026-11-22: after another large model took 10 GB of memory); a fixed 3 s timeout used to → kill and restart → cold start again,
+        so no text was ever read (get_car walked up to the car door and kept saying "no break-window prompt")."""
+        import json  # noqa: F401  (make sure it is available first)
 
         self.timeout_s = timeout_s
         self.cold_timeout_s = cold_timeout_s
@@ -66,7 +66,7 @@ class Ocr:
         self.proc: subprocess.Popen | None = None
         self.cold = True
         self._start()
-        self.read(np.zeros((64, 64, 3), np.uint8))  # 暖機（載入 Vision 模型）
+        self.read(np.zeros((64, 64, 3), np.uint8))  # warm-up (load the Vision model)
 
     def _start(self) -> None:
         self.proc = subprocess.Popen([str(ensure_binary()), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -92,7 +92,7 @@ class Ocr:
         self.close()
 
     def read(self, bgr: np.ndarray, roi: tuple[float, float, float, float] | None = None) -> list[Text]:
-        """bgr 的 roi 區域裡讀到的文字（失敗、逾時 → []，並重開辨識程序）。"""
+        """Text read in the roi region of bgr (failure or timeout → [], and the recognizer process is restarted)."""
         import json
 
         import cv2
@@ -102,7 +102,7 @@ class Ocr:
         c0, r0, c1, r1 = int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)
         crop = bgr[r0:r1, c0:c1]
         self.n += 1
-        path = self.tmp / f"f{self.n % 4}.png"  # PNG：JPEG 的壓縮雜訊會讓細字讀錯
+        path = self.tmp / f"f{self.n % 4}.png"  # PNG: JPEG compression noise causes misreads of thin text
         cv2.imwrite(str(path), crop)
         if self.proc is None or self.proc.poll() is not None:
             self._start()
@@ -132,7 +132,7 @@ class Ocr:
 
 
 def find(texts: list[Text], *keys: str) -> Text | None:
-    """第一個包含任一關鍵字的文字。"""
+    """First text that contains any of the keywords."""
     for t in texts:
         if any(k in t.text for k in keys):
             return t

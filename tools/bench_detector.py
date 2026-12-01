@@ -1,12 +1,12 @@
-"""YOLO Core ML 偵測器基準測試：印出每張影格的毫秒數（前處理／推論／後處理／總計）。
+"""YOLO Core ML detector benchmark: prints milliseconds per frame (preprocess/inference/postprocess/total).
 
-用法：
-    uv run python tools/bench_detector.py                      # 預設模型、CPU_AND_NE、1280x720
+Usage:
+    uv run python tools/bench_detector.py                      # default model, CPU_AND_NE, 1280x720
     uv run python tools/bench_detector.py --units CPU_AND_NE ALL CPU_AND_GPU CPU_ONLY
     uv run python tools/bench_detector.py --image some_frame.png --size 1920x1080 --repeat 7
-    uv run python tools/bench_detector.py --all                # 另外量小地圖、車道線、光流（模擬器畫面）
+    uv run python tools/bench_detector.py --all                # also time minimap, lane lines, optical flow (simulator frames)
 
-同一台機器上有其他工作時數字會跳動：每個設定跑 --repeat 輪，每輪 --n 張，回報各輪中位數的中位數。
+Numbers jump around when other work runs on the same machine: each setting runs --repeat rounds of --n frames and reports the median of the per-round medians.
 """
 
 from __future__ import annotations
@@ -31,15 +31,15 @@ def _sample_frame(path: str | None, w: int, h: int) -> np.ndarray:
     if path:
         img = cv2.imread(path)
         if img is None:
-            sys.exit(f"讀不到影像 {path}")
+            sys.exit(f"cannot read image {path}")
         return cv2.resize(img, (w, h)) if img.shape[:2] != (h, w) else img
     samples = sorted((ROOT / "logs" / "sim_samples").glob("*.png")) + sorted((ROOT / "logs" / "sim_samples").glob("*.jpg"))
     if samples:
         img = cv2.imread(str(samples[0]))
         if img is not None:
-            print(f"使用模擬器樣本 {samples[0].name}")
+            print(f"using simulator sample {samples[0].name}")
             return cv2.resize(img, (w, h)) if img.shape[:2] != (h, w) else img
-    # 合成：天空、路面、幾個方塊「車」
+    # synthetic: sky, road, a few box "cars"
     rng = np.random.default_rng(0)
     img = np.zeros((h, w, 3), np.uint8)
     img[: h // 3] = (200, 160, 120)
@@ -79,7 +79,7 @@ def bench(units: str, model: str, frame: np.ndarray, n: int, repeat: int, warmup
 
 
 def _sim_sequence(w: int, h: int, n: int = 40) -> list[tuple[np.ndarray, int]]:
-    """模擬器（opgta6.sim）連續影格；沒有模擬器時用合成畫面。回傳 [(BGR, t_ns)]。"""
+    """Consecutive simulator (opgta6.sim) frames; synthetic frames if the simulator is unavailable. Returns [(BGR, t_ns)]."""
     try:
         from opgta6.sim import Renderer, SimWorld, WorldConfig
 
@@ -91,12 +91,12 @@ def _sim_sequence(w: int, h: int, n: int = 40) -> list[tuple[np.ndarray, int]]:
                 world.step(1 / 120, 0.0, 0.3, 0.0)
             gt = world.ground_truth()
             out.append((rend.render(world.render_view()).copy(), int(gt["sim_t"] * 1e9)))
-        print(f"使用模擬器畫面 {w}x{h} × {n}")
+        print(f"using simulator frames {w}x{h} × {n}")
         return out
     except Exception as e:  # noqa: BLE001
         from opgta6.vision.minimap import demo_route, render_demo_frame
 
-        print(f"模擬器不可用（{e}），改用合成畫面")
+        print(f"simulator unavailable ({e}), using synthetic frames")
         base = render_demo_frame(demo_route("right_turn"), w, h)
         out = []
         for i in range(n):
@@ -120,8 +120,8 @@ def bench_modules(w: int, h: int, n: int, repeat: int) -> None:
         "flow": (FlowSpeedEstimator(cam=cam), lambda m, img, t: m.process(img, t_ns=t)),
         "flow(Y)": (FlowSpeedEstimator(cam=cam), lambda m, img, t: m.process(gray[id(img)], t_ns=t)),
     }
-    gray = {id(img): cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img, _ in seq}  # NV12 影格的 Y 平面不用轉換
-    print(f"{'module':<12} {'median':>7} {'p90':>7} {'spread':>7}  (ms/影格，{repeat} 輪 × {n} 張，各輪中位數的中位數)")
+    gray = {id(img): cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img, _ in seq}  # the Y plane of NV12 frames needs no conversion
+    print(f"{'module':<12} {'median':>7} {'p90':>7} {'spread':>7}  (ms/frame, {repeat} rounds × {n} frames, median of per-round medians)")
     for name, (m, fn) in mods.items():
         meds, p90s = [], []
         k = 0
@@ -129,7 +129,7 @@ def bench_modules(w: int, h: int, n: int, repeat: int) -> None:
             ts = []
             for _ in range(n):
                 img, t = seq[k % len(seq)]
-                t += (k // len(seq)) * len(seq) * int(1e9 / 30)  # 時間一直往前
+                t += (k // len(seq)) * len(seq) * int(1e9 / 30)  # time keeps moving forward
                 k += 1
                 t0 = time.perf_counter()
                 fn(m, img, t)
@@ -141,15 +141,15 @@ def bench_modules(w: int, h: int, n: int, repeat: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="", help="mlpackage 路徑（預設自動找 models/yolo）")
+    ap.add_argument("--model", default="", help="mlpackage path (default: find models/yolo automatically)")
     ap.add_argument("--units", nargs="+", default=["CPU_AND_NE"], help="CPU_ONLY CPU_AND_GPU CPU_AND_NE ALL")
     ap.add_argument("--image", default=None)
     ap.add_argument("--size", default="1280x720")
-    ap.add_argument("--n", type=int, default=100, help="每輪張數")
-    ap.add_argument("--repeat", type=int, default=5, help="輪數")
+    ap.add_argument("--n", type=int, default=100, help="frames per round")
+    ap.add_argument("--repeat", type=int, default=5, help="number of rounds")
     ap.add_argument("--warmup", type=int, default=10)
-    ap.add_argument("--all", action="store_true", help="另外量小地圖、車道線、光流")
-    # 與其他工具一致的參數（本工具不使用）
+    ap.add_argument("--all", action="store_true", help="also time minimap, lane lines, optical flow")
+    # arguments shared with the other tools (unused here)
     ap.add_argument("--shm", default=None)
     ap.add_argument("--cmd-port", type=int, default=None)
     ap.add_argument("--telem-port", type=int, default=None)
@@ -157,16 +157,16 @@ def main() -> int:
 
     model = args.model or str(find_model() or "")
     if not model or not Path(model).exists():
-        sys.exit("找不到模型；先執行 uv run --with ultralytics python tools/export_yolo_coreml.py")
+        sys.exit("model not found; run uv run --with ultralytics python tools/export_yolo_coreml.py first")
     w, h = (int(v) for v in args.size.lower().split("x"))
     frame = _sample_frame(args.image, w, h)
-    print(f"模型 {Path(model).name}  影格 {w}x{h}  每輪 {args.n} 張 × {args.repeat} 輪")
-    print(f"{'compute units':<13} {'pre':>6} {'infer':>6} {'post':>6} {'total':>6} {'p90':>6} {'spread':>6}  (ms，各輪中位數的中位數)")
+    print(f"model {Path(model).name}  frames {w}x{h}  {args.n} frames per round × {args.repeat} rounds")
+    print(f"{'compute units':<13} {'pre':>6} {'infer':>6} {'post':>6} {'total':>6} {'p90':>6} {'spread':>6}  (ms, median of per-round medians)")
     for u in args.units:
         r = bench(u, model, frame, args.n, args.repeat, args.warmup)
         print(
             f"{u:<13} {r['pre']:6.2f} {r['infer']:6.2f} {r['post']:6.2f} {r['total']:6.2f} {r['p90']:6.2f} {r['spread']:6.2f}"
-            f"  載入 {r['load_s']:.1f} s、偵測 {int(r['n_det'])} 個"
+            f"  loaded {r['load_s']:.1f} s, {int(r['n_det'])} detections"
         )
     if args.all:
         bench_modules(w, h, args.n, args.repeat)

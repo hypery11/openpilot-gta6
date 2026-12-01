@@ -1,17 +1,17 @@
-"""光流測速：縮小的路面 ROI 上算稠密光流（DIS），用平地模型換算前進速度與偏航率。
+"""Optical-flow speed: dense optical flow (DIS) on a downscaled road ROI, converted to forward speed and yaw rate with a flat-ground model.
 
-做法：
-1. 影格轉灰階、縮到約 320×180；與上一張的平均絕對差太小 → 視為重複影格（60 fps 串流裡的 30 fps 遊戲），
-   不更新、也不把 dt 算錯。
-2. DIS 稠密光流；只在預先算好的格點取樣：地平線以下、不在自車與 HUD 上、地面距離在範圍內、有紋理。
-3. 每個格點在上一張影格的位置反投影到地面得 p（自車座標），加上光流後再反投影得 p'。
-   車輛前進 a = V·dt、左轉 b = ω·dt 時，靜止地面點滿足 p' ≈ (x − a + b·y, y − b·x)。
-   以 Huber 權重的 IRLS 解 (a, b)。
-4. 偏航率另由「地平線附近的水平光流」估計：地平線下方一小帶的格點，先扣掉前進造成的流，
-   剩下的水平分量對 b 線性化逐點求解，取中位數。
-5. 速度 V = a / dt × speed_scale（可校正：計時通過已知距離或繞圈）。
+Method:
+1. Convert the frame to grayscale and shrink to about 320x180; if the mean absolute difference from the previous frame is tiny -> duplicate frame
+   (a 30 fps game in a 60 fps stream): no update, and dt isn't miscounted.
+2. DIS dense optical flow, sampled only on a precomputed grid: below the horizon, not on the ego car or HUD, ground distance within range, textured.
+3. Each grid point's position in the previous frame is back-projected to the ground as p (ego coordinates); adding the flow and back-projecting gives p'.
+   With the vehicle moving forward a = V·dt and turning left b = ω·dt, static ground points satisfy p' ≈ (x − a + b·y, y − b·x).
+   Solve (a, b) by IRLS with Huber weights.
+4. Yaw rate is also estimated from "horizontal flow near the horizon": for grid points in a thin band below the horizon, subtract the flow caused by forward motion,
+   then solve the remaining horizontal component point by point, linearized in b, and take the median.
+5. Speed V = a / dt × speed_scale (calibratable: time a known distance or a lap).
 
-相機參數（高度、俯角、FOV、相機在車後的位置）來自 CameraModel；預設是模擬器追尾鏡頭。
+Camera parameters (height, pitch, FOV, camera position behind the car) come from CameraModel; the default is the simulator chase camera.
 """
 
 from __future__ import annotations
@@ -30,47 +30,47 @@ from .camera_model import CameraModel, EgoCarBox, exclusion_mask
 
 @dataclass
 class FlowConfig:
-    work_width: int = 320  # 工作解析度寬（高依畫面比例）
-    # DIS：MEDIUM 但關掉變分精修。合成地面測試（5–35 m/s）：速度誤差 ≤ 4%、偏航率誤差 ≤ 0.7°/s，
-    # M4 Pro 約 1.5 ms/張；ULTRAFAST 只要 0.7 ms 但 35 m/s 時低估 25–30%。
+    work_width: int = 320  # working resolution width (height follows the aspect ratio)
+    # DIS: MEDIUM with variational refinement off. Synthetic ground test (5-35 m/s): speed error <= 4%, yaw rate error <= 0.7°/s,
+    # about 1.5 ms/frame on an M4 Pro; ULTRAFAST takes only 0.7 ms but underestimates by 25-30% at 35 m/s.
     dis_preset: int = cv2.DISOPTICAL_FLOW_PRESET_MEDIUM
-    # DIS 細部參數（None = 用 preset 的值）
+    # DIS fine-grained parameters (None = use the preset's value)
     dis_finest_scale: int | None = None
     dis_patch_size: int | None = None
     dis_patch_stride: int | None = None
     dis_grad_iters: int | None = None
     dis_var_iters: int | None = 0
-    grid_step: int = 4  # 取樣格點間距（工作像素）
-    min_grad: float = 6.0  # 格點紋理（灰階梯度）下限
-    # 速度用的地面格點：地平線以下 ground_min_deg 度起、地面距離 min..max（相機到地面點的水平距離）
+    grid_step: int = 4  # sample grid spacing (working pixels)
+    min_grad: float = 6.0  # minimum grid texture (grayscale gradient)
+    # Ground grid for speed: from ground_min_deg below the horizon, ground distance min..max (horizontal distance from camera to ground point)
     ground_min_deg: float = 2.5
-    min_range_m: float = 6.0  # 太近的地面點每張影格位移太大（高速時 > 20 px）
+    min_range_m: float = 6.0  # ground points too close move too far per frame (> 20 px at high speed)
     max_range_m: float = 45.0
-    # 偏航率用的地平線帶（地平線以下 band_lo..band_hi 度）、|x̂| 上限
+    # Horizon band for yaw rate (band_lo..band_hi degrees below the horizon), |x̂| cap
     band_lo_deg: float = 0.6
     band_hi_deg: float = 6.0
     band_max_xhat: float = 0.6
-    # 排除區
+    # Exclusion zones
     hud_rects_norm: list[tuple[float, float, float, float]] = field(
-        default_factory=lambda: [(0.0, 0.70, 0.19, 1.0)]  # 小地圖（含邊框）
+        default_factory=lambda: [(0.0, 0.70, 0.19, 1.0)]  # minimap (including border)
     )
     extra_polys_norm: list[list[tuple[float, float]]] = field(default_factory=list)
-    exclude_margin_px: int = 3  # 排除區再外擴（工作像素），避開邊緣被光流拖曳
-    # 估計
-    init_quantile: float = 0.7  # 前進量初值：加權分位數（偏小的離群點較多，所以取 70%）
-    tukey_rel: float = 0.2  # Tukey biweight 尺度 = 前進量的 20%
-    tukey_min_m: float = 0.03  # …但不小於 3 cm（低速時）
+    exclude_margin_px: int = 3  # extra margin around exclusion zones (working pixels), avoiding edges dragged by the flow
+    # Estimation
+    init_quantile: float = 0.7  # initial forward value: weighted quantile (low outliers are more common, so take 70%)
+    tukey_rel: float = 0.2  # Tukey biweight scale = 20% of the forward value
+    tukey_min_m: float = 0.03  # ...but at least 3 cm (at low speed)
     irls_iters: int = 6
     min_points: int = 40
     min_inlier_frac: float = 0.15
     speed_scale: float = 1.0
     yaw_scale: float = 1.0
-    ema_alpha: float = 1.0  # 1 = 不平滑（建議交給下游的卡爾曼濾波）
-    # 影格時間
-    dup_thresh: float = 0.25  # 平均絕對差（灰階）低於此值 → 重複影格
-    # 重複影格沿用上一個估計（串流把同一張遊戲畫面送兩次），但只到這麼久：畫面一直完全不變 = 車停住了 → 0。
-    # 2026-11-23 模擬器：8.7 m/s 撞上水泥墩瞬間停住，之後每張都一樣 → 車速估計停在 8.7 m/s 80 s，
-    # 卡住脫困（要看到車速 ≈ 0）永遠不觸發。實機 155 趟裡也有 16 次車速凍住 2–5 s（相機里程計 ≈ 0）
+    ema_alpha: float = 1.0  # 1 = no smoothing (better left to the downstream Kalman filter)
+    # Frame timing
+    dup_thresh: float = 0.25  # mean absolute difference (grayscale) below this -> duplicate frame
+    # Duplicate frames reuse the previous estimate (the stream sends each game frame twice), but only for this long: a picture that never changes = the car has stopped -> 0.
+    # 2026-11-23 simulator: hit a concrete block at 8.7 m/s and stopped instantly; every frame after was identical -> speed estimate stuck at 8.7 m/s for 80 s,
+    # and stuck recovery (which needs to see speed ≈ 0) never triggered. In 155 real-game runs speed also froze for 2-5 s 16 times (camera odometry ≈ 0)
     static_after_s: float = 0.5
     dt_min_s: float = 0.008
     dt_max_s: float = 0.25
@@ -82,7 +82,7 @@ class FlowResult:
     valid: bool
     v_mps: float | None = None
     yaw_rate_rps: float | None = None
-    yaw_rate_ground_rps: float | None = None  # 地面最小平方法得到的偏航率（診斷用）
+    yaw_rate_ground_rps: float | None = None  # yaw rate from the ground least squares (diagnostics)
     dt_s: float = 0.0
     duplicate: bool = False
     n_points: int = 0
@@ -104,7 +104,7 @@ class FlowResult:
 
 
 class FlowSpeedEstimator:
-    """光流 → 前進速度（m/s）與偏航率（rad/s，左正）。process(frame 或 影像, t_ns) → FlowResult。"""
+    """Optical flow -> forward speed (m/s) and yaw rate (rad/s, left positive). process(frame or image, t_ns) -> FlowResult."""
 
     def __init__(self, cam: CameraModel | None = None, cfg: FlowConfig | None = None, car: EgoCarBox | None = None) -> None:
         self.cfg = cfg or FlowConfig()
@@ -134,11 +134,11 @@ class FlowSpeedEstimator:
         return dis
 
     def set_camera(self, cam: CameraModel) -> None:
-        """換相機參數（例：線上校正的俯角）；下一張重算格點，上一張影像保留（車速不中斷）。"""
+        """Change camera parameters (e.g. pitch from online calibration); the grid is recomputed on the next frame, the previous image is kept (speed continues)."""
         self.cam0 = cam
         self._key = None
 
-    # ------------------------------------------------------------ 格點（依畫面大小快取）
+    # ------------------------------------------------------------ grid (cached per picture size)
     def _setup(self, w: int, h: int) -> None:
         c = self.cfg
         ww = int(c.work_width)
@@ -162,7 +162,7 @@ class FlowSpeedEstimator:
         uv = np.stack([us, vs], axis=1).astype(np.float64)
         g, gok = cam.image_to_ground(uv, max_range_m=1e6)
         cx, cy = cam.principal
-        # 地平線以下的角度（度）
+        # Angle below the horizon (degrees)
         rays = cam.pixel_rays(uv)
         dep = np.degrees(np.arctan2(-rays[:, 2], np.hypot(rays[:, 0], rays[:, 1])))
         rng = np.hypot(g[:, 0] - cam.C[0], g[:, 1] - cam.C[1])
@@ -171,7 +171,7 @@ class FlowSpeedEstimator:
         band = gok & (dep >= c.band_lo_deg) & (dep <= c.band_hi_deg) & (np.abs(xhat) <= c.band_max_xhat)
         self.g_u, self.g_v, self.g_xy = us[ground], vs[ground], g[ground]
         self.b_u, self.b_v, self.b_xy = us[band], vs[band], g[band]
-        # 偏航率線性化：地面點在 (a=0, b=ε) 下的像素位移
+        # Yaw-rate linearization: pixel displacement of ground points under (a=0, b=ε)
         eps = 1e-3
         p = self.b_xy
         moved = np.stack([p[:, 0] + eps * p[:, 1], p[:, 1] - eps * p[:, 0]], axis=1)
@@ -180,7 +180,7 @@ class FlowSpeedEstimator:
         self.b_du_db = (uv1[:, 0] - uv0[:, 0]) / eps
         self._key = key
 
-    # ------------------------------------------------------------ 主流程
+    # ------------------------------------------------------------ main flow
     def reset(self) -> None:
         self.prev = None
         self.prev_t_ns = None
@@ -193,8 +193,8 @@ class FlowSpeedEstimator:
         c = self.cfg
         if isinstance(frame, Frame):
             gray = frame.gray()
-            # 優先用「內容首次出現時間」：30 fps 遊戲以 60 fps 串流、再以 20 Hz 取樣時，
-            # 解碼時間差固定約 50 ms，但實際畫面時間差是 33 或 67 ms，直接用會讓車速估計 ±33% 跳動。
+            # Prefer "time the content first appeared": with a 30 fps game streamed at 60 fps and sampled at 20 Hz,
+            # decode time differences are a fixed ~50 ms, but the real picture time difference is 33 or 67 ms; using it directly makes the speed estimate jump ±33%.
             if t_ns is None:
                 t_ns = frame.t_source_ns or frame.t_capture_ns
         else:
@@ -210,7 +210,7 @@ class FlowSpeedEstimator:
             return self._finish(FlowResult(False, t_capture_ns=t_ns, reason="first_frame"), t0)
         mad = float(cv2.norm(small, self.prev, cv2.NORM_L1)) / small.size
         if mad < c.dup_thresh:
-            # 重複影格：沿用上一個估計，不更新參考影格
+            # Duplicate frame: reuse the previous estimate, don't update the reference frame
             r = FlowResult(False, t_capture_ns=t_ns, duplicate=True, reason="duplicate")
             if self.prev_t_ns is not None and (t_ns - self.prev_t_ns) / 1e9 >= c.static_after_s:
                 r.valid, r.v_mps, r.yaw_rate_rps, r.confidence, r.reason = True, 0.0, 0.0, 1.0, "static"
@@ -243,7 +243,7 @@ class FlowSpeedEstimator:
         return np.maximum(gx, gy).astype(np.float32)
 
     def _band_yaw(self, prev: np.ndarray, flow: np.ndarray, a: float) -> tuple[float | None, int]:
-        """地平線帶的水平光流 → 每張影格的偏航角 b（扣掉前進 a 造成的水平流後，對 b 線性化逐點求解取中位數）。"""
+        """Horizontal flow in the horizon band -> per-frame yaw angle b (after subtracting the horizontal flow from forward motion a, solve point by point linearized in b and take the median)."""
         c = self.cfg
         if not len(self.b_u):
             return None, 0
@@ -266,12 +266,12 @@ class FlowSpeedEstimator:
         return float(x[o][min(len(x) - 1, int(np.searchsorted(cw, q * cw[-1])))])
 
     def _estimate(self, prev: np.ndarray, flow: np.ndarray, dt: float) -> FlowResult:
-        """地面點反投影的位移 → (a, b)。
+        """Displacement of back-projected ground points -> (a, b).
 
-        紋理弱或有疊紋（遠處貼圖取樣不足）的地方，DIS 會把位移估得偏小，而且這種錯誤是單邊的
-        （都往 0 偏）。Huber 這類單調的穩健估計會被拉低 20–30%（模擬器實測），所以改用：
-        以每點前進量的加權 70 百分位數當初值（倒車時取 30），再做 Tukey biweight（重降型）IRLS，
-        離群點的權重直接歸零。
+        Where texture is weak or there is moire (far texture undersampled), DIS underestimates displacement, and this error is one-sided
+        (always toward 0). Monotonic robust estimators like Huber get pulled down 20-30% (measured in the simulator), so instead:
+        start from the weighted 70th percentile of per-point forward values (30th when reversing), then run Tukey biweight (redescending) IRLS,
+        which sets outlier weights to zero.
         """
         c = self.cfg
         cam = self.cam
@@ -291,9 +291,9 @@ class FlowSpeedEstimator:
             return res
         d = q - p
         rng = np.hypot(p[:, 0] - cam.C[0], p[:, 1] - cam.C[1])
-        wr = 1.0 / (1.0 + (rng / 12.0) ** 2)  # 遠處反投影誤差大（約與距離平方成正比）→ 降權
+        wr = 1.0 / (1.0 + (rng / 12.0) ** 2)  # far points have larger back-projection error (roughly proportional to distance squared) -> lower weight
 
-        # 初值：前進量的加權分位數（b ≈ 0）→ 地平線帶偏航 → 再取一次分位數
+        # Initial value: weighted quantile of forward values (b ≈ 0) -> horizon-band yaw -> quantile once more
         def a_quantile(b: float) -> float:
             ai = -(d[:, 0] - b * p[:, 1])
             qq = c.init_quantile if np.median(ai) >= 0 else 1.0 - c.init_quantile
@@ -304,7 +304,7 @@ class FlowSpeedEstimator:
         b0 = b_band if b_band is not None else 0.0
         a0 = a_quantile(b0)
 
-        # Tukey biweight IRLS：dx = −a + b·y、dy = −b·x
+        # Tukey biweight IRLS: dx = −a + b·y, dy = −b·x
         A = np.zeros((2 * len(p), 2))
         A[0::2, 0] = -1.0
         A[0::2, 1] = p[:, 1]
@@ -332,7 +332,7 @@ class FlowSpeedEstimator:
         w_ground = b / dt * c.yaw_scale
         res.yaw_rate_ground_rps = w_ground
 
-        # 偏航率：地平線附近的水平光流（用最後的 a 扣前進分量）
+        # Yaw rate: horizontal flow near the horizon (subtract the forward component using the final a)
         b_band, nb = self._band_yaw(prev, flow, a)
         res.n_band = nb
         w_band = None if b_band is None else b_band / dt * c.yaw_scale
@@ -351,7 +351,7 @@ class FlowSpeedEstimator:
         res.debug = {"a_m": a, "b_rad": b, "a_init": a0, "w_band": w_band, "w_ground": w_ground}
         return res
 
-    # ------------------------------------------------------------ 疊圖
+    # ------------------------------------------------------------ overlay
     def draw(self, img: np.ndarray, res: FlowResult) -> np.ndarray:
         h, w = img.shape[:2]
         if self._key is not None:
@@ -363,7 +363,7 @@ class FlowSpeedEstimator:
             txt = f"flow v={res.v_mps * 3.6:5.1f} km/h  yaw={math.degrees(res.yaw_rate_rps or 0.0):+5.1f} deg/s  c{res.confidence:.2f}"
         else:
             txt = f"flow -- {res.reason}"
-        org = (int(0.2 * w), h - 12)  # 小地圖（左下）右邊
+        org = (int(0.2 * w), h - 12)  # right of the minimap (bottom left)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         return img

@@ -1,0 +1,48 @@
+--- a/openpilot/selfdrive/controls/lib/drive_helpers.py
++++ b/openpilot/selfdrive/controls/lib/drive_helpers.py
+@@ -9,8 +9,10 @@ MAX_CURVATURE = 0.2
+ MIN_STABLE_DELAY = 0.3
+ 
+ # EU guidelines
+-MAX_LATERAL_JERK = 5.0  # m/s^3
+-MAX_LATERAL_ACCEL_NO_ROLL = 3.0  # m/s^2
++# openpilot-gta6: game cars grip far more; OPGTA6_MAX_LAT_* loosen the limits (opbridge --style aggressive)
++import os
++MAX_LATERAL_JERK = float(os.getenv("OPGTA6_MAX_LAT_JERK", "5.0"))  # m/s^3
++MAX_LATERAL_ACCEL_NO_ROLL = float(os.getenv("OPGTA6_MAX_LAT_ACCEL", "3.0"))  # m/s^2
+ 
+ 
+ def should_stop(v_ego: float, a_target: float) -> bool:
+--- a/openpilot/selfdrive/selfdrived/helpers.py
++++ b/openpilot/selfdrive/selfdrived/helpers.py
+@@ -8,6 +8,12 @@ from openpilot.selfdrive.locationd.helpers import Pose
+ from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
+ from opendbc.car.lateral import ISO_LATERAL_ACCEL
+ from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
++import os
++# openpilot-gta6: with looser lateral limits (OPGTA6_MAX_LAT_ACCEL) the car may really corner harder than ISO x 2
++OPGTA6_EXCESSIVE_LAT = max(ISO_LATERAL_ACCEL * 2, 2 * float(os.getenv("OPGTA6_MAX_LAT_ACCEL", "3.0")))
++# openpilot-gta6: game cars launch at 4-6 m/s^2 on moderate throttle and the speed comes from the camera, so the
++# x2 ACCEL_MAX check (4 m/s^2) latched on ordinary launches; only the speed-up side is loosened
++OPGTA6_EXCESSIVE_LONG = max(ACCEL_MAX * 2, float(os.getenv("OPGTA6_EXCESSIVE_LONG", "6.0")))
+ 
+ MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
+ MIN_ENGAGE_BUFFER = int(1 / DT_CTRL)
+@@ -29,7 +35,7 @@ class ExcessiveActuationCheck:
+     # longitudinal
+     accel_calibrated = calibrated_pose.acceleration.x
+     self._long_engaged_counter = self._long_engaged_counter + 1 if sm['carControl'].longActive else 0
+-    excessive_long_actuation = self._long_engaged_counter > MIN_ENGAGE_BUFFER and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < ACCEL_MIN * 2)
++    excessive_long_actuation = self._long_engaged_counter > MIN_ENGAGE_BUFFER and (accel_calibrated > OPGTA6_EXCESSIVE_LONG or accel_calibrated < ACCEL_MIN * 2)
+ 
+     # lateral
+     yaw_rate = calibrated_pose.angular_velocity.yaw
+@@ -44,7 +50,7 @@ class ExcessiveActuationCheck:
+     excessive_lat_actuation = False
+     self._lat_engaged_counter = self._lat_engaged_counter + 1 if sm['carControl'].latActive and not CS.steeringPressed and sm['vehicleParameters'].valid else 0
+     if self._lat_engaged_counter > MIN_ENGAGE_BUFFER:
+-      if abs(roll_compensated_lateral_accel) > ISO_LATERAL_ACCEL * 2 and steering_agrees:
++      if abs(roll_compensated_lateral_accel) > OPGTA6_EXCESSIVE_LAT and steering_agrees:
+         excessive_lat_actuation = True
+ 
+     # deviceMotion acceleration can be noisy due to bad mounting or aliased deviceMotion measurements

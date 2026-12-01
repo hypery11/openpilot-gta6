@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 停掉所有 openpilot（manager 與它管理的程序；它們分屬不同 process group，只殺 manager 會留下子程序）
+# Stop all of openpilot (the manager and the processes it manages; they are in
+# different process groups, so killing only the manager leaves children behind)
 set -uo pipefail
 pids=$(pgrep -f "openpilot/system/manager/manager.py|openpilot\.(selfdrive|system|common|tools)\." || true)
 if [ -z "$pids" ]; then echo "[stop_op] openpilot is not running"; exit 0; fi

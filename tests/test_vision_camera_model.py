@@ -1,4 +1,4 @@
-"""CameraModel：內外參、地面雙向投影、鳥瞰格網、自車遮罩。"""
+"""CameraModel: intrinsics and extrinsics, image <-> ground projection, bird's-eye grid, ego-car mask."""
 
 import math
 
@@ -20,11 +20,11 @@ def test_intrinsics_from_hfov():
     assert cam.fx == pytest.approx(640.0 / math.tan(math.radians(35.0)))
     assert cam.fy == cam.fx
     assert cam.principal == (640.0, 360.0)
-    # 正前方水平遠處的點落在地平線上
+    # a distant point straight ahead at horizontal level lands on the horizon
     v_h = cam.horizon_v()
     uv, ok = cam.project(np.array([[1e5, 0.0, cam.cam_height_m]]))
     assert ok[0] and uv[0, 1] == pytest.approx(v_h, abs=0.01) and uv[0, 0] == pytest.approx(640.0, abs=0.01)
-    assert v_h < 360.0  # 俯角向下 → 地平線在影像中心上方
+    assert v_h < 360.0  # camera pitched down -> horizon above the image center
 
 
 @pytest.mark.parametrize("cam", [CameraModel.sim_chase(), CameraModel.sim_hood(1920, 1080), CameraModel(yaw_deg=7.0, pitch_deg=3.0)])
@@ -35,7 +35,7 @@ def test_ground_roundtrip(cam):
     m = ok & ok2
     assert m.sum() >= 3
     np.testing.assert_allclose(back[m], xy[m], atol=1e-6)
-    # 單應性與逐點投影一致
+    # homography agrees with point-by-point projection
     H = cam.H_ground_to_image()
     q = (H @ np.concatenate([xy, np.ones((len(xy), 1))], axis=1).T).T
     np.testing.assert_allclose(q[m, :2] / q[m, 2:], uv[m], atol=1e-6)
@@ -44,9 +44,9 @@ def test_ground_roundtrip(cam):
 def test_conventions_left_is_left():
     cam = CameraModel.sim_chase()
     uv, _ = cam.ground_to_image(np.array([[20.0, 2.0], [20.0, -2.0], [10.0, 0.0], [40.0, 0.0]]))
-    assert uv[0, 0] < 640 < uv[1, 0]  # y 左正 → 影像左邊
-    assert uv[2, 1] > uv[3, 1]  # 近的點在影像下方
-    _, ok = cam.image_to_ground(np.array([[640.0, 100.0]]))  # 地平線以上
+    assert uv[0, 0] < 640 < uv[1, 0]  # y left positive -> left side of the image
+    assert uv[2, 1] > uv[3, 1]  # nearer points are lower in the image
+    _, ok = cam.image_to_ground(np.array([[640.0, 100.0]]))  # above the horizon
     assert not ok[0]
 
 
@@ -83,14 +83,14 @@ def test_ego_car_mask_chase_cam():
     hull = ego_car_polygon(cam, EgoCarBox(margin_m=0.0))
     x0, y0 = hull[:, 0].min() / 1280, hull[:, 1].min() / 720
     x1 = hull[:, 0].max() / 1280
-    # 追尾鏡頭：自車在畫面下方中央，車頂大約在畫面高度 45% 處
+    # chase camera: the ego car is at the bottom center of the frame, roof at about 45% of the frame height
     assert 0.25 < x0 < 0.4 and 0.6 < x1 < 0.75
     assert 0.4 < y0 < 0.5
     m = exclusion_mask(cam, EgoCarBox(), [(0.015, 0.73, 0.175, 0.97)])
-    assert m[700, 640] == 0  # 自車
-    assert m[650, 100] == 0  # 小地圖
-    assert m[300, 640] == 255  # 前方路面
-    # 引擎蓋鏡頭：關掉自車遮罩
+    assert m[700, 640] == 0  # ego car
+    assert m[650, 100] == 0  # minimap
+    assert m[300, 640] == 255  # road ahead
+    # hood camera: ego-car mask turned off
     assert ego_car_polygons(CameraModel.sim_hood(), EgoCarBox(enabled=False)) == []
     assert (exclusion_mask(CameraModel.sim_hood(), EgoCarBox(enabled=False)) == 255).all()
 

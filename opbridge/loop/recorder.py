@@ -1,6 +1,6 @@
-"""記錄：錄影、模擬器真值、run.jsonl、HUD 封包、終端狀態列。
+"""Recording: video, simulator ground truth, run.jsonl, HUD packets, terminal status line.
 
-從 opbridge/run.py 拆出來的 GTA6Bridge 的一部分：self 是 GTA6Bridge，狀態都在 GTA6Bridge.__init__ 建立。
+Part of GTA6Bridge split out of opbridge/run.py: self is the GTA6Bridge; all state is created in GTA6Bridge.__init__.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from opbridge.common import EGO_X_M, KPH
 
 class RecorderMixin:
     def record_loop(self) -> None:
-        """送進 openpilot 的畫面 → frames.mp4（硬體 H.264），每張的時間與運動 → frames.jsonl（重播 A/B 用）。"""
+        """Frames sent to openpilot → frames.mp4 (hardware H.264);
+        per-frame time and motion → frames.jsonl (for replay A/B)."""
         p = self.log_dir / "frames.mp4"
         wr = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*"avc1"), 20.0, (1920, 1080))
         if not wr.isOpened():
@@ -30,7 +31,8 @@ class RecorderMixin:
         wr.release()
 
     def gt_loop(self) -> None:
-        """模擬器真值（opgta6.sim --gt-port）→ gt.jsonl：車道偏移、車速、出界、碰撞，閉環回歸測試用。"""
+        """Simulator ground truth (opgta6.sim --gt-port) → gt.jsonl: lane offset, speed, off-road, collisions; for
+        closed-loop regression tests."""
         import socket
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -44,7 +46,7 @@ class RecorderMixin:
                 except OSError:
                     continue
                 n += 1
-                if n % 6:  # 模擬器 120 Hz → 存 20 Hz
+                if n % 6:  # simulator 120 Hz → store 20 Hz
                     continue
                 try:
                     g = json.loads(data)
@@ -62,14 +64,17 @@ class RecorderMixin:
         rs = self.sm["radarState"]
         cs = self.sm["carState"]
         lead_m = md.leadsV3[0] if len(md.leadsV3) else None
-        # 車道線在「自車中心」的橫向位置：模型座標原點是鏡頭（在車身中心後 EGO_X_M），取 x = EGO_X_M 內插
+        # Lateral position of the lane lines at the ego car's center: the model's origin is the camera (EGO_X_M behind
+        # the car center), so interpolate at x = EGO_X_M
         ll = lw = lz = None
         if len(md.laneLines) == 4 and len(md.laneLines[1].x) > 1:
             ll = [round(float(np.interp(EGO_X_M, list(md.laneLines[i].x), list(md.laneLines[i].y))), 3) for i in (1, 2)]
-            # 自車車道在 10 m／30 m 的寬度：地面幾何（俯角）對的話兩者相同；俯角錯 → 遠處變寬或變窄
+            # Ego lane width at 10 m / 30 m: equal if the ground geometry
+            # (pitch) is right; wrong pitch → wider or narrower far away
             lw = [round(float(np.interp(xq, list(md.laneLines[2].x), list(md.laneLines[2].y))
                               - np.interp(xq, list(md.laneLines[1].x), list(md.laneLines[1].y))), 3) for xq in (10.0, 30.0)]
-            # 自車車道兩條線在 10 m／30 m 的平均高度：地面被重投影歪了（俯角錯）時，模型會把它看成上坡或下坡
+            # Mean height of the two ego lane lines at 10 m / 30 m: when the ground is reprojected crooked (wrong
+            # pitch), the model sees it as uphill or downhill
             lz = [round(float(np.mean([np.interp(xq, list(md.laneLines[i].x), list(md.laneLines[i].z)) for i in (1, 2)])), 3)
                   for xq in (10.0, 30.0)]
         lo = rs.leadOne
@@ -99,27 +104,35 @@ class RecorderMixin:
             "pack_ms": round(self.stats.get("pack_ms", 0.0), 1), "gap_ms": round(self.stats.get("send_gap_ms", 0.0), 1),
             "cam_miss": self.stats["cam_miss"],
             "v_replaced": self.speed_xc.replaced, "co_ratio": round(self.speed_xc.ratio(), 3),
+            "co_rejected": self.speed_xc.rejected,
+            "v_flow": None if self.v_flow_raw is None else round(float(self.v_flow_raw), 3),
             "rec": self.rec_phase, "rec_count": self.recovery.count, "rec_lv": self.recovery.level, "rec_hint": self._stuck_side(time.monotonic()),
             "block": self.engage_block, "lane_deg": None if self.lane_deg is None else round(self.lane_deg, 1),
             "lane_src": self.lane_src, "route_deg": None if self.route_deg is None else round(self.route_deg, 1),
+            "offroad": (None if self.offroad.last is None else
+                        [round(self.offroad.last[0], 2), round(self.offroad.last[1], 2), self.offroad.active(time.monotonic())]),
+            "path_off": (None if self.path_off[1] is None or time.monotonic() - self.path_off[0] > 0.5
+                         else round(self.path_off[1], 1)),
             "yaw_src": self.yaw_src,
             "src_pitch": round(self.packer.src_pitch_deg, 2) if self.profile.vcam is not None else None,
             "ego_rect": ([round(x, 3) for x in self.packer.ego_rect] if self.profile.vcam is not None
                          and self.packer.ego_rect is not None else None),
-            "v_tgt": round(self.v_tgt, 2), "thr_i": round(self.speed_tracker.i, 3), "spd_scale": round(self.speed_scale, 3),
+            "v_tgt": round(self.v_tgt, 2), "v_corr": round(self.speed_pred.corr, 2) if self.speed_pred is not None else None, "thr_i": round(self.speed_tracker.i, 3), "spd_scale": round(self.speed_scale, 3),
             "nav": None if self.turn is None else [self.turn.phase, self.turn.side, self.turn.dist,
                                                    round(self.turn.turned_deg, 1)],
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
             "line_y": round(self.line_y, 2), "veto": round(self.veto_x, 1),
             "fol": self.follower.info if self.turn is not None and self.turn.manual else None,
-            # 導航線：幾秒前更新的、有沒有、點數（判斷「沒有路線」是讀不到還是沒更新）
+            # Route line: updated how many seconds ago, present or not,
+            # point count (tells "no route" apart: unreadable vs stale)
             "lga": None if self.gain_adapt is None else [round(x, 3) for x in self.gain_adapt.scales],
             "sid": None if self.steer_id.lag is None else [round(self.steer_id.lag, 2), round(self.steer_id.gain, 2),
                                                            round(self.steer_id.corr, 2), self.steer_id.n],
             "rxy": None if self.route_xy is None else [round(time.monotonic() - self.route_xy[0], 1),
                                                       None if self.route_xy[1] is None else len(self.route_xy[1])],
-            # 逆向偵測：這一張（left/right/both/on/none）、判定中、接管中、黃線橫向位置（m，左正）
+            # Wrong-way detection: this frame (left/right/both/on/none), pending,
+            # takeover active, yellow line lateral position (m, left positive)
             "ww": None if self.wrongway is None else [self.wrongway.last, int(self.wrongway.active), int(self.ww_latched),
                                                       [round(q.y_m, 1) for q in self.ww_lines]],
             "blinker": [bool(cs.leftBlinker), bool(cs.rightBlinker)],
@@ -133,7 +146,8 @@ class RecorderMixin:
         self.log.write(json.dumps(rec) + "\n")
 
     def _hud(self, sd, v: float, yaw: float | None = None) -> None:
-        """HUD 狀態包（opbridge/hud.py）：模型的車道線／路緣／路徑（device frame）、前車、AEB、狀態與原因。"""
+        """HUD status packet (opbridge/hud.py): the model's lane lines /
+        road edges / path (device frame), lead car, AEB, state and reasons."""
         md = self.sm["modelV2"]
         sel = slice(0, 33, 2)
 
@@ -178,7 +192,8 @@ class RecorderMixin:
             "ego": ("yolo" if self.packer.ego_rect else "boxes") if vc is not None else "-",
             "chase": {"hfov": self.chase.hfov_deg, "h": self.chase.height_m, "x": self.chase.x_m},
             "vcam": {"x": vc.x_m if vc is not None else self.chase.x_m, "h": vc.height_m if vc is not None else self.chase.height_m},
-            # 給外接的顧問程式：自車運動（m/s、rad/s 左正）、追尾鏡頭裡的自車框、時間（time.monotonic）
+            # For external advisor programs: ego motion (m/s, rad/s left
+            # positive), ego box in the chase camera, time (time.monotonic)
             "tm": round(time.monotonic(), 3), "v": round(float(v), 3),
             "md_ms": round(float(md.modelExecutionTime) * 1e3, 1), "md_drop": round(float(md.frameDropPerc), 1),
             "yaw": None if yaw is None else round(float(yaw), 4),

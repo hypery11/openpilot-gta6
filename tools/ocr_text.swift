@@ -1,12 +1,12 @@
-// 讀遊戲畫面上的文字（繁中＋英文）：macOS Vision 的 VNRecognizeTextRequest。
-// GTA6 的互動提示（「□ 破窗」「△ 複製鑰匙」「熱接線」…）是繁中，tesseract 沒有中文資料；Vision 內建、離線、M1 上一小塊 < 100 ms。
+// Read text on the game screen (Traditional Chinese + English): macOS Vision's VNRecognizeTextRequest.
+// GTA6's interaction prompts ("□ break window", "△ copy key", "hotwire"…) are in Traditional Chinese, and tesseract has no Chinese data; Vision is built in, offline, and takes < 100 ms per small crop on an M1.
 //
-// 編譯：swiftc -O tools/ocr_text.swift -o tools/bin/ocr_text   （tools/ocr.py 會自動編）
-// 用法：
-//   tools/bin/ocr_text a.png b.jpg        每張印一行 JSON：[{"text":…, "conf":…, "box":[x0,y0,x1,y1]}, …]
-//   tools/bin/ocr_text --serve            從 stdin 一行一個圖檔路徑，每個回一行 JSON（給 Python 常駐用）
-//   --fast                                快速模式（不準，中文幾乎讀不到；預設 accurate）
-// box 是正規化座標、左上原點（跟 OpenCV 一樣）。
+// Build: swiftc -O tools/ocr_text.swift -o tools/bin/ocr_text   (tools/ocr.py builds it automatically)
+// Usage:
+//   tools/bin/ocr_text a.png b.jpg        prints one JSON line per image: [{"text":…, "conf":…, "box":[x0,y0,x1,y1]}, …]
+//   tools/bin/ocr_text --serve            reads one image path per line from stdin and answers each with one JSON line (for a long-running Python process)
+//   --fast                                fast mode (inaccurate, reads almost no Chinese; default is accurate)
+// box is in normalized coordinates with a top-left origin (same as OpenCV).
 
 import Foundation
 import Vision
@@ -42,7 +42,7 @@ func recognize(_ path: String) -> String {
     var out: [[String: Any]] = []
     for obs in req.results ?? [] {
         guard let cand = obs.topCandidates(1).first else { continue }
-        let b = obs.boundingBox  // 左下原點、正規化
+        let b = obs.boundingBox  // bottom-left origin, normalized
         out.append([
             "text": cand.string,
             "conf": Double(cand.confidence),

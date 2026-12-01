@@ -1,24 +1,42 @@
-"""每個控制週期的決策：openpilot／循線／脫困／AEB → 搖桿與扳機。
+"""Per-control-cycle decisions: openpilot / route following / stuck recovery / AEB → sticks and triggers.
 
-從 opbridge/run.py 拆出來的 GTA6Bridge 的一部分：self 是 GTA6Bridge，狀態都在 GTA6Bridge.__init__ 建立。
+Part of GTA6Bridge split out of opbridge/run.py: self is the GTA6Bridge; all state is created in GTA6Bridge.__init__.
 """
 
 from __future__ import annotations
 
 import time
+from dataclasses import replace
+from opbridge.actuators import anti_deadzone
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad, stick_from_float, trigger_from_float
 from opbridge.turnassist import (route_is_behind, route_side)
 
 
 class DriveMixin:
     def _drive(self, active: bool, v: float, now: float, fresh: bool) -> None:
+        if self._maybe_on_foot(now):
+            # --bike needs 15 s of continuous on-foot looks before declaring we got off (seen from behind, the rider
+            # often hides the motorcycle). L2/R2 must not be sent meanwhile: on foot they aim and fire (2026-11-27
+            # run 29: after a crash the recovery kept pressing L2 and R2 to reverse) → send nothing and restart recovery
+            if self.recovery.active:
+                self.recovery.reset()
+            self.rec_phase = ""
+            self.out = (0.0, 0.0, 0.0)
+            if self.sender is not None:
+                self.sender.send(Pad(), 0)
+            return
+        if self._carjack_escape(now, v):
+            return
         if self.turn is not None and self.turn.manual:
-            # 轉接層循導航線開（opbridge/turnassist.py RouteFollower）：路口轉彎、轉完到 openpilot 看得到車道之前、
-            # 停在看不到車道的地方。AEB 照樣有效（路口常有行人）；卡住 → 同一套倒車脫困
-            # 延遲補償用的偏航率（左正）：偏航補償開著時虛擬相機跟著車頭轉 → 相機里程計量到的就是車子的偏航率
+            # The bridge follows the route line itself (opbridge/turnassist.py RouteFollower): turns at intersections,
+            # after a turn until openpilot can see lanes, and when stopped where no lanes are visible. AEB still applies
+            # (intersections often have pedestrians); stuck → the same reverse recovery.
+            # Yaw rate (left positive) for delay compensation: with yaw compensation on, the virtual camera turns with
+            # the car's heading → camera odometry measures the car's own yaw rate
             yr = self.vc_vy[1] if self.vc_vy is not None else None
             st_, thr_, brk_ = self.follower.step(now, self._follow_path(now), v, yaw_rate=yr)
-            self.path_curv = -self.follower.kappa  # 循線的曲率（左正 → 右正），AEB 走廊用
+            # route-follow curvature (left positive → right positive), for the AEB corridor
+            self.path_curv = -self.follower.kappa
             if self.follower.info.get("lost"):
                 self.follow_lost_t = self.follow_lost_t or now
                 if now - self.follow_lost_t > self.sup.route_lost_s:
@@ -26,43 +44,52 @@ class DriveMixin:
                     print(f"[opbridge] GPS turn: {self.turn.last_event}", flush=True)
             else:
                 self.follow_lost_t = None
-            # 鏡頭偏離車後 > 60°：小地圖路線是用偏掉的箭頭角轉回來的、AEB 的自車遮罩也對不上（2026-11-21 第六十九輪：
-            # 把自己的貨箱當成 1.7 m 的障礙物煞了 15 s、又觸發「繞開停著的障礙物」倒車）→ 先停住，R3 把鏡頭拉回來再走。
-            # 停住時不踩 L2（停著踩 L2 = 倒車）
-            # 35–60° 照開：低速急轉時追尾鏡頭本來就會落後這麼多，路線已經用箭頭角轉回車身座標了；R3 重設還是在 35° 觸發
-            # （第七十一到七十三輪：循線時鏡頭偏 > 35° 占 9–13%，其中 35–100° 只占 2–4%，其餘是倒車往後看之後）
+            # Camera > 60° off the back of the car: the minimap route was rotated back with a wrong arrow angle and the
+            # AEB ego mask does not line up (2026-11-21 run 69: braked 15 s for our own cargo box seen as a 1.7 m
+            # obstacle, then triggered the "go around a parked obstacle"
+            # reverse) → stop first, let R3 pull the camera back, then go.
+            # No L2 while stopped (L2 while stopped = reverse)
+            # 35–60° keeps driving: the chase camera lags this much in slow sharp turns anyway, and the route is already
+            # rotated back into the car frame by the arrow angle; the R3 reset still fires at 35° (runs 71–73: camera >
+            # 35° off for 9–13% of route following, only 2–4% of it at
+            # 35–100°; the rest was after looking back while reversing)
             if self._cam_misaligned(now, 60.0):
                 thr_, brk_ = 0.0, (0.3 if v > 0.8 else 0.0)
             aeb_mode = self.aeb.update(now, v) if self.aeb is not None else ""
             want_go = thr_ > 0.0
             if aeb_mode:
                 thr_, brk_ = self.aeb.pedals(thr_, brk_, v)
-            # 循線時被 AEB 擋在原地（前面是停著的車、廂型車）：等 15 s 還在 → 倒車往路線那一側繞開
-            # （openpilot 開的時候不這樣做：塞車時前車會走）
+            # Held in place by AEB while route following (a parked car or van ahead): still there after 15 s → reverse
+            # and go around on the route's side (not done when openpilot
+            # drives: in a traffic jam the lead car will move)
             if aeb_mode == "brake":
                 self.aeb_brake_t = now
-            # 2 s 的記憶：偵測時有時無，計時不能一斷就歸零
+            # 2 s memory: detections flicker, so the timer must not reset on the first gap
             if (aeb_mode or now - self.aeb_brake_t < 2.0) and want_go and v < 0.3:
                 self.aeb_block_t = self.aeb_block_t or now
             else:
                 self.aeb_block_t = None
             rec = None
-            # 路線在車後（要迴轉）而且車子慢：K 字迴轉（倒車打滿 → 往前打滿），不要往前打滿繞一大圈衝出路面
-            # （2026-11-21 第五十四輪：曳引車在雙線道上這樣掉頭，開下路肩卡進石頭堆）。一分鐘最多 5 次
+            # Route behind us (needs a U-turn) and the car is slow: K-turn (reverse at full lock → forward at full lock)
+            # instead of a wide full-lock loop forward that runs off the road (2026-11-21 run 54: a semi truck turning
+            # that way on a two-lane road went off the shoulder into a rock pile). At most 5 per minute
             fp = self._follow_path(now)
-            # 鏡頭要在車後、R3 重設後 1.5 s 鏡頭已經甩回來：鏡頭偏很多時小地圖的轉角和箭頭角對不上 → 路線看起來在後面
-            # （2026-11-21 第六十六輪：鏡頭偏 131° → R3 重設 → 馬上「路線在後面」K 字迴轉，倒進船架）
+            # Camera must be behind the car, and 1.5 s past an R3 reset so it has swung back: with the camera far off,
+            # the minimap rotation and arrow angle disagree → the route looks like it is behind (2026-11-21 run 66:
+            # camera 131° off → R3 reset → instant "route behind" K-turn, reversed into a boat rack)
             cam_ok = not self._cam_misaligned(now, self.sup.cam_reset_deg_driving) and now - self.cam_reset_t > self.sup.cam_settle_s
             behind = fp is not None and route_is_behind(fp) and v < 3.0 and cam_ok
             self.behind_since = (self.behind_since or now) if behind else None
             self.kturn_ts = [x for x in self.kturn_ts if now - x < self.sup.kturn_window_s]
-            # 車流裡不 K 字迴轉（第九十三輪：吊橋上排隊、導航改道 → 路線在車後 → 倒車撞上旁邊的廂型車 → 司機下車打人）：
-            # 在車流裡（_in_traffic）→ 不掉頭，往前直走 12 s（_go_forward），看到車道 openpilot 接手、GTA 重新規劃
+            # No K-turn in traffic (run 93: queued on a drawbridge, navigation re-routed → route behind → reversed into
+            # the van next to us → its driver got out and attacked): in traffic (_in_traffic) → no U-turn, drive
+            # straight ahead for 12 s (_go_forward); openpilot takes over once it sees lanes and GTA re-routes
             in_traffic = self._in_traffic(now)
             if behind and in_traffic and not self.recovery.active and now >= self.fwd_until:
                 self._go_forward(now, "GPS route is behind us")
             if now < self.fwd_until and not self.recovery.active:
-                # 往前直走、慢慢開（AEB 照樣管）：看到車道 openpilot 就接手，GTA 也會重新規劃路線
+                # Drive straight ahead slowly (AEB still in charge): openpilot
+                # takes over once it sees lanes, and GTA re-routes too
                 st_ = 0.0
                 thr_, brk_ = (0.25, 0.0) if v < 4.0 else (0.0, 0.2 if v > 6.0 else 0.0)
                 if aeb_mode:
@@ -70,21 +97,23 @@ class DriveMixin:
             if (fresh and self.behind_since is not None and now - self.behind_since > self.sup.route_behind_s and not self.recovery.active
                     and len(self.kturn_ts) < self.sup.kturn_max and not in_traffic):
                 y = route_side(fp)
-                side = 0.05 if (y is None or y > -0.5) else -0.05  # 正後方 → 往左迴轉
+                side = 0.05 if (y is None or y > -0.5) else -0.05  # directly behind → turn around to the left
                 if self.recovery.trigger_turnaround(now, side):
                     self.kturn_ts.append(now)
                     self.behind_since = None
                     print(f"[opbridge] GPS route is behind us -> K-turn ({'left' if side > 0 else 'right'})", flush=True)
-            # 15 s：路口排隊的前車會走；實測 2.5 s 就倒車，在車流裡把車倒歪、越弄越亂
-            # 剛因為「openpilot 被停著的障礙物擋住 25 s」交過來：3 s 就繞（2026-11-21 使用者的輔助駕駛：高架橋下的空地，
-            # 25 s + 15 s 才開始倒車）
+            # 15 s: a queued lead car at an intersection will move; measured: reversing after 2.5 s skewed the car in
+            # traffic and made things worse. Just handed over because "openpilot blocked by a stationary obstacle for
+            # 25 s": go around after 3 s (2026-11-21, the user's assisted drive:
+            # open lot under an overpass, reversing started only after 25 s + 15 s)
             block_wait = self.sup.parked_wait_handoff_s if self.parked_ho.keep_route(now) else self.sup.parked_wait_s
             if fresh and self.aeb_block_t is not None and now - self.aeb_block_t > block_wait and not self.recovery.active:
                 self.aeb_block_t = None
                 side = self.follower.kappa or (0.01 if self.out[0] < 0 else -0.01)
                 ob = self.aeb.obs if self.aeb is not None else None
                 if ob is not None and now - self.aeb.obs_t < 2.0:
-                    # 往障礙物的另一邊繞：障礙物框中心在畫面右邊 → 往左（2026-11-22：違停廂型車擋住右半邊車道）
+                    # Go around the obstacle's other side: box center on the right of the frame → go left (2026-11-22:
+                    # an illegally parked van blocked the right half of the lane)
                     cx = 0.5 * (ob.box[0] + ob.box[2])
                     if abs(cx - 0.5) > 0.03:
                         side = 0.01 if cx > 0.5 else -0.01
@@ -98,44 +127,51 @@ class DriveMixin:
                 self._note_rear_abort()
             if rec is not None:
                 self.rec_phase = rec.phase
-                self.path_curv = 0.0  # 往後看時的 AEB 走廊：倒車路徑不是循線的曲率
+                # AEB corridor while looking back: the reversing path does not use the route-follow curvature
+                self.path_curv = 0.0
                 if rec.give_up:
                     self.gave_up_until = now + self.sup.give_up_pause_s
                     self.turn.cancel(now, "stuck while following the GPS route")
                     print(f"[opbridge] stuck recovery gave up while following the route -> stop for "
                           f"{self.sup.give_up_pause_s:g} s", flush=True)
                 self.follower.reset()
+                rec = self._rec_front_guard(rec, now, v)
                 self.out = (rec.steer, rec.throttle, rec.brake)
                 if self.sender is not None:
-                    self.sender.send(Pad(buttons=rec.buttons, lx=stick_from_float(rec.steer), r2=trigger_from_float(rec.throttle),
+                    self.sender.send(Pad(buttons=rec.buttons, lx=self._lx(rec.steer), r2=trigger_from_float(rec.throttle),
                                          l2=trigger_from_float(rec.brake)), CMD_AUTOPILOT)
                 return
             self.rec_phase = ""
             self._learn_steering(now, st_, yr, v)
             self.mapper.reset()
-            self.mapper.u_prev = st_  # 交回 openpilot 時方向盤從這裡接著轉
+            self.mapper.u_prev = st_  # when handing back to openpilot, steering continues from here
             self.speed_tracker.reset()
             self.out = (st_, thr_, brk_)
             self.driving = self.sender is not None
-            # 循線中鏡頭偏到側面／後面（> 35°）：馬上點 R3 讓鏡頭回到車後。倒車脫困按住 R3 之後，GTA 的鏡頭會一直
-            # 停在往後看，小地圖跟著反轉 → 路線跑到箭頭後面看不到 → 4 s 後放棄循線（2026-11-21 第五十輪，一直重複）。
-            # 只在停下來時重設（_drive 的未接合分支）來不及
+            # Camera swung to the side/back (> 35°) while route following: tap R3 right away to bring it behind the car.
+            # After holding R3 in reverse recovery, GTA's camera stays looking back and the minimap flips with it → the
+            # route ends up behind the arrow, out of view → route following
+            # gives up after 4 s (2026-11-21 run 50, over and over).
+            # Resetting only when stopped (the not-engaged branch of _drive) is too late
             if self._cam_misaligned(now, self.sup.cam_reset_deg_driving) and now - self.cam_reset_t > self.sup.cam_reset_every_s:
                 self.cam_reset_t = now
                 print(f"[opbridge] camera is {self.arrow[1]:+.0f} deg off while following the route -> R3 camera reset",
                       flush=True)
             r3 = BTN_R3 if now - self.cam_reset_t < self.sup.cam_reset_press_s else 0
             if self.sender is not None:
-                self.sender.send(Pad(buttons=r3, lx=stick_from_float(st_), r2=trigger_from_float(thr_),
+                self.sender.send(Pad(buttons=r3, lx=self._lx(st_), r2=trigger_from_float(thr_),
                                      l2=trigger_from_float(brk_)), CMD_AUTOPILOT)
             return
         act = self.car.sm["carControl"].actuators
         accel, curv = float(act.accel), float(act.curvature)
-        self.path_curv = curv if active else 0.0  # AEB 走廊用（右正）；循線時在上面設成循線的曲率
+        # for the AEB corridor (right positive); route following sets its own above
+        self.path_curv = curv if active else 0.0
         thr = brk = steer = 0.0
         if active:
-            # 低速橫向閘門（--lat-min-speed，預設 6 m/s）平常擋掉低速時曲率雜訊造成的亂甩；但路口轉彎就是在
-            # 10–20 km/h 發生 → 導航轉彎進行中降到 1.5 m/s（2026-11-20 實測：openpilot 要右轉 +0.029，方向盤被歸零、直直穿過路口）
+            # The low-speed lateral gate (--lat-min-speed, default 6 m/s) normally suppresses jerky steering from
+            # curvature noise at low speed; but intersection turns happen at 10–20 km/h → lowered to 1.5 m/s during a
+            # navigation turn (measured 2026-11-20: openpilot wanted a right turn of +0.029,
+            # steering was zeroed and the car went straight through the intersection)
             turning = self.turn is not None and self.turn.phase == "turn"
             self.mapper.cfg.lat_min_speed = min(self.args.lat_min_speed, 1.5) if turning else self.args.lat_min_speed
             self.mapper.cfg.lat_blend_mps = 1.0 if turning else 2.0
@@ -144,7 +180,7 @@ class DriveMixin:
                 if self.gain_adapt_reset:
                     self.gain_adapt_reset = False
                     self.gain_adapt_said = None
-                    ga.reset()  # 換車
+                    ga.reset()  # car change
                 self.mapper.gain_scale = ga.scale(v)
             steer = self.mapper.steer(curv, v, 0.01)
             if ga is not None and fresh and self.vc_vy is not None and v >= self.mapper.cfg.lat_min_speed \
@@ -158,16 +194,22 @@ class DriveMixin:
                               f"(estimates {ga.last_est})", flush=True)
             lp = self.sm["longitudinalPlan"]
             if len(lp.speeds) >= 2 and self.sm.alive["longitudinalPlan"]:
-                # 追 openpilot 計畫的車速（跟車、巡航），不用它替真車調的 longcontrol 加速度
+                # Track openpilot's planned speed (following, cruise),
+                # not the longcontrol acceleration it tunes for real cars
                 a_plan = float(lp.aTarget)
                 if self.gas_override:
-                    self.speed_tracker.reset()  # 駕駛在加速：參考車速從放開那一刻的車速重新開始（積分保留）
-                # 沒有標線：限速（比上限快就溫和減速）。只看得到路緣（土路、田間小路、停車場）也算：模型在土路上會看到
-                # 「路緣」→ 以前當成有車道、照巡航 50 km/h 開（2026-11-20 第十八輪：導航走田間小路，openpilot 28 km/h 開進菜園）
+                    # driver is accelerating: reference speed restarts from the speed at release (integral kept)
+                    self.speed_tracker.reset()
+                # No lane markings: speed limit (ease off when above the cap). Seeing only road edges (dirt roads, farm
+                # tracks, parking lots) counts too: the model sees "road edges" on dirt roads → previously treated as
+                # lanes and driven at the 50 km/h cruise (2026-11-20 run 18: navigation
+                # took a farm track and openpilot drove into a vegetable garden at 28 km/h)
                 no_lines = now - self.lane_seen_t > self.sup.no_lines_s
                 if self.unmarked or no_lines:
                     a_plan = min(a_plan, max(-1.5, 0.5 * (self.args.unmarked_kph / 3.6 - v)))
-                thr, brk = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v, 0.01)
+                v_trk = self.v_ctl if v > 3.0 else v  # speed compensated for measurement delay (--speed-predict)
+                thr, brk = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v_trk, 0.01, a_meas=self.a_meas,
+                                                   v_goal=float(lp.speeds[-1]))
                 self.v_tgt = self.speed_tracker.v_ref or 0.0
                 accel = a_plan
             else:
@@ -179,29 +221,31 @@ class DriveMixin:
             aeb_mode = self.aeb.update(now, v, op_lead) if (active and not self.recovery.active) else ""
             if aeb_mode:
                 thr, brk = self.aeb.pedals(thr, brk, v)
-        # 卡住偵測用「openpilot 想加速」而不是油門大小（前饋油門刻意給得很小）
+        # Stuck detection uses "openpilot wants to accelerate", not
+        # throttle size (feed-forward throttle is deliberately small)
         intent = max(thr, self.recovery.cfg.stuck_throttle) if (active and accel > 0.5) else (thr if active else 0.0)
         if aeb_mode or (active and self.speed_tracker.launching):
-            intent = 0.0  # 起步油門還在往上加：車還沒動不算卡住
+            intent = 0.0  # launch throttle still ramping up: the car not moving yet is not stuck
         rec = None
         if fresh and (active or self.recovery.active):
             rec = self.recovery.update(now, engaged=True, throttle_cmd=intent, v_est=max(v, self.v_abs), k_target=-curv,
                                        rear=self._rear_obs(), side_hint=self._stuck_side(now))
             self._note_rear_abort()
         elif self.recovery.active:
-            self.recovery.reset()  # 沒畫面／過場：中止脫困
+            self.recovery.reset()  # no frame / cutscene: abort recovery
         if rec is not None:
             self.rec_phase = rec.phase
-            self.path_curv = 0.0  # 往後看時的 AEB 走廊：倒車路徑不是 openpilot 的曲率
+            self.path_curv = 0.0  # AEB corridor while looking back: the reversing path does not use openpilot's curvature
             if rec.give_up:
                 self.gave_up_until = now + self.sup.give_up_pause_s
                 rc = self.recovery.cfg
                 print(f"[opbridge] stuck recovery gave up ({rc.max_attempts} attempts in {rc.window_s:g} s) -> "
                       f"disengaged for {self.sup.give_up_pause_s:g} s", flush=True)
             self.mapper.reset()
+            rec = self._rec_front_guard(rec, now, v)
             self.out = (rec.steer, rec.throttle, rec.brake)
             if self.sender is not None:
-                self.sender.send(Pad(buttons=rec.buttons, lx=stick_from_float(rec.steer), r2=trigger_from_float(rec.throttle),
+                self.sender.send(Pad(buttons=rec.buttons, lx=self._lx(rec.steer), r2=trigger_from_float(rec.throttle),
                                      l2=trigger_from_float(rec.brake)), CMD_AUTOPILOT)
             return
         self.rec_phase = ""
@@ -209,8 +253,8 @@ class DriveMixin:
         if active:
             self.out = (steer, thr, brk)
             if self.sender is not None:
-                self.sender.send(Pad(lx=stick_from_float(steer), r2=trigger_from_float(thr), l2=trigger_from_float(brk)),
-                                 CMD_AUTOPILOT)
+                self.sender.send(Pad(lx=self._lx(steer), r2=trigger_from_float(thr), l2=trigger_from_float(brk),
+                                     rx=self._wake_rx(now)), CMD_AUTOPILOT)
         else:
             self.mapper.reset()
             self.speed_tracker.reset()
@@ -218,39 +262,167 @@ class DriveMixin:
             ours = (self.sender is not None and self.args.engage and (self.arm_sw is None or self.arm_sw.armed)
                     and now >= self.gave_up_until and not self.on_foot)
             if ours and now < self.stop_until and v > 0.8:
-                # 開著時因為看不到車道（或鏡頭不在車後）而解除、也沒有導航線可循：煞停（不要讓車滑行）。
-                # 只在解除後幾秒內：之後的「車速」可能是光流誤判，靜止時踩 L2 = 倒車。
-                # 方向：沿用解除前的方向、慢慢回正（彎道上直接放開會直直衝出去）
+                # Disengaged while driving because lanes are not visible (or the camera is not behind the car) and there
+                # is no route line to follow: brake to a stop (do not let the car coast). Only for a few seconds after
+                # disengaging: later "speed" may be an optical-flow error, and pressing L2 at standstill = reverse.
+                # Steering: keep the pre-disengage direction and slowly
+                # center it (releasing it in a curve shoots straight off)
                 steer = self.stop_steer
                 self.stop_steer *= 0.97
                 self.out = (steer, 0.0, 0.35)
-                self.sender.send(Pad(lx=stick_from_float(steer), l2=trigger_from_float(0.35)), CMD_AUTOPILOT)
+                self.sender.send(Pad(lx=self._lx(steer), l2=trigger_from_float(0.35)), CMD_AUTOPILOT)
             elif ours and self._route_probe(now, v):
-                pass  # 按住 R3 往後看、找導航線（_route_probe 自己送指令）
-            # 鏡頭偏 > 25°，或偏 > 12°（接合閘門的門檻）擋住接合超過 3 s：R3 重設。以前只看 25°：
-            # 偏 12–25° 時接合被擋住、又不重設 → 兩邊都不動（2026-11-20 第二十輪：偏 24° 停了 2 分鐘）
+                pass  # holding R3 to look back for the route line (_route_probe sends its own commands)
+            # Camera > 25° off, or > 12° off (the engage gate threshold) and blocking engage for over 3 s: R3 reset. It
+            # used to check only 25°: at 12–25° engage was blocked and no reset
+            # fired → nothing moved (2026-11-20 run 20: 24° off, stood still 2 min)
             elif ours and v < 1.5 and now - self.cam_reset_t > self.sup.cam_reset_every_stopped_s and (
                     self._cam_misaligned(now, self.sup.cam_reset_deg_stopped)
                     or (self._cam_misaligned(now, self.sup.cam_gate_deg) and self.engage_block == "Camera not behind the car"
                         and now - self.gate_block_since > self.sup.cam_gate_reset_s)):
-                # 鏡頭被甩到側面／後面（倒車脫困、碰撞後）：按住 R3 0.4 s 再放開，GTA 的追尾鏡頭會跳回車後
+                # Camera swung to the side/back (reverse recovery, after a collision): hold R3 for 0.4 s and release;
+                # GTA's chase camera jumps back behind the car
                 self.cam_reset_t = now
                 print(f"[opbridge] camera is {self.arrow[1]:+.0f} deg off the car -> R3 camera reset", flush=True)
                 self.sender.send(Pad(buttons=BTN_R3), CMD_AUTOPILOT)
             elif ours and now - self.cam_reset_t < self.sup.cam_reset_press_s:
-                self.sender.send(Pad(buttons=BTN_R3), CMD_AUTOPILOT)  # 按住 0.4 s
+                self.sender.send(Pad(buttons=BTN_R3), CMD_AUTOPILOT)  # hold 0.4 s
+            elif (self.sender is not None and self.args.engage and (self.arm_sw is None or self.arm_sw.armed)
+                    and self._wake_rx(now)):
+                # No output (e.g. treated as "on foot") but the HUD is gone: a
+                # cutscene camera only ends on input → send right stick only
+                self.sender.send(Pad(rx=self._wake_rx(now)), CMD_AUTOPILOT)
             elif self.sender is not None:
-                self.sender.send(Pad(), 0)  # 不輸出：玩家（或 rpbridge 的中立）接手
+                self.sender.send(Pad(), 0)  # no output: the player (or rpbridge's neutral) takes over
+
+    def _lx(self, u: float) -> int:
+        """Steering command (deadzone-0 stick units) -> left-stick value, past the game's deadzone (--game-deadzone)."""
+        return stick_from_float(anti_deadzone(u, getattr(self.args, "game_deadzone", 0.0)))
+
+    def _carjack_escape(self, now: float, v: float) -> bool:
+        """Stopped (or very slow) with someone at the car door for 0.5 s → drive straight ahead for 1.5 s (do not move
+        if a person or car is within 8 m ahead: better dragged out than hitting someone).
+        2026-11-27 evening: in the few seconds stopped waiting for openpilot to engage and calibrate camera pitch, the
+        owner or a passer-by opened the driver door and Lucia was dragged out and beaten to death (run 61) or the car
+        was driven off (run 63); four or five times a night, each time needing a new car."""
+        if now < self.escape_until:
+            if self.sender is not None:
+                self.sender.send(Pad(r2=trigger_from_float(0.9)), CMD_AUTOPILOT)
+            self.out = (0.0, 0.9, 0.0)
+            return True
+        since = self.door_threat_since
+        # Must stay at the door for 1 s: passers-by (workers in a construction zone) do not linger that long; a real
+        # carjacker crouches at the door pulling it for 1–2 s (2026-11-28 run 70: stuck in a construction zone, a worker
+        # walked past the car, it drove off after 0.5 s → two stars)
+        if since is None or now - since < 1.0 or now - self.door_threat_t > 0.3 or v > 3.0 or self.on_foot:
+            return False
+        if now < getattr(self, "gave_up_until", -1e9) + 5.0:
+            return False  # just got stuck and recovery gave up: lunging forward would only hit something
+        if self._cam_misaligned(now, 35.0):
+            return False  # camera not behind the car: the ego box and door band do not line up
+        if now - getattr(self, "police_t", -1e9) < 20.0 or getattr(self, "wanted_since", None) is not None:
+            # Police nearby or already wanted: whoever walks up is most likely an officer, and driving off = resisting
+            # arrest (2026-11-28 run 65: a sheriff walked up to the door
+            # to check, the anti-carjack drove off → one star → arrested)
+            if now - getattr(self, "_escape_police_t", -1e9) > 10.0:
+                self._escape_police_t = now
+                print("[opbridge] someone at the car door, but police are around -> staying put", flush=True)
+            return False
+        o = self.aeb.obs if self.aeb is not None else None
+        if o is not None and now - self.aeb.obs_t < 0.5 and o.gap_m < 8.0:
+            if now - getattr(self, "_escape_block_t", -1e9) > 5.0:
+                self._escape_block_t = now
+                print(f"[opbridge] someone at the car door, but {o.name} {o.gap_m:.1f} m ahead -> not driving off",
+                      flush=True)
+            return False
+        self.escape_until = now + 1.5
+        self.door_threat_since = None
+        if self.recovery.active:
+            self.recovery.reset()
+        print(f"[opbridge] someone at the car door while stopped ({v * 3.6:.0f} km/h) -> driving off (carjack escape)",
+              flush=True)
+        return self._carjack_escape(now, v)
+
+    def _rec_front_guard(self, rec, now: float, v: float):
+        """The "forward" phase of recovery must also check the forward AEB: it used to check nothing and, lunging
+        forward at full lock, knocked down a person walking up (2026-11-27
+        run 34: port container yard, a dock worker was hit and a coworker dragged
+        Lucia out and beat her to death). The camera must already be back behind the car (R3 looks back while reversing,
+        and may not have swung back at the start of the forward phase); a person or car close on the path → release the
+        throttle, and brake lightly if still moving (no L2 when stopped: that is reverse)."""
+        if rec.phase != "forward" or self.aeb is None or self._cam_misaligned(now, 45.0):
+            return rec
+        o = self.aeb.obs
+        if o is None or now - self.aeb.obs_t > 0.5:
+            return rec
+        if o.name != "person" and not str(getattr(o, "how", "ground")).startswith("ground"):
+            # Cars count only if their ground contact is visible: in recovery, a "car hidden by our roof" estimated from
+            # width ratio is mostly our own truck bed (run 35: 10 false blocks)
+            return rec
+        near = 6.0 if o.name == "person" else 3.0
+        if o.gap_m > max(near, 1.5 * max(v, 0.0)):
+            return rec
+        if not getattr(self, "_rec_guard_said", False) or now - self._rec_guard_t > 5.0:
+            self._rec_guard_t = now
+            self._rec_guard_said = True
+            print(f"[opbridge] {o.name} {o.gap_m:.1f} m ahead during recovery -> not driving forward", flush=True)
+        return replace(rec, throttle=0.0, brake=0.4 if v > 0.5 else 0.0)
+
+    def _maybe_on_foot(self, now: float) -> bool:
+        """Did we crash off the bike (only with --bike; other vehicles declare on-foot after 1 s and do not need this):
+        speed was still ≥ 2.5 m/s within 0.6 s before it started to "look like a person outside the vehicle" (only
+        hitting something or being thrown off stops that fast; a normal 3.5 m/s² stop from 2.5 m/s takes over 0.7 s),
+        and it has lasted 2 s → latched until the on-foot look ends.
+        Stopped, slow riding and normal braking often get the rider seen as on foot (motorcycles go undetected at
+        night): none of those count (2026-11-27 runs 38–44: waiting at red lights, parking lots and openpilot's own
+        stops were all taken as getting off)."""
+        fs = self.foot_since
+        tm = time.monotonic()
+        hist = self.__dict__.setdefault("_speed_hist", [])
+        hist.append((tm, abs(self.v_abs)))
+        while hist and tm - hist[0][0] > 5.0:
+            hist.pop(0)
+        if not self.args.bike or self.on_foot or fs is None:
+            self._fall_fs = None
+            return False
+        if getattr(self, "_fall_fs", None) == fs:
+            return True
+        if tm - fs > 2.0:
+            before = [v for t, v in hist if fs - 0.6 <= t <= fs]
+            if before and max(before) >= 2.5:
+                self._fall_fs = fs
+                return True
+        return False
+
+    def _wake_rx(self, now: float) -> int:
+        """Minimap (HUD) missing for 5 s or more → nudge the right stick for 0.4 s every 6 s (returns the rx to send,
+        0 = none).
+        After standing too long GTA6 switches to a cutscene camera with no HUD, and throttle alone does not end it:
+        openpilot engaged and sending throttle, and the car still did not move (2026-11-27 runs 11 and 12); filmed from
+        the front with the driver visible, it is also taken as "on foot" and no input is sent at all.
+        The right stick only turns the camera a bit (while driving, the R3 reset pulls it back; harmless on foot).
+        Never in the simulator: it has no cutscene camera and no GTA HUD, so the nudge fired every 6 s, swung the camera
+        and the yaw estimate, and openpilot dropped out with excessiveActuation (2026-12-01 simulator test)."""
+        if not self.args.drive or self.profile.sim or now - self.hud_seen_t <= 5.0:
+            return 0
+        if now - getattr(self, "motion_wall_t", -1e9) > 2.0:
+            return 0  # no frame at all (stream dropped): not a cutscene, nudging the stick is pointless (2026-11-27 run 47)
+        if now - self.idle_wake_t > 6.0:
+            self.idle_wake_t = now
+            print("[opbridge] HUD hidden for 5 s (idle cinematic camera?) -> nudging the right stick", flush=True)
+        return stick_from_float(0.4) if now - self.idle_wake_t < 0.4 else 0
 
     def _park(self) -> None:
-        """結束前把車煞停在原地，不要放手讓它滑走（2026-11-20：測試時間到就放手，車子滑上路肩草地，下一輪 openpilot
-        從草地出發、沿著草地開上山坡）。只在我們正在開車時做：駕駛自己在開（輔助駕駛待命）時不會去煞他的車。"""
+        """Before exiting, brake the car to a stop in place instead of letting it roll away (2026-11-20: released when
+        the test timed out, the car rolled onto the grass shoulder, and the next openpilot run started on the grass and
+        drove up a hill along it). Only when we are driving: when the
+        driver drives (assist on standby) we never brake their car."""
         if self.sender is None or not self.args.drive or not self.driving or self.v_abs < 1.0:
             return
         steer = float(self.out[0])
         t_end = time.monotonic() + min(5.0, 0.8 + self.v_abs / 3.0)
         while time.monotonic() < t_end and self.v_abs >= 0.5:
-            steer *= 0.9  # 方向盤慢慢回正
-            self.sender.send(Pad(lx=stick_from_float(steer), l2=trigger_from_float(0.6)), CMD_AUTOPILOT)
+            steer *= 0.9  # slowly center the steering
+            self.sender.send(Pad(lx=self._lx(steer), l2=trigger_from_float(0.6)), CMD_AUTOPILOT)
             time.sleep(0.05)
         print(f"[opbridge] parked before exit (speed {self.v_abs * 3.6:.0f} km/h)", flush=True)

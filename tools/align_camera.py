@@ -1,12 +1,12 @@
-"""把 GTA 的追尾鏡頭轉回車後：以小地圖路線的方向當回饋，用右搖桿小幅轉動，直到路線朝正上方。
+"""Swing GTA's chase camera back behind the car: use the minimap route direction as feedback and nudge the right stick until the route points straight up.
 
   uv run python tools/align_camera.py
   uv run python tools/align_camera.py --minimap configs/minimap_gta6.json --tol 8
 
-前提：車子大致順著導航路線停著（路線方向 ≈ 車頭方向）、小地圖看得到路線。
-停車後 GTA 的追尾鏡頭不會自己轉回車後，而小地圖是跟著鏡頭轉的；鏡頭在側面時直接啟用，
-控制器會以為路線在旁邊而猛打方向盤。開車前先跑這支（drive.py 也會在鏡頭沒對正時拒絕啟用）。
-只動右搖桿、不按任何按鈕；接在 Mac 上的手把一動就中止。
+Assumes: the car is parked roughly along the navigation route (route direction ≈ car heading) and the route is visible on the minimap.
+After stopping, GTA's chase camera does not swing back behind the car on its own, and the minimap rotates with the camera; engaging with the camera to the side
+makes the controller think the route is off to the side and steer hard. Run this before driving (drive.py also refuses to engage when the camera is off-center).
+Moves only the right stick and presses no buttons; any input on a controller connected to the Mac aborts.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from opgta6.vision.minimap import MinimapConfig, MinimapRoute  # noqa: E402
 
 
 def route_angle_deg(bgr: np.ndarray, cfg: MinimapConfig) -> float | None:
-    """路線（離箭頭最近的那塊顏色區域）由近到遠的方向，相對螢幕正上方、順時針為正（度）。"""
+    """Direction of the route (the color region nearest the arrow), near to far, relative to screen-up, clockwise positive (degrees)."""
     h, w = bgr.shape[:2]
     x0, y0, x1, y1 = (int(round(cfg.roi[0] * w)), int(round(cfg.roi[1] * h)),
                       int(round(cfg.roi[2] * w)), int(round(cfg.roi[3] * h)))
@@ -62,15 +62,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--shm", default=SHM_DEFAULT_NAME)
     ap.add_argument("--minimap", default="configs/minimap_gta6.json")
-    ap.add_argument("--tol", type=float, default=8.0, help="路線方向容許誤差（度）")
+    ap.add_argument("--tol", type=float, default=8.0, help="route direction tolerance (degrees)")
     ap.add_argument("--timeout", type=float, default=20.0)
-    ap.add_argument("--gain", type=float, default=0.004, help="每度誤差的搖桿量（脈衝 120 ms）")
+    ap.add_argument("--gain", type=float, default=0.004, help="stick amount per degree of error (120 ms pulses)")
     args = ap.parse_args()
 
     cfg = MinimapConfig.load(Path(__file__).resolve().parents[1] / args.minimap)
     rd = FrameRingReader(args.shm)
     if not rd.open(wait_s=3.0):
-        sys.exit("沒有影格：rpbridge 有在跑嗎？")
+        sys.exit("no frames: is rpbridge running?")
     tx = CommandSender(claim="align_camera")
     tr = TelemetryReceiver(takeover=True).start()
 
@@ -96,18 +96,18 @@ def main() -> None:
                 vals.append(a)
         return float(np.median(vals)) if vals else None
 
-    # 先送一點左搖桿把閒置的電影視角叫回來（停著時前輪左右擺一下）
+    # first send a little left stick to bring the camera back from the idle cinematic view (the front wheels wiggle while stopped)
     hold(Pad(lx=stick_from_float(0.35)), 0.1)
     hold(Pad(lx=stick_from_float(-0.35)), 0.1)
     hold(Pad(), 0.6)
-    sign = 1.0  # 右搖桿往右 → 鏡頭往右看 → 小地圖逆時針轉 → 路線角度變小（第一次脈衝後會驗證）
+    sign = 1.0  # right stick right -> camera looks right -> minimap rotates counterclockwise -> route angle decreases (verified after the first pulse)
     good = 0
     t0 = time.monotonic()
     prev = measure()
-    print(f"路線方向 {prev if prev is None else round(prev, 1)}°")
+    print(f"route direction {prev if prev is None else round(prev, 1)}°")
     while time.monotonic() - t0 < args.timeout:
         if prev is None:
-            print("看不到小地圖路線（HUD 被藏起來？）→ 再叫一次鏡頭")
+            print("minimap route not visible (HUD hidden?) -> wake the camera again")
             hold(Pad(lx=stick_from_float(0.35)), 0.1)
             hold(Pad(), 0.5)
             prev = measure()
@@ -115,7 +115,7 @@ def main() -> None:
         if abs(prev) <= args.tol:
             good += 1
             if good >= 2:
-                print(f"對正：路線方向 {prev:+.1f}°")
+                print(f"aligned: route direction {prev:+.1f}°")
                 break
             hold(Pad(), 0.3)
             prev = measure()
@@ -123,19 +123,19 @@ def main() -> None:
         good = 0
         amt = float(np.clip(args.gain * abs(prev) + 0.25, 0.25, 0.8)) * (1 if prev > 0 else -1) * sign
         if not hold(Pad(rx=stick_from_float(amt)), 0.12):
-            print("人類接管 → 中止")
+            print("human takeover -> abort")
             break
-        hold(Pad(), 0.35)  # 等鏡頭反應（迴路延遲約 0.2 s）
+        hold(Pad(), 0.35)  # wait for the camera to respond (loop latency about 0.2 s)
         cur = measure()
         if cur is not None:
-            print(f"右搖桿 {amt:+.2f} → 路線方向 {prev:+.1f}° → {cur:+.1f}°")
-            # 第一次發現方向相反（誤差變大且同號）就翻轉
+            print(f"right stick {amt:+.2f} -> route direction {prev:+.1f}° -> {cur:+.1f}°")
+            # flip the first time the direction proves wrong (error grows with the same sign)
             if abs(cur) > abs(prev) + 2 and np.sign(cur) == np.sign(prev):
                 sign = -sign
-                print("方向相反，翻轉")
+                print("direction reversed, flipping")
         prev = cur
     else:
-        print("逾時：沒有對正")
+        print("timeout: not aligned")
     tr.stop()
     rd.close()
 

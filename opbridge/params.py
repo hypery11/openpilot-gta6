@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""寫入 openpilot 參數（在 openpilot 的 venv 裡執行）：條款、啟用開關、openpilot 縱向，以及追尾鏡頭的校正。
+"""Write openpilot params (run inside openpilot's venv): terms,
+enable toggles, openpilot longitudinal, and chase camera calibration.
 
-照 openpilot/tools/sim 的做法預先寫入一份有效的 CalibrationParams，只是 rpy 換成實測值：
-GTA6 追尾鏡頭往下約 9.3°（1080p 畫面地平線在 y ≈ 315、水平視角 70°）。
-正負號已驗證：rpyCalib 俯仰 +9.3° → 地平線落在 1208 緩衝的 y = 379.5（= 315 + 64）。
+Pre-writes a valid CalibrationParams the way openpilot/tools/sim does, but with measured rpy:
+the GTA6 chase camera points down about 9.3° (horizon at y ≈ 315 in the 1080p frame, 70° horizontal FOV).
+Sign verified: rpyCalib pitch +9.3° → horizon at y = 379.5 in the 1208 buffer (= 315 + 64).
 """
 
 from __future__ import annotations
@@ -29,9 +30,11 @@ def main() -> None:
     msg.extrinsicsCalibration.rpyCalib = [0.0, math.radians(args.pitch_deg), math.radians(args.yaw_deg)]
     params.put("CalibrationParams", msg.to_bytes(), block=True)
     params.put_bool("AlphaLongitudinalEnabled", True, block=True)
-    params.put_bool("IsMetric", True, block=True)  # 巡航速度按鈕每按 1 km/h
-    # excessiveActuation 會寫入持久的離線警示並擋住下次上路；等同在 openpilot UI 上按「確認」。
-    # 回放（開環）時錄影裡的車不聽 openpilot 的指令，猛煞就會觸發，所以每次啟動前確認一次並印出來。
+    params.put_bool("IsMetric", True, block=True)  # cruise speed buttons step 1 km/h per press
+    # excessiveActuation writes a persistent offroad alert that blocks the next
+    # drive; this is the same as pressing "Acknowledge" in the openpilot UI.
+    # During replay (open loop) the recorded car ignores openpilot's commands, so
+    # hard braking triggers it; acknowledge it before every start and print it.
     ea = params.get("Offroad_ExcessiveActuation")
     if ea is not None:
         print(f"[params] WARNING: clearing latched Offroad_ExcessiveActuation alert: {ea!r}")

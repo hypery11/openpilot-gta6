@@ -24,7 +24,7 @@ for i in range(n):
     if lab is None: continue
     m, unit = lab
     cands = [m]
-    if unit == "km":  # 5 常被讀成 3/9：試著換掉一位數字，挑最接近上一筆的
+    if unit == "km":  # 5 is often read as 3/9: try swapping one digit and pick the one closest to the previous reading
         s = f"{m/1000:.2f}"
         for k, ch in enumerate(s):
             for alt in SUB.get(ch, ""):
@@ -37,7 +37,7 @@ for i in range(n):
     prev = (i / fps, m)
     dist.append(prev)
 dist = np.array(dist); flow = np.array(flow)
-# 真值：10 s 窗口線性回歸（10 m 解析度 → 約 ±1 m/s）
+# ground truth: linear regression over 10 s windows (10 m resolution → about ±1 m/s)
 rows = []
 for tc in np.arange(dist[0, 0] + 5, dist[-1, 0] - 5, 2.5):
     w = (dist[:, 0] >= tc - 5) & (dist[:, 0] <= tc + 5)
@@ -45,7 +45,7 @@ for tc in np.arange(dist[0, 0] + 5, dist[-1, 0] - 5, 2.5):
     coef = np.polyfit(dist[w, 0], dist[w, 1], 1)
     slope = -coef[0]
     resid = dist[w, 1] - np.polyval(coef, dist[w, 0])
-    if np.std(resid) > 12.0 or not (0.0 <= slope < 45.0):  # 導航重算（距離跳）或 OCR 讀錯 → 這個窗口不算
+    if np.std(resid) > 12.0 or not (0.0 <= slope < 45.0):  # navigation reroute (distance jump) or OCR misread → skip this window
         continue
     lw = [x for x in runs if tc - 5 <= x["t"] <= tc + 5]
     if not lw or not all(x.get("active") for x in lw): continue

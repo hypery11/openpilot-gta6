@@ -1,6 +1,6 @@
-"""openpilot 慣例（calib：x 前、y 右、z 下；曲率右轉為正）→ 專案慣例（x 前、y 左、z 上；左轉為正）。
+"""openpilot conventions (calib: x forward, y right, z down; right-turn curvature positive) -> project conventions (x forward, y left, z up; left turn positive).
 
-用假後端（opgta6.models.op_testing）直接填模型輸出向量，不需要模型檔。
+Uses the fake backend (opgta6.models.op_testing) to fill model output vectors directly; no model file needed.
 """
 
 from __future__ import annotations
@@ -37,16 +37,16 @@ def run_steps(drv: OpenpilotDriver, n: int, v_ego: float | None = 10.0, start: i
 
 
 def test_curvature_sign_right_turn_becomes_negative() -> None:
-    """openpilot action[0] > 0 = 向右的側向加速度 → desiredCurvature > 0（右）→ 專案曲率 < 0。"""
+    """openpilot action[0] > 0 = rightward lateral acceleration -> desiredCurvature > 0 (right) -> project curvature < 0."""
     drv, fake = make_driver()
-    fake.raw("action")[:2] = [2.0, 0.5]  # 側向加速度 2 m/s²（右）、縱向 0.5 m/s²
+    fake.raw("action")[:2] = [2.0, 0.5]  # lateral acceleration 2 m/s² (right), longitudinal 0.5 m/s²
     res = run_steps(drv, WARMUP_STEPS + 1, v_ego=10.0)
     assert res.valid
     assert res.desired_lat_accel == pytest.approx(-2.0)
     assert res.desired_curvature == pytest.approx(-2.0 / 10.0**2)
     assert res.desired_curvature_raw == pytest.approx(-0.02)
 
-    fake.raw("action")[0] = -1.5  # 向左
+    fake.raw("action")[0] = -1.5  # to the left
     res = run_steps(drv, 1, v_ego=10.0, start=WARMUP_STEPS + 1)
     assert res.desired_curvature == pytest.approx(1.5 / 100.0) and res.desired_curvature > 0
 
@@ -65,7 +65,7 @@ def test_low_speed_holds_previous_curvature() -> None:
     run_steps(drv, WARMUP_STEPS + 2, v_ego=10.0)
     fake.raw("action")[0] = -3.0
     res = run_steps(drv, 1, v_ego=0.1, start=WARMUP_STEPS + 2)  # < MIN_LAT_CONTROL_SPEED (0.3)
-    assert res.desired_curvature == pytest.approx(-0.02)  # 保持上一筆
+    assert res.desired_curvature == pytest.approx(-0.02)  # holds the previous value
     assert res.desired_curvature_raw == pytest.approx(3.0 / 2.5**2)
 
 
@@ -73,7 +73,7 @@ def test_should_stop_and_accel_smoothing() -> None:
     drv, fake = make_driver()
     fake.raw("action")[1] = 0.0
     res = run_steps(drv, WARMUP_STEPS + 1, v_ego=0.1)
-    assert res.should_stop  # v < 0.3 且 a < 0.1
+    assert res.should_stop  # v < 0.3 and a < 0.1
     res = run_steps(drv, 1, v_ego=5.0, start=WARMUP_STEPS + 1)
     assert not res.should_stop
 
@@ -81,7 +81,7 @@ def test_should_stop_and_accel_smoothing() -> None:
     fake.raw("action")[1] = 1.0
     alpha = 1 - math.exp(-ModelConstants.MODEL_RUN_FREQ ** -1 / LONG_SMOOTH_SECONDS)
     vals = [run_steps(drv, 1, v_ego=10.0, start=i).desired_accel for i in range(WARMUP_STEPS + 3)]
-    # 暖機中不進平滑；之後 a_k = 1 - (1 - alpha)^k
+    # no smoothing during warm-up; afterwards a_k = 1 - (1 - alpha)^k
     expect = [1 - (1 - alpha) ** k for k in (1, 2, 3)]
     np.testing.assert_allclose(vals[WARMUP_STEPS:], expect, rtol=1e-5)
     assert res.desired_accel_raw == pytest.approx(0.0)
@@ -97,8 +97,8 @@ def test_plan_conversion() -> None:
     plan[:, Plan.ORIENTATION_RATE] = [0.0, 0.0, 0.2]
     res = run_steps(drv, 1)
     np.testing.assert_allclose(res.plan_xyz[:, 0], np.linspace(0, 100, 33), rtol=1e-6)
-    np.testing.assert_allclose(res.plan_xyz[:, 1], -np.linspace(0, 3, 33), rtol=1e-6)  # 右 → 左正
-    np.testing.assert_allclose(res.plan_xyz[:, 2], -0.4, rtol=1e-6)  # 相機往下 0.4 → 路面點 z = -0.4
+    np.testing.assert_allclose(res.plan_xyz[:, 1], -np.linspace(0, 3, 33), rtol=1e-6)  # right -> left positive
+    np.testing.assert_allclose(res.plan_xyz[:, 2], -0.4, rtol=1e-6)  # camera 0.4 down -> road point z = -0.4
     np.testing.assert_allclose(res.plan_v[0], [20.0, -1.0, 0.2], rtol=1e-6)
     np.testing.assert_allclose(res.plan_a[0], [0.5, -0.3, 0.0], rtol=1e-6, atol=1e-9)
     assert res.plan_yaw[0] == pytest.approx(-0.1)
@@ -109,15 +109,15 @@ def test_plan_conversion() -> None:
 def test_lane_lines_and_edges_conversion() -> None:
     drv, fake = make_driver(cam=CameraModel.from_hfov(1280, 720, 70.0, height_m=1.3))
     ll = fake.mu("lane_lines")
-    ll[:, :, 0] = np.array([-5.4, -1.8, 1.8, 5.4])[:, None]  # calib y（右正）：0 最左
-    ll[:, :, 1] = 1.3  # 路面在相機下方 1.3 m
+    ll[:, :, 0] = np.array([-5.4, -1.8, 1.8, 5.4])[:, None]  # calib y (right positive): 0 is leftmost
+    ll[:, :, 1] = 1.3  # road surface 1.3 m below the camera
     fake.raw("lane_lines_prob")[:] = [-9, 9, -9, 9, -9, 9, -9, -9]  # sigmoid → [1::2]
     re = fake.mu("road_edges")
     re[0, :, 0], re[1, :, 0] = -7.0, 6.0
     re[:, :, 1] = 1.3
     res = run_steps(drv, 1)
     assert res.lane_lines.shape == (4, 33, 2) and res.road_edges.shape == (2, 33, 2)
-    np.testing.assert_allclose(res.lane_lines[:, 0, 1], [5.4, 1.8, -1.8, -5.4], rtol=1e-6)  # 左正；索引 0 仍是最左
+    np.testing.assert_allclose(res.lane_lines[:, 0, 1], [5.4, 1.8, -1.8, -5.4], rtol=1e-6)  # left positive; index 0 is still leftmost
     np.testing.assert_allclose(res.lane_lines[0, :, 0], ModelConstants.X_IDXS, rtol=1e-6)
     np.testing.assert_allclose(res.lane_lines_z, 0.0, atol=1e-6)
     np.testing.assert_allclose(res.road_edges[:, 0, 1], [7.0, -6.0], rtol=1e-6)
@@ -127,13 +127,13 @@ def test_lane_lines_and_edges_conversion() -> None:
 
 def test_pose_lead_and_height_conversion() -> None:
     drv, fake = make_driver()
-    fake.mu("pose")[:] = [12.0, 0.5, 0.1, 0.01, 0.02, 0.3]  # trans (x 前 y 右 z 下), rot（滾、俯、偏航；z 下）
+    fake.mu("pose")[:] = [12.0, 0.5, 0.1, 0.01, 0.02, 0.3]  # trans (x forward, y right, z down), rot (roll, pitch, yaw; z down)
     fake.mu("road_transform")[:] = [0.0, 0.0, 1.31, 0.0, 0.0, 0.0]
-    fake.mu("lead")[0, :, :] = [40.0, 1.0, 15.0, -0.5]  # x, y（右）, v, a
+    fake.mu("lead")[0, :, :] = [40.0, 1.0, 15.0, -0.5]  # x, y (right), v, a
     fake.raw("lead_prob")[:] = [9.0, -9.0, -9.0]
     res = run_steps(drv, 1, v_ego=None)
     np.testing.assert_allclose(res.pose_v, [12.0, -0.5, -0.1], rtol=1e-6)
-    np.testing.assert_allclose(res.pose_w, [0.01, -0.02, -0.3], rtol=1e-6)  # 偏航率左正
+    np.testing.assert_allclose(res.pose_w, [0.01, -0.02, -0.3], rtol=1e-6)  # yaw rate left positive
     assert res.model_height_m == pytest.approx(1.31, rel=1e-5)
     assert res.v_ego == pytest.approx(12.0) and res.v_ego_source == "pose"
     lead = res.leads[0]
@@ -152,12 +152,12 @@ def test_v_ego_source_plan() -> None:
 
 
 def test_yaw_rate_and_curvature_signs_agree() -> None:
-    """模型左轉（openpilot 側向加速度 < 0、偏航率 z < 0）→ 專案曲率 > 0、偏航率 > 0、路徑往 +y 彎。"""
+    """Model turns left (openpilot lateral acceleration < 0, yaw rate z < 0) -> project curvature > 0, yaw rate > 0, path bends toward +y."""
     drv, fake = make_driver()
     fake.raw("action")[0] = -1.0
     fake.mu("pose")[:] = [10.0, 0, 0, 0, 0, -0.1]
     xs = np.linspace(0, 60, 33)
-    fake.mu("plan")[:, Plan.POSITION] = np.stack([xs, -0.005 * xs**2, np.zeros(33)], 1)  # 往左（y 右為負）
+    fake.mu("plan")[:, Plan.POSITION] = np.stack([xs, -0.005 * xs**2, np.zeros(33)], 1)  # to the left (negative in y-right)
     res = run_steps(drv, WARMUP_STEPS + 1, v_ego=None)
     assert res.desired_curvature > 0 and res.pose_w[2] > 0 and res.plan_xyz[-1, 1] > 0
 
@@ -166,14 +166,14 @@ def test_projection_left_is_left_and_round_trip() -> None:
     cam = CameraModel.from_hfov(1280, 720, 70.0, height_m=1.22)
     drv, fake = make_driver(cam=cam)
     uv = drv.project_to_image(np.array([[20.0, 0.0, 0.0], [20.0, 2.0, 0.0], [20.0, -2.0, 0.0], [-5.0, 0.0, 0.0]]))
-    assert uv[0, 0] == pytest.approx(cam.cx, abs=1e-6)  # 正前方在畫面中央
-    assert uv[1, 0] < cam.cx < uv[2, 0]  # y 左正 → 畫面左邊
-    assert uv[0, 1] > cam.cy  # 路面在地平線下方
-    assert np.isnan(uv[3]).all()  # 相機後方
+    assert uv[0, 0] == pytest.approx(cam.cx, abs=1e-6)  # straight ahead is at the frame center
+    assert uv[1, 0] < cam.cx < uv[2, 0]  # y left positive -> left side of the frame
+    assert uv[0, 1] > cam.cy  # road surface below the horizon
+    assert np.isnan(uv[3]).all()  # behind the camera
     pts = np.array([[15.0, 1.0, 0.2], [50.0, -3.0, -0.4]])
     np.testing.assert_allclose(ego_to_calib(calib_to_ego(pts, 1.22), 1.22), pts)
     np.testing.assert_allclose(drv.project_to_image(pts), project_calib(cam, ego_to_calib(pts, 1.22)))
-    # 不同輸出解析度：等比例
+    # different output resolution: proportional
     np.testing.assert_allclose(drv.project_to_image(pts, 640, 360), drv.project_to_image(pts) / 2, rtol=1e-9)
 
 
@@ -181,9 +181,9 @@ def test_camera_helpers() -> None:
     cam = CameraModel.from_hfov(1920, 1080, 90.0)
     assert cam.fx == pytest.approx(960.0) and cam.hfov_deg == pytest.approx(90.0)
     assert cam.scaled(1280, 720).hfov_deg == pytest.approx(90.0)
-    up = cam.replace(pitch_deg=5.0)  # 鏡頭往下看 → 消失點在中心上方
+    up = cam.replace(pitch_deg=5.0)  # camera pitched down -> vanishing point above center
     assert up.vanishing_point()[1] < cam.cy
-    left = cam.replace(yaw_deg=3.0)  # 鏡頭往左 → 消失點在中心右方
+    left = cam.replace(yaw_deg=3.0)  # camera turned left -> vanishing point right of center
     assert left.vanishing_point()[0] > cam.cx
     est = cam.with_vanishing_point(*cam.replace(pitch_deg=2.0, yaw_deg=-1.5).vanishing_point())
     assert est.pitch_deg == pytest.approx(2.0, abs=1e-6) and est.yaw_deg == pytest.approx(-1.5, abs=1e-6)
@@ -213,7 +213,7 @@ def test_make_camera_and_confidence_mapping() -> None:
     assert confidence_from_score(ModelConstants.RYG_YELLOW) == pytest.approx(0.3)
     assert confidence_from_score(1.0) == 0.0 and confidence_from_score(float("nan")) == 0.0
     s = np.linspace(0, 0.3, 50)
-    assert np.all(np.diff([confidence_from_score(x) for x in s]) <= 0)  # 單調
+    assert np.all(np.diff([confidence_from_score(x) for x in s]) <= 0)  # monotonic
 
 
 def test_confidence_fields_types() -> None:

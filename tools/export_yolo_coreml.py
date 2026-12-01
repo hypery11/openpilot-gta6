@@ -1,20 +1,20 @@
-"""把 Ultralytics YOLO（優先 YOLO26n，否則 YOLO11n）匯出成 Core ML（FP16 ML Program）。
+"""Export Ultralytics YOLO (YOLO26n preferred, otherwise YOLO11n) to Core ML (FP16 ML Program).
 
-用法（只有匯出時需要 ultralytics/torch；執行期只用 coremltools）：
+Usage (ultralytics/torch are needed only for the export; at runtime only coremltools is used):
 
     uv run --with ultralytics python tools/export_yolo_coreml.py
     uv run --with ultralytics python tools/export_yolo_coreml.py --imgsz 384 640 --max-det 100
     uv run --with ultralytics python tools/export_yolo_coreml.py --model yolo11n --raw
 
-設計重點：
-- 輸入是 float16 張量 (1, 3, H, W)、BGR、0..255（不是 Core ML ImageType），所以執行期不需要 Pillow，
-  直接把 numpy 陣列餵給 coremltools；BGR→RGB 與 /255 在模型內完成。
-- YOLO26 的 one-to-one（end-to-end）頭本身就不需要 NMS：模型內做 top-k，輸出 (1, max_det, 6)
-  = [x1, y1, x2, y2, conf, cls]（輸入影像像素座標）。這就是「NMS 在模型內」。
-- YOLO11 或 --raw：輸出 (1, 4+nc, N) 的原始預測 [cx, cy, w, h, 類別分數…]，執行期用 cv2 做 NMS。
-- coremltools 9.0 的 torch 前端與 numpy ≥ 2.4 不相容（apple/coremltools#2633），
-  偵測到時會自動以 `uv run --with ultralytics --with "numpy<=2.3.5"` 重新執行本腳本（不改 pyproject/uv.lock）。
-- 輸出：models/yolo/<名稱>_<H>x<W>.mlpackage 與同名 .json（類別、輸入格式、輸出格式）。
+Design notes:
+- The input is a float16 tensor (1, 3, H, W), BGR, 0..255 (not a Core ML ImageType), so the runtime needs no Pillow
+  and feeds numpy arrays straight to coremltools; BGR→RGB and /255 happen inside the model.
+- YOLO26's one-to-one (end-to-end) head needs no NMS by design: top-k runs inside the model, output (1, max_det, 6)
+  = [x1, y1, x2, y2, conf, cls] (input image pixel coordinates). That is "NMS inside the model".
+- YOLO11 or --raw: outputs raw predictions (1, 4+nc, N) [cx, cy, w, h, class scores…]; the runtime does NMS with cv2.
+- coremltools 9.0's torch frontend is incompatible with numpy ≥ 2.4 (apple/coremltools#2633);
+  when detected, this script re-runs itself with `uv run --with ultralytics --with "numpy<=2.3.5"` (pyproject/uv.lock untouched).
+- Output: models/yolo/<name>_<H>x<W>.mlpackage plus a .json with the same name (classes, input format, output format).
 """
 
 from __future__ import annotations
@@ -44,17 +44,17 @@ def _numpy_too_new() -> bool:
 def _reexec_with_old_numpy() -> None:
     uv = shutil.which("uv")
     if uv is None:
-        sys.exit('numpy 太新（coremltools#2633）。請改用：uv run --with ultralytics --with "numpy<=2.3.5" python tools/export_yolo_coreml.py')
+        sys.exit('numpy is too new (coremltools#2633). Use instead: uv run --with ultralytics --with "numpy<=2.3.5" python tools/export_yolo_coreml.py')
     cmd = [uv, "run", "--with", "ultralytics", "--with", "numpy<=2.3.5", "python", str(Path(__file__).resolve()), *sys.argv[1:]]
-    print("[export] numpy ≥ 2.4 會讓 coremltools 的 torch 轉換失敗，改用 numpy<=2.3.5 重新執行…", flush=True)
+    print("[export] numpy ≥ 2.4 breaks coremltools' torch conversion; re-running with numpy<=2.3.5…", flush=True)
     env = dict(os.environ, **{REEXEC_ENV: "1"})
-    env.pop("VIRTUAL_ENV", None)  # 外層 uv 的暫時環境，留著只會讓內層 uv 印警告
+    env.pop("VIRTUAL_ENV", None)  # the outer uv's temporary environment; keeping it only makes the inner uv print warnings
     sys.exit(subprocess.call(cmd, cwd=str(ROOT), env=env))
 
 
 def _load_ultralytics(model_name: str):
-    """回傳 (YOLO 物件, 實際使用的模型名稱)。權重下載到 models/yolo/。"""
-    os.environ.setdefault("YOLO_AUTOINSTALL", "false")  # 不讓 ultralytics 自己 pip install 東西
+    """Return (YOLO object, name of the model actually used). Weights are downloaded to models/yolo/."""
+    os.environ.setdefault("YOLO_AUTOINSTALL", "false")  # do not let ultralytics pip install things on its own
     os.environ.setdefault("YOLO_OFFLINE", "false")
     from ultralytics import YOLO
 
@@ -65,7 +65,7 @@ def _load_ultralytics(model_name: str):
         w = MODEL_DIR / f"{name}.pt"
         try:
             if not w.exists():
-                # ultralytics 會依檔名從官方 assets 下載；先在 models/yolo 內下載
+                # ultralytics downloads from the official assets by file name; download inside models/yolo
                 cwd = os.getcwd()
                 os.chdir(MODEL_DIR)
                 try:
@@ -75,21 +75,21 @@ def _load_ultralytics(model_name: str):
             else:
                 y = YOLO(str(w))
             return y, name
-        except Exception as e:  # noqa: BLE001 - 這個 ultralytics 版本可能不認得 yolo26
-            print(f"[export] 無法載入 {name}：{e}", flush=True)
+        except Exception as e:  # noqa: BLE001 - this ultralytics version may not know yolo26
+            print(f"[export] cannot load {name}: {e}", flush=True)
             last_err = e
-    raise SystemExit(f"沒有可用的 YOLO 權重：{last_err}")
+    raise SystemExit(f"no usable YOLO weights: {last_err}")
 
 
 def _prepare(model, imgsz: tuple[int, int], max_det: int, end2end: bool):
-    """仿照 ultralytics Exporter 的前處理：fuse、匯出旗標、int32 gather。"""
+    """Mirror the ultralytics Exporter preparation: fuse, export flags, int32 gather."""
     import torch
     from ultralytics.nn.modules import C2f, SPPF
     from ultralytics.nn.modules.head import Detect
 
     try:
         from ultralytics.utils.export.coreml import _coreml_gather
-    except ImportError:  # 舊版 ultralytics
+    except ImportError:  # older ultralytics
 
         def _coreml_gather(self, x, index):
             return x[torch.arange(x.shape[0])[..., None], index]
@@ -125,14 +125,14 @@ def _prepare(model, imgsz: tuple[int, int], max_det: int, end2end: bool):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="auto", help="yolo26n / yolo11n / auto（預設：先試 yolo26n）")
-    ap.add_argument("--imgsz", type=int, nargs=2, default=[384, 640], metavar=("H", "W"), help="輸入高 寬（32 的倍數）")
-    ap.add_argument("--max-det", type=int, default=100, help="end-to-end 頭的 top-k 數量")
-    ap.add_argument("--raw", action="store_true", help="輸出原始預測（執行期做 NMS），即使模型有 end-to-end 頭")
-    ap.add_argument("--fp32-input", action="store_true", help="輸入用 float32（預設 float16）")
-    ap.add_argument("--out", default=str(MODEL_DIR), help="輸出資料夾")
-    ap.add_argument("--name", default="", help="輸出檔名（不含副檔名）；預設 <model>_<H>x<W>[_raw]")
-    ap.add_argument("--no-verify", action="store_true", help="略過與 PyTorch 輸出的比對")
+    ap.add_argument("--model", default="auto", help="yolo26n / yolo11n / auto (default: try yolo26n first)")
+    ap.add_argument("--imgsz", type=int, nargs=2, default=[384, 640], metavar=("H", "W"), help="input height width (multiples of 32)")
+    ap.add_argument("--max-det", type=int, default=100, help="top-k count of the end-to-end head")
+    ap.add_argument("--raw", action="store_true", help="output raw predictions (NMS at runtime) even if the model has an end-to-end head")
+    ap.add_argument("--fp32-input", action="store_true", help="float32 input (default float16)")
+    ap.add_argument("--out", default=str(MODEL_DIR), help="output folder")
+    ap.add_argument("--name", default="", help="output file name (no extension); default <model>_<H>x<W>[_raw]")
+    ap.add_argument("--no-verify", action="store_true", help="skip the comparison with the PyTorch output")
     args = ap.parse_args()
 
     if _numpy_too_new() and not os.environ.get(REEXEC_ENV):
@@ -145,7 +145,7 @@ def main() -> int:
 
     H, W = args.imgsz
     if H % 32 or W % 32:
-        sys.exit("imgsz 必須是 32 的倍數")
+        sys.exit("imgsz must be multiples of 32")
     y, name = _load_ultralytics(args.model)
     import ultralytics
 
@@ -154,7 +154,7 @@ def main() -> int:
     print(f"[export] {name}  end2end={e2e}  imgsz={H}x{W}  ultralytics={ultralytics.__version__} torch={torch.__version__} coremltools={ct.__version__}")
 
     class Wrap(torch.nn.Module):
-        """輸入 BGR 0..255 → 模型要的 RGB 0..1。"""
+        """Input BGR 0..255 → the RGB 0..1 the model expects."""
 
         def __init__(self, net):
             super().__init__()
@@ -205,7 +205,7 @@ def main() -> int:
         shutil.rmtree(pkg)
     mlm.save(str(pkg))
     (out_dir / f"{stem}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
-    print(f"[export] 轉換 {time.time() - t0:.1f} s → {pkg}  輸出形狀 {ref_shape}")
+    print(f"[export] converted in {time.time() - t0:.1f} s → {pkg}  output shape {ref_shape}")
 
     if not args.no_verify:
         _verify(w, pkg, H, W, e2e, in_dtype)
@@ -213,7 +213,7 @@ def main() -> int:
 
 
 def _verify(w, pkg: Path, H: int, W: int, e2e: bool, in_dtype) -> None:
-    """用 ultralytics 內附的 bus.jpg 比對 PyTorch 與 Core ML 的輸出。"""
+    """Compare PyTorch and Core ML outputs on the bus.jpg bundled with ultralytics."""
     import numpy as np
     import torch
 
@@ -227,7 +227,7 @@ def _verify(w, pkg: Path, H: int, W: int, e2e: bool, in_dtype) -> None:
     except Exception:  # noqa: BLE001
         img = None
     if img is None:
-        print("[verify] 找不到 bus.jpg，略過")
+        print("[verify] bus.jpg not found, skipping")
         return
     h0, w0 = img.shape[:2]
     r = min(W / w0, H / h0)
@@ -244,14 +244,14 @@ def _verify(w, pkg: Path, H: int, W: int, e2e: bool, in_dtype) -> None:
     if e2e:
         a, b = ref[0], got[0]
         ka, kb = a[a[:, 4] > 0.3], b[b[:, 4] > 0.3]
-        print(f"[verify] PyTorch {len(ka)} 個、Core ML {len(kb)} 個（conf>0.3）")
+        print(f"[verify] PyTorch {len(ka)}, Core ML {len(kb)} detections (conf>0.3)")
         for row in kb:
             d = np.abs(ka[:, :4] - row[:4]).max(axis=1) if len(ka) else np.array([np.inf])
             j = int(np.argmin(d))
-            print(f"  cls={int(row[5]):2d} conf={row[4]:.2f}  與 PyTorch 最大框差 {d[j]:.1f} px")
+            print(f"  cls={int(row[5]):2d} conf={row[4]:.2f}  max box difference from PyTorch {d[j]:.1f} px")
     else:
         diff = np.abs(ref - got)
-        print(f"[verify] 原始輸出最大差 {diff.max():.3f}、平均差 {diff.mean():.4f}")
+        print(f"[verify] raw output max difference {diff.max():.3f}, mean difference {diff.mean():.4f}")
 
 
 if __name__ == "__main__":

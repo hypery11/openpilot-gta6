@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 用 profile 的鏡頭幾何與埠啟動內建模擬器（和 OPGTA6_PROFILE=... opbridge/launch_op.sh 配對）
-# 用法：opbridge/sim.sh simgta-vcam [--npc 6 --duration 1800 ...其他 opgta6.sim 參數]
+# Start the built-in simulator with the profile's camera geometry
+# and ports (pairs with OPGTA6_PROFILE=... opbridge/launch_op.sh)
+# Usage: opbridge/sim.sh simgta-vcam [--npc 6 --duration 1800 ...other opgta6.sim args]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../scripts/opdir.sh

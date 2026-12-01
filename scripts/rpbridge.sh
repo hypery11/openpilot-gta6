@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 執行 rpbridge（不用記它裝在哪）：scripts/rpbridge.sh discover｜register …｜run --wake｜selftest
+# Run rpbridge without remembering where it is installed: scripts/rpbridge.sh discover | register … | run --wake | selftest
 set -euo pipefail
 # shellcheck source=rpbridge_bin.sh
 source "$(dirname "${BASH_SOURCE[0]}")/rpbridge_bin.sh"

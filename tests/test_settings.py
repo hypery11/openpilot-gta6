@@ -1,4 +1,4 @@
-"""opbridge/settings.py：疊加順序、嚴格檢查、熱重載（就地修改、只動有變的欄位、固定值、需要重啟的欄位）。"""
+"""opbridge/settings.py: layering order, strict checks, hot reload (in-place edits, only changed fields, pinned values, restart-required fields)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from opbridge.aeb import Aeb
 
 def _write(p: Path, text: str) -> None:
     p.write_text(text)
-    # 同一秒內連寫兩次：mtime_ns 也可能一樣（檔案系統精度）→ 往後推，確定看得到變化
+    # two writes within the same second: mtime_ns may also be equal (filesystem resolution) -> push it later so the change is visible
     t = time.time() + (getattr(_write, "n", 0) + 1)
     _write.n = getattr(_write, "n", 0) + 1
     os.utime(p, (t, t))
@@ -66,19 +66,19 @@ def test_hot_reload_changes_the_live_component_in_place(tmp_path):
     _write(team, "[recovery]\nreverse_s = 4.5\n[aeb]\nttc_brake_s = 2.0\n")
     msgs = s.poll(now=10.0)
     assert any("recovery.reverse_s: 3.0 -> 4.5" in m for m in msgs)
-    assert rec.cfg.reverse_s == 4.5 and aeb.cfg.ttc_brake_s == 2.0  # 同一個實例：元件立刻看到
+    assert rec.cfg.reverse_s == 4.5 and aeb.cfg.ttc_brake_s == 2.0  # same instance: components see it immediately
     assert "Settings reloaded" in s.notice_text(11.0) and s.notice_text(20.0) == ""
-    assert s.poll(now=12.0) == []  # 沒再改 → 不做事
+    assert s.poll(now=12.0) == []  # no further change -> nothing to do
 
 
 def test_reload_keeps_runtime_learned_values_and_reverts_removed_keys(tmp_path):
     s, team, _, _ = _s(tmp_path, team="[follow]\npredict_s = 0.9\n[aeb]\nttc_brake_s = 2.0\n")
-    s["follow"].predict_s = 1.234  # 執行中學到（轉向辨識寫回）
-    _write(team, "[follow]\npredict_s = 0.9\n")  # 只拿掉 aeb.ttc_brake_s
+    s["follow"].predict_s = 1.234  # learned at runtime (written back by steering identification)
+    _write(team, "[follow]\npredict_s = 0.9\n")  # only aeb.ttc_brake_s removed
     s.poll()
-    assert s["follow"].predict_s == 1.234  # 檔案裡沒變的欄位不動
-    assert s["aeb"].ttc_brake_s == st.SECTIONS["aeb"]().ttc_brake_s  # 拿掉的回到預設
-    assert s.configured("follow", "predict_s") == 0.9  # 「重來」時回到設定檔的值
+    assert s["follow"].predict_s == 1.234  # fields unchanged in the file are left alone
+    assert s["aeb"].ttc_brake_s == st.SECTIONS["aeb"]().ttc_brake_s  # removed ones go back to the default
+    assert s.configured("follow", "predict_s") == 0.9  # a "reset" goes back to the config file value
 
 
 def test_pinned_restart_only_and_bad_reload(tmp_path):
@@ -89,7 +89,7 @@ def test_pinned_restart_only_and_bad_reload(tmp_path):
     assert s["pedals"].throttle_max == 0.75 and any("kept" in m for m in msgs)
     assert s["gain_adapt"].bands != ((1.0, 2.0),) and any("needs a restart" in m for m in msgs)
     assert any("[run]" in m and "restart" in m for m in msgs)
-    _write(team, "[pedals]\nthrottle_max = \n")  # 存到一半的壞檔
+    _write(team, "[pedals]\nthrottle_max = \n")  # a half-saved broken file
     msgs = s.poll()
     assert msgs and "keeping the previous values" in msgs[0] and s["pedals"].throttle_max == 0.75
 
@@ -125,6 +125,6 @@ def test_template_lists_every_field_and_parses_when_uncommented():
     parsed = tomllib.loads("\n".join(f"[{k}]\n" + "\n".join(v) for k, v in tables.items()))
     for name, cls in st.SECTIONS.items():
         assert set(parsed[name]) == {f.name for f in dataclasses.fields(cls)}
-    # 取消註解的模板本身就是合法的設定（值 = 預設值）
+    # the template with comments removed is itself a valid config (values = defaults)
     s = st.Settings(files=[], sets=[f"{n}.{k}={st._toml(v)}" for n, kv in parsed.items() for k, v in kv.items()])
     assert all(src == "--set" for src in s.source.values())

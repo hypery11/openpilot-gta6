@@ -1,9 +1,9 @@
-"""真值參考駕駛（作弊）：讀模擬器 UDP 真值 → pure pursuit＋速度控制 → CommandSender 送指令。
+"""Ground-truth reference driver (cheating): read the simulator's UDP ground truth -> pure pursuit + speed control -> send commands with CommandSender.
 
-用途：不經感知，驗證模擬器的閉迴路（延遲、仲裁、協定）並當控制層的對照組。
-可用 --gt-delay-ms 人為延後真值，模擬感知延遲。
+Purpose: verify the simulator's closed loop (latency, arbitration, protocol) without perception, and serve as a baseline for the control layer.
+--gt-delay-ms artificially delays the ground truth to simulate perception latency.
 
-    uv run python -m opgta6.sim &                     # 另一個終端機
+    uv run python -m opgta6.sim &                     # in another terminal
     uv run python -m opgta6.sim.gt_driver --duration 120
 """
 
@@ -25,7 +25,7 @@ from .vehicle import VehicleParams, speed_reduction
 
 
 class GtReceiver:
-    """背景執行緒收真值 JSON，保留最近幾秒（依 t_ns 查詢）。"""
+    """Background thread receiving ground-truth JSON, keeping the last few seconds (queried by t_ns)."""
 
     def __init__(self, host: str = P.DEFAULT_HOST, port: int = GT_PORT, keep_s: float = 3.0) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -83,7 +83,7 @@ class GtReceiver:
 
 
 class GtDriver:
-    """pure pursuit（追右車道中心）＋曲率前饋換算搖桿 + 速度 P 控制（R2/L2 互斥）。"""
+    """Pure pursuit (tracking the right lane center) + curvature feedforward converted to stick + speed P control (R2/L2 mutually exclusive)."""
 
     def __init__(
         self,
@@ -125,9 +125,9 @@ class GtDriver:
         if a_cmd > 0.05:
             r2 = min(1.0, a_cmd / 3.0 + (0.1 if v > 10 else 0.0))
             if v < 2.0:
-                r2 = min(r2, 0.5)  # 起步不要全油門
+                r2 = min(r2, 0.5)  # no full throttle when starting off
         elif a_cmd < -0.4:
-            l2 = min(1.0, -a_cmd / 8.0) if v > 0.6 else 0.0  # 快停時放開 L2，避免倒車
+            l2 = min(1.0, -a_cmd / 8.0) if v > 0.6 else 0.0  # release L2 when nearly stopped, to avoid reversing
         return P.Pad(lx=P.stick_from_float(stick), r2=P.trigger_from_float(r2), l2=P.trigger_from_float(l2))
 
 
@@ -157,18 +157,18 @@ def drive(cmd_port: int, gt_port: int, duration: float, rate_hz: float = 60.0, g
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m opgta6.sim.gt_driver", description="用模擬器真值開車（參考控制器）")
+    ap = argparse.ArgumentParser(prog="python -m opgta6.sim.gt_driver", description="Drive using simulator ground truth (reference controller)")
     ap.add_argument("--host", default=P.DEFAULT_HOST)
     ap.add_argument("--cmd-port", type=int, default=P.CMD_PORT)
     ap.add_argument("--gt-port", type=int, default=GT_PORT)
     ap.add_argument("--duration", type=float, default=60.0)
     ap.add_argument("--rate", type=float, default=60.0)
-    ap.add_argument("--speed", type=float, default=18.0, help="目標車速 m/s")
-    ap.add_argument("--gt-delay-ms", type=float, default=0.0, help="人為延後真值（模擬感知延遲）")
+    ap.add_argument("--speed", type=float, default=18.0, help="target speed m/s")
+    ap.add_argument("--gt-delay-ms", type=float, default=0.0, help="artificially delay ground truth (simulates perception latency)")
     a = ap.parse_args(argv)
     r = drive(a.cmd_port, a.gt_port, a.duration, a.rate, a.gt_delay_ms, a.speed, a.host)
     g = r["last_gt"] or {}
-    print(f"送出 {r['sent']} 筆指令、收到 {r['gt_received']} 筆真值；最後 v={g.get('v')} m/s s={g.get('s_m')} m e_lat={g.get('lat_offset_m')} m")
+    print(f"sent {r['sent']} commands, received {r['gt_received']} ground-truth packets; last v={g.get('v')} m/s s={g.get('s_m')} m e_lat={g.get('lat_offset_m')} m")
     return 0
 
 

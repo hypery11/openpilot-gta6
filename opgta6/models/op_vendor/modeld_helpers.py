@@ -1,11 +1,11 @@
 # ---------------------------------------------------------------------------
-# 來源：commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
-#       openpilot/selfdrive/modeld/modeld.py         get_action_from_model()、常數
-#       openpilot/selfdrive/modeld/fill_model_msg.py PublishState、hardBrakePredicted、confidence
-# Copyright (c) 2018, Comma.ai, Inc.  MIT License（全文見本目錄 LICENSE）
-# 修改：拿掉 capnp / cereal（log.ModelDataV2.Action 換成 dataclass Action；
-#       fill_model_msg 只保留 hardBrakePredicted 與 confidence 的計算，改成回傳值），
-#       數值邏輯逐行保留。座標仍是 openpilot 慣例（曲率右轉為正），轉換在 c4g/models/openpilot.py。
+# Source: commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
+#       openpilot/selfdrive/modeld/modeld.py         get_action_from_model(), constants
+#       openpilot/selfdrive/modeld/fill_model_msg.py PublishState, hardBrakePredicted, confidence
+# Copyright (c) 2018, Comma.ai, Inc.  MIT License (full text in LICENSE in this directory)
+# Changes: capnp / cereal removed (log.ModelDataV2.Action replaced by dataclass Action;
+#       fill_model_msg keeps only the hardBrakePredicted and confidence computation, now returned as values);
+#       numeric logic kept line by line. Coordinates still follow openpilot conventions (curvature positive for right turns); conversion is in opgta6/models/openpilot.py.
 # ---------------------------------------------------------------------------
 from dataclasses import dataclass
 
@@ -21,7 +21,7 @@ MIN_LAT_CONTROL_SPEED = 0.3
 
 @dataclass
 class Action:
-  """log.ModelDataV2.Action 的替身（欄位名稱沿用 capnp）。"""
+  """Stand-in for log.ModelDataV2.Action (field names kept from capnp)."""
   desiredCurvature: float = 0.0
   desiredAcceleration: float = 0.0
   shouldStop: bool = False
@@ -64,9 +64,9 @@ class PublishState:
 
 def update_meta(net_output_data: dict[str, np.ndarray], publish_state: PublishState,
                 vipc_frame_id: int) -> tuple[bool, str, float]:
-  """fill_model_msg() 的 hardBrakePredicted 與 confidence 段落。
+  """The hardBrakePredicted and confidence sections of fill_model_msg().
 
-  回傳 (hard_brake_predicted, confidence_class, score)；confidence_class ∈ {"green","yellow","red"}。
+  Returns (hard_brake_predicted, confidence_class, score); confidence_class in {"green","yellow","red"}.
   """
   publish_state.prev_brake_5ms2_probs[:-1] = publish_state.prev_brake_5ms2_probs[1:]
   publish_state.prev_brake_5ms2_probs[-1] = net_output_data['meta'][0,Meta.HARD_BRAKE_5][0]

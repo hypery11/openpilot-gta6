@@ -12,7 +12,7 @@ spec.loader.exec_module(sysid)
 
 
 def synth_rows(v=12.0, dead=0.25, tau=0.22, gain=None, noise=0.002, seed=0, t0=0.0):
-    """合成一次 record：每個階躍段的偏航率 = 一階延遲響應（含死時間）。"""
+    """Synthesize one record: the yaw rate in each step segment = first-order lag response (with dead time)."""
     rng = np.random.default_rng(seed)
     g = proxy_gain(v) if gain is None else gain
     rows, t = [], t0
@@ -26,7 +26,7 @@ def synth_rows(v=12.0, dead=0.25, tau=0.22, gain=None, noise=0.002, seed=0, t0=0
                 hist.append((t, steer))
                 past = [s for (tt, s) in hist if tt <= t - dead]
                 u_eff = past[-1] if past else 0.0
-                target = -u_eff * g * v  # 搖桿右 → 曲率負 → 偏航率負
+                target = -u_eff * g * v  # stick right -> negative curvature -> negative yaw rate
                 yaw += (target - yaw) * dt / tau
                 rows.append({"t": t, "t_cap": t, "v": v + rng.normal(0, 0.05), "yaw": yaw + rng.normal(0, noise),
                              "steer": steer, "thr": 0.3, "brk": 0.0, "phase": "steps"})
@@ -60,7 +60,7 @@ def test_fit_writes_gain_table(tmp_path):
     a = A()
     a.files = files
     a.out = str(tmp_path / "gains.json")
-    sysid.ROOT = Path("/")  # 讓 out 用絕對路徑
+    sysid.ROOT = Path("/")  # make out use an absolute path
     sysid.cmd_fit(a)
     from opgta6.control.vehicle import GainTable
 

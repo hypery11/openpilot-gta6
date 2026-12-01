@@ -1,20 +1,20 @@
-"""openpilot 駕駛模型（driving_supercombo.onnx）的推論後端。
+"""Inference backends for the openpilot driving model (driving_supercombo.onnx).
 
-- "ort-cpu"    ：onnxruntime CPUExecutionProvider（一定能跑）。
-- "ort-coreml" ：onnxruntime CoreMLExecutionProvider（MLProgram）；ORT 1.32 實測整張圖只有
-                 uint8 影像佇列那 11 個節點（Slice/Gather/Concat/Reshape/Unsqueeze/Cast）留在 CPU，
-                 其餘 447 個（含 Where、Expand、GatherND）都進 CoreML。
-                 預設 MLComputeUnits=CPUAndGPU：在真實畫面上與 ort-cpu 數值一致（曲率相關係數 1.0000）。
-                 ALL 長時距路徑會漂（10 s 處 p99 差 11 m）；CPUAndNeuralEngine / CPUOnly 是 fp16
-                 累加，結果明顯錯誤（加速度相關係數只剩 0.12），不要用。NeuralNetwork 格式不支援
-                 fp16 張量，幾乎全部退回 CPU。
-- "tinygrad"   ：tinygrad（預設 DEV=METAL），openpilot 在 macOS 上就是這樣跑；
-                 不在專案依賴裡，用 `uv run --with "tinygrad @ git+...@<commit>"` 臨時加進來（見 README_TINYGRAD）。
+- "ort-cpu"    : onnxruntime CPUExecutionProvider (always works).
+- "ort-coreml" : onnxruntime CoreMLExecutionProvider (MLProgram); measured on ORT 1.32, only the 11 nodes of
+                 the uint8 image queue (Slice/Gather/Concat/Reshape/Unsqueeze/Cast) stay on CPU;
+                 the other 447 (including Where, Expand, GatherND) all go to CoreML.
+                 Default MLComputeUnits=CPUAndGPU: numerically matches ort-cpu on real footage (curvature correlation 1.0000).
+                 ALL drifts on long-horizon paths (p99 difference 11 m at 10 s); CPUAndNeuralEngine / CPUOnly accumulate
+                 in fp16 and are clearly wrong (acceleration correlation only 0.12); don't use them. The NeuralNetwork
+                 format doesn't support fp16 tensors, so nearly everything falls back to CPU.
+- "tinygrad"   : tinygrad (default DEV=METAL), which is how openpilot runs on macOS;
+                 not a project dependency; add it temporarily with `uv run --with "tinygrad @ git+...@<commit>"` (see README_TINYGRAD).
 
-每個後端都提供：
+Every backend provides:
     input_specs: dict[name, (shape, np.dtype)]
     output_names: tuple[str, ...]
-    metadata: dict[str, str]（ONNX metadata_props：output_slices、model_checkpoint）
+    metadata: dict[str, str] (ONNX metadata_props: output_slices, model_checkpoint)
     run(feeds: dict[name, ndarray]) -> dict[name, ndarray]
 """
 
@@ -33,16 +33,16 @@ import numpy as np
 
 BACKENDS = ("ort-cpu", "ort-coreml", "tinygrad")
 
-# 與 openpilot 釘選版本一致的 tinygrad（openpilot/tinygrad_repo submodule）
+# tinygrad matching openpilot's pinned version (openpilot/tinygrad_repo submodule)
 TINYGRAD_PIN = "ec91b74b5b6b0fc924b72d3f27689679ca2438b9"
 README_TINYGRAD = f"""\
-tinygrad 不在專案的 uv.lock 裡。不動專案 venv 的跑法（uv 會建立臨時環境）：
+tinygrad is not in the project's uv.lock. To run without touching the project venv (uv creates a temporary environment):
 
     uv run --with "tinygrad @ git+https://github.com/tinygrad/tinygrad.git@{TINYGRAD_PIN}" \\
         tools/bench_openpilot.py --backends tinygrad
 
-或 PyPI 版：uv run --with tinygrad==0.14.0 ...（不保證與 openpilot 釘選版本行為相同）。
-macOS 上 openpilot 用的環境變數：DEV=METAL JIT=2（JIT=2 關掉 graph batching，避免換 buffer 後輸出錯誤）。
+Or the PyPI release: uv run --with tinygrad==0.14.0 ... (not guaranteed to behave the same as openpilot's pinned version).
+Environment variables openpilot uses on macOS: DEV=METAL JIT=2 (JIT=2 disables graph batching, avoiding wrong outputs after buffer swaps).
 """
 
 
@@ -56,7 +56,7 @@ class ModelRunner(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# ONNX metadata（不依賴 onnx 套件：只解析 ModelProto 最外層的 metadata_props）
+# ONNX metadata (no dependency on the onnx package: parses only the top-level metadata_props of ModelProto)
 # ---------------------------------------------------------------------------
 def _read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
     result = shift = 0
@@ -70,7 +70,7 @@ def _read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
 
 
 def read_onnx_metadata(path: str | Path) -> dict[str, str]:
-    """ModelProto field 14 = metadata_props（StringStringEntryProto: key=1, value=2）。"""
+    """ModelProto field 14 = metadata_props (StringStringEntryProto: key=1, value=2)."""
     with open(path, "rb") as f:
         data = memoryview(f.read())
     pos, n, out = 0, len(data), {}
@@ -99,24 +99,24 @@ def read_onnx_metadata(path: str | Path) -> dict[str, str]:
                 out[key] = value
             pos += length
         else:
-            raise ValueError(f"無法解析的 protobuf wire type {wire}")
+            raise ValueError(f"cannot parse protobuf wire type {wire}")
     return out
 
 
 class _SliceOnlyUnpickler(pickle.Unpickler):
-    """output_slices 是 base64 pickle（dict[str, slice]）；只允許 builtins.slice，避免任意程式碼。"""
+    """output_slices is a base64 pickle (dict[str, slice]); only builtins.slice is allowed, to prevent arbitrary code."""
 
     def find_class(self, module: str, name: str) -> Any:
         if module == "builtins" and name == "slice":
             return slice
-        raise pickle.UnpicklingError(f"output_slices 含不允許的型別 {module}.{name}")
+        raise pickle.UnpicklingError(f"output_slices contains a disallowed type {module}.{name}")
 
 
 def decode_output_slices(metadata: dict[str, str]) -> dict[str, slice]:
     raw = base64.b64decode(metadata["output_slices"])
     slices = _SliceOnlyUnpickler(io.BytesIO(raw)).load()
     if not isinstance(slices, dict) or not all(isinstance(v, slice) for v in slices.values()):
-        raise ValueError("output_slices 格式不符")
+        raise ValueError("output_slices has the wrong format")
     return slices
 
 
@@ -149,14 +149,14 @@ class OrtRunner:
             providers: list[Any] = ["CPUExecutionProvider"]
         elif backend == "ort-coreml":
             if "CoreMLExecutionProvider" not in ort.get_available_providers():
-                raise RuntimeError("這個 onnxruntime 沒有 CoreMLExecutionProvider")
+                raise RuntimeError("this onnxruntime has no CoreMLExecutionProvider")
             opts = {"ModelFormat": coreml_format, "MLComputeUnits": coreml_units, "RequireStaticInputShapes": "1"}
             if coreml_cache_dir:
                 Path(coreml_cache_dir).mkdir(parents=True, exist_ok=True)
                 opts["ModelCacheDirectory"] = str(coreml_cache_dir)
             providers = [("CoreMLExecutionProvider", opts), "CPUExecutionProvider"]
         else:
-            raise ValueError(f"OrtRunner 不支援 {backend}")
+            raise ValueError(f"OrtRunner does not support {backend}")
         t0 = time.perf_counter()
         self.session = ort.InferenceSession(str(model_path), so, providers=providers)
         self.load_s = time.perf_counter() - t0
@@ -177,17 +177,17 @@ class OrtRunner:
 # tinygrad
 # ---------------------------------------------------------------------------
 class TinygradRunner:
-    """tinygrad OnnxRunner + TinyJit（與 tinygrad examples/openpilot/compile_onnx.py 相同的包法）。
+    """tinygrad OnnxRunner + TinyJit (wrapped the same way as tinygrad examples/openpilot/compile_onnx.py).
 
-    第一、二次呼叫會編譯 kernel 並擷取 JIT（數十秒），之後重播。
+    The first two calls compile kernels and capture the JIT (tens of seconds); later calls replay it.
     """
 
     def __init__(self, model_path: str | Path, device: str | None = None) -> None:
         device = device or os.environ.get("DEV") or ("METAL" if sys.platform == "darwin" else "CPU")
-        # 與 openpilot SConscript（Darwin）相同：
-        #   JIT=2 關掉 graph batching（換 buffer 後才不會算錯）
-        #   HCQ_RUNTIME_DEV=CPU:CLANG 用 Apple clang 編 CPU 輔助程式，不需要 libLLVM
-        # tinygrad 在 import 時就讀環境變數，所以這裡改用 Context 包住每一次呼叫，與 import 順序無關。
+        # Same as openpilot's SConscript (Darwin):
+        #   JIT=2 disables graph batching (so results stay correct after buffer swaps)
+        #   HCQ_RUNTIME_DEV=CPU:CLANG builds CPU helpers with Apple clang, no libLLVM needed
+        # tinygrad reads environment variables at import time, so wrap every call in a Context instead, independent of import order.
         self._ctx: dict[str, Any] = {"DEV": device, "JIT": int(os.environ.get("JIT", "2"))}
         if sys.platform == "darwin" and "HCQ_RUNTIME_DEV" not in os.environ:
             self._ctx["HCQ_RUNTIME_DEV"] = "CPU:CLANG"
@@ -195,8 +195,8 @@ class TinygradRunner:
             from tinygrad import Context, Device, Tensor, TinyJit
             from tinygrad.dtype import _to_np_dtype
             from tinygrad.nn.onnx import OnnxRunner
-        except ImportError as e:  # pragma: no cover - 依環境而定
-            raise ImportError("找不到 tinygrad。\n" + README_TINYGRAD) from e
+        except ImportError as e:  # pragma: no cover - depends on the environment
+            raise ImportError("tinygrad not found.\n" + README_TINYGRAD) from e
 
         self._Tensor, self._Context = Tensor, Context
         t0 = time.perf_counter()
@@ -233,4 +233,4 @@ def make_runner(model_path: str | Path, backend: str = "ort-cpu", **kw: Any) -> 
         return OrtRunner(model_path, backend, **kw)
     if backend == "tinygrad":
         return TinygradRunner(model_path, **kw)
-    raise ValueError(f"未知後端 {backend!r}；可用：{', '.join(BACKENDS)}")
+    raise ValueError(f"unknown backend {backend!r}; available: {', '.join(BACKENDS)}")

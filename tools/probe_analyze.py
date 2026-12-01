@@ -1,11 +1,11 @@
-"""離線分析 probe_drive.py 的錄影：整套感知逐張重播，印出各模組結果，存疊圖。
+"""Offline analysis of probe_drive.py recordings: replay the whole perception stack frame by frame, print each module's results, save overlays.
 
   uv run python tools/probe_analyze.py logs/probe_20261119_094124
   uv run python tools/probe_analyze.py logs/probe_… --start 120 --every 3 \\
       --set perception.cam_height_m=3.2 --set perception.cam_pitch_deg=9.3 --set perception.openpilot_shadow=false
-  uv run python tools/probe_analyze.py logs/probe_… --save 150,200,240   # 另存這幾張的疊圖
+  uv run python tools/probe_analyze.py logs/probe_… --save 150,200,240   # also save overlays of these frames
 
---set 跟 drive.py 一樣（KEY=VALUE，值用 TOML 語法）。--minimap 可指定另一份小地圖設定檔。
+--set works like drive.py (KEY=VALUE, values in TOML syntax). --minimap selects a different minimap config file.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def phase_of(t: int, phases: dict[str, int]) -> str:
 
 
 def route_y(mres, x_m: float) -> str:
-    """小地圖路線在前方 x_m 處的橫向位置（左正）。"""
+    """Lateral position (left positive) of the minimap route x_m ahead."""
     r = getattr(mres, "route_xy", None) if mres is not None and getattr(mres, "found", False) else None
     if r is None or len(r) < 2 or r[:, 0].max() < x_m:
         return "  -  "
@@ -55,10 +55,10 @@ def main() -> None:
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--end", type=int, default=None)
-    ap.add_argument("--every", type=int, default=1, help="每幾張印一行（感知仍逐張跑，遞迴狀態才正確）")
-    ap.add_argument("--save", default="", help="另存疊圖的影格編號（逗號分隔）")
-    ap.add_argument("--out", type=Path, default=None, help="疊圖資料夾（預設 probe 資料夾下的 analyze/）")
-    ap.add_argument("--no-detector", action="store_true", help="略過 YOLO（快一點）")
+    ap.add_argument("--every", type=int, default=1, help="print one line every N frames (perception still runs on every frame so recurrent state stays correct)")
+    ap.add_argument("--save", default="", help="frame numbers to save overlays for (comma-separated)")
+    ap.add_argument("--out", type=Path, default=None, help="overlay folder (default analyze/ inside the probe folder)")
+    ap.add_argument("--no-detector", action="store_true", help="skip YOLO (a bit faster)")
     args = ap.parse_args()
 
     meta = json.loads((args.probe / "meta.json").read_text())

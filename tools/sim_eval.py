@@ -1,9 +1,9 @@
-"""在模擬器上跑完整駕駛堆疊並打分（不需要 PS5）。
+"""Run the full driving stack in the simulator and score it (no PS5 needed).
 
   uv run python tools/sim_eval.py --seconds 90 --lateral minimap
   uv run python tools/sim_eval.py --seconds 90 --lateral lanes --set longitudinal.v_cruise=16
-會在背景啟動 opgta6.sim 與 opgta6.app.drive（--auto-engage、無視窗、獨立的共享記憶體與 port），
-收模擬器的真值，回報：行駛距離、車道中心誤差、出界秒數、碰撞、平均車速、自動駕駛時間比例。
+Starts opgta6.sim and opgta6.app.drive in the background (--auto-engage, no window, separate shared memory and ports),
+collects the simulator's ground truth, and reports: distance driven, lane-center error, seconds off the road, collisions, mean speed, share of time self-driving.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def main() -> None:
     ap.add_argument("--input-delay-ms", type=float, default=100)
     ap.add_argument("--pipeline-delay-ms", type=float, default=60)
     ap.add_argument("--start-s", type=float, default=0.0)
-    ap.add_argument("--set", action="append", default=[], help="傳給 opgta6.app.drive 的 --set")
+    ap.add_argument("--set", action="append", default=[], help="--set passed to opgta6.app.drive")
     ap.add_argument("--base-port", type=int, default=47400)
     ap.add_argument("--show-logs", action="store_true")
     args = ap.parse_args()
@@ -66,7 +66,7 @@ def main() -> None:
     time.sleep(2.0)
     drv = subprocess.Popen(drive_cmd, cwd=ROOT, stdout=out, stderr=out, env=env)
     rows = []
-    t_end = time.monotonic() + args.seconds + 8.0  # 前 8 秒給模型載入與暖機
+    t_end = time.monotonic() + args.seconds + 8.0  # the first 8 seconds are for model loading and warm-up
     try:
         while time.monotonic() < t_end:
             try:
@@ -91,10 +91,10 @@ def main() -> None:
         gt.close()
     ap_rows = [r for r in rows if (r.get("bridge") or {}).get("ap")]
     if not rows:
-        print("沒有收到模擬器真值（模擬器有啟動嗎？加 --show-logs 看輸出）")
+        print("no ground truth received from the simulator (did it start? add --show-logs to see its output)")
         return
     if not ap_rows:
-        print("自動駕駛從未啟用（加 --show-logs 看 drive 的輸出：感知是否載入、bridge 是否連上）")
+        print("self-driving never engaged (add --show-logs to see drive's output: did perception load, did the bridge connect)")
         return
     lat = [abs(r["lat_offset_m"]) for r in ap_rows if r.get("lat_offset_m") is not None]
     speeds = [r["v"] for r in ap_rows]
@@ -110,7 +110,7 @@ def main() -> None:
         "offroad_s": ap_rows[-1].get("offroad_s"), "collisions": ap_rows[-1].get("collisions"),
         "overrides": sum(1 for r in ap_rows if (r.get("bridge") or {}).get("override")),
     }
-    # 車速估計品質：drive 記錄的 v_est 對齊模擬器真值
+    # speed estimate quality: v_est logged by drive aligned with the simulator ground truth
     new_dirs = sorted(set(rec_root.glob("drive_*")) - before)
     if new_dirs:
         import numpy as np
@@ -126,7 +126,7 @@ def main() -> None:
             res["v_est_ratio_median"] = round(float(np.median(g / np.maximum(e, 0.1))), 3)
             res["v_est_abs_err_median"] = round(float(np.median(np.abs(e - g))), 2)
             res["record_dir"] = str(new_dirs[-1].relative_to(ROOT))
-        with open(new_dirs[-1] / "gt.jsonl", "w") as fh:  # 存真值，方便事後分析
+        with open(new_dirs[-1] / "gt.jsonl", "w") as fh:  # save the ground truth for later analysis
             for r in rows:
                 fh.write(json.dumps(r) + "\n")
     print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""opbridge 的 HUD：把 openpilot 看到的東西畫回遊戲畫面（追尾鏡頭），給人監看。
+"""opbridge HUD: draw what openpilot sees back onto the game picture (chase camera) for a human to monitor.
 
-run.py 每 0.1 s 用 UDP（127.0.0.1:HUD_PORT）送一包 JSON 狀態：模型的車道線／路緣／行駛路徑、前車、AEB、
-接合狀態、原因；tools/rp_view.py 收到就畫在畫面上（沒收到 = 只顯示原畫面）。畫面文字一律英文。
+Every 0.1 s run.py sends one JSON status packet over UDP (127.0.0.1:HUD_PORT): the model's lane lines / road edges / driving
+path, lead car, AEB, engagement state, reasons; tools/rp_view.py draws it on screen when received (nothing received = the
+plain picture only). All on-screen text is in English.
 
-座標：模型輸出在虛擬相機的 device frame（x 前、y 右、z 下，原點 = 虛擬相機）→ 車身 → 追尾鏡頭（俯角 = 線上校正值）。
+Coordinates: model output is in the virtual camera's device frame (x forward, y right, z
+down, origin = virtual camera) → body → chase camera (pitch = online calibration value).
 """
 
 from __future__ import annotations
@@ -19,14 +21,15 @@ import cv2
 import numpy as np
 
 HUD_PORT = 47110
-VIEW_PORT = 47111  # openpilot 實際看到的畫面（虛擬相機）的縮圖 JPEG
-ADVISOR_PORT = 47112  # 同一包 HUD 狀態給外接的顧問程式（選用，不在公開版本裡）
-ADVICE_PORT = 47113  # 外接顧問 → tools/rp_view.py：最新的建議（文字＋軌跡）
+VIEW_PORT = 47111  # thumbnail JPEG of what openpilot actually sees (virtual camera)
+ADVISOR_PORT = 47112  # the same HUD status packet for an external advisor program (optional, not in the public release)
+ADVICE_PORT = 47113  # external advisor → tools/rp_view.py: latest advice (text + trajectory)
 GREEN, WHITE, GRAY, RED, ORANGE, YELLOW = (80, 220, 80), (240, 240, 240), (160, 160, 160), (60, 60, 230), (0, 150, 255), (0, 220, 255)
 
 
 def _udp(send: bool) -> socket.socket:
-    """macOS 的 UDP 預設單包上限 9216 bytes（net.inet.udp.maxdgram／預設 buffer）：加大 buffer 才送得出 > 9 KB 的包。"""
+    """macOS limits a UDP datagram to 9216 bytes by default (net.inet.udp.maxdgram
+    / default buffer): enlarge the buffer to send packets > 9 KB."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF if send else socket.SO_RCVBUF, 1 << 20)
     return s
@@ -41,11 +44,12 @@ class HudSender:
         try:
             self.sock.sendto(json.dumps(pkt, separators=(",", ":")).encode(), self.addr)
         except OSError:
-            pass  # 沒人在看：無所謂
+            pass  # nobody watching: fine
 
 
 class HudReceiver:
-    """背景收最新一包；stale_s 內沒新包 → latest() 回 None（openpilot 沒在跑）。"""
+    """Receive the latest packet in the background; no new packet
+    within stale_s → latest() returns None (openpilot not running)."""
 
     def __init__(self, port: int = HUD_PORT, stale_s: float = 0.6) -> None:
         self.sock = _udp(False)
@@ -70,14 +74,15 @@ class HudReceiver:
 
 
 class ViewSender:
-    """run.py → 虛擬相機縮圖（JPEG，一包 < 60 KB）。"""
+    """run.py → virtual camera thumbnail (JPEG, < 60 KB per packet)."""
 
     def __init__(self, port: int = VIEW_PORT) -> None:
         self.sock = _udp(True)
         self.addr = ("127.0.0.1", port)
 
     def send(self, bgr: np.ndarray) -> None:
-        # 樹叢、草地細節多的畫面 JPEG 很大：品質一路降，還是太大就縮小一半（UDP 一包上限約 64 KB）
+        # Frames full of bushes and grass make large JPEGs: keep lowering
+        # quality, and if still too big halve the size (UDP packet limit ≈ 64 KB)
         small = cv2.resize(bgr, None, fx=0.6, fy=0.6, interpolation=cv2.INTER_AREA)
         for img, q in ((bgr, 70), (bgr, 50), (bgr, 35), (small, 50), (small, 30)):
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
@@ -90,7 +95,8 @@ class ViewSender:
 
 
 class ViewReceiver:
-    """背景收最新一張縮圖；stale_s 內沒有新的 → None（openpilot 沒在跑或不是虛擬相機）。"""
+    """Receive the latest thumbnail in the background; nothing new within
+    stale_s → None (openpilot not running or not using the virtual camera)."""
 
     def __init__(self, port: int = VIEW_PORT, stale_s: float = 1.0) -> None:
         self.sock = _udp(False)
@@ -122,19 +128,31 @@ class ViewReceiver:
         return self._img
 
 
-def view_thumbnail(y: np.ndarray, uv: np.ndarray, rows: slice, cols: slice, width: int = 640) -> np.ndarray:
-    """虛擬相機（NV12 的 Y、交錯 UV 平面）→ 縮圖 BGR，並框出 openpilot 模型實際取用的範圍。"""
+VIEW_CROP_STYLE = {"narrow": ((255, 220, 0), "model: main"), "wide": ((120, 200, 120), "model: wide")}
+
+
+def view_thumbnail(y: np.ndarray, uv: np.ndarray, crops: dict[str, tuple[slice, slice]], width: int = 640) -> np.ndarray:
+    """Virtual camera (NV12 Y plane, interleaved UV plane) → BGR thumbnail,
+    with boxes marking the region each of the two openpilot model inputs uses.
+
+    The main view (blue) looks far ahead and decides lanes and lead car; the wide view
+    (green) sees the sides and close range. The model sees nothing outside the boxes.
+    """
     bgr = cv2.cvtColor(np.vstack([y, uv]), cv2.COLOR_YUV2BGR_NV12)
     h, w = bgr.shape[:2]
     k = width / w
     small = cv2.resize(bgr, (width, int(round(h * k))), interpolation=cv2.INTER_AREA)
-    cv2.rectangle(small, (int(cols.start * k), int(rows.start * k)), (int(cols.stop * k), int(rows.stop * k)),
-                  (255, 220, 0), 1, cv2.LINE_AA)
+    for name, (rows, cols) in crops.items():
+        col, label = VIEW_CROP_STYLE.get(name, ((200, 200, 200), name))
+        x0, y0 = max(0, int(cols.start * k)), max(0, int(rows.start * k))
+        x1, y1 = min(width - 1, int(cols.stop * k)), min(small.shape[0] - 1, int(rows.stop * k))
+        cv2.rectangle(small, (x0, y0), (x1, y1), col, 1, cv2.LINE_AA)
+        cv2.putText(small, label, (x0 + 3, y0 + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.35, col, 1, cv2.LINE_AA)
     return small
 
 
 def draw_view(img: np.ndarray, view: np.ndarray, frac: float = 0.34, alpha: float = 0.82) -> np.ndarray:
-    """把 openpilot 看到的畫面半透明疊在右下角。"""
+    """Overlay what openpilot sees, semi-transparent, in the bottom right corner."""
     h, w = img.shape[:2]
     s = w / 1280.0
     vw = int(w * frac)
@@ -152,7 +170,8 @@ def draw_view(img: np.ndarray, view: np.ndarray, frac: float = 0.34, alpha: floa
 
 
 def project(pts: np.ndarray, pkt: dict, w: int, h: int) -> np.ndarray:
-    """device frame 點（N×3：x 前、y 右、z 下，原點 = 虛擬相機）→ 追尾鏡頭影像座標（N×2，像素；鏡頭後方 → nan）。"""
+    """Device-frame points (N×3: x forward, y right, z down, origin = virtual
+    camera) → chase-camera image coordinates (N×2, pixels; behind the camera → nan)."""
     ch, vc = pkt["chase"], pkt["vcam"]
     p = math.radians(pkt["pitch"])
     f = 0.5 * w / math.tan(math.radians(ch["hfov"]) / 2)
@@ -181,8 +200,9 @@ def _poly(img, pts, color, thick, alpha=1.0) -> None:
 
 
 def _text(img, s, org, scale, color, thick=2) -> None:
-    """有黑色描邊的字。描邊用「同線寬、上下左右偏一點」畫：OpenCV 的 Hershey 字型每個字的間距會隨線寬變大，
-    用比較粗的線畫描邊，長字串的描邊會越來越往右偏（看起來像重影）。"""
+    """Text with a black outline. The outline is drawn with the same line width, offset slightly up/down/left/right: OpenCV
+    Hershey fonts space characters wider as the line width grows, so drawing the outline with a thicker line shifts it
+    further right along a long string (looks like a ghost image)."""
     o = 1 if scale < 0.6 else 2
     for dx, dy in ((-o, 0), (o, 0), (0, -o), (0, o)):
         cv2.putText(img, s, (org[0] + dx, org[1] + dy), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick, cv2.LINE_AA)
@@ -190,23 +210,26 @@ def _text(img, s, org, scale, color, thick=2) -> None:
 
 
 def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
-    """在追尾鏡頭畫面（任意縮放）上畫 openpilot 的視野與狀態。就地修改並回傳 img。
-    debug=False（示範影片）：不畫 YOLO 偵測框與最下面一列校正小字。"""
+    """Draw openpilot's view and status on the chase-camera picture (any scale). Modifies img in place and returns it.
+    debug=False (demo videos): skip YOLO boxes and the bottom row of small calibration text."""
     h, w = img.shape[:2]
     s = w / 1280.0
     engaged = pkt.get("state") == "engaged"
     xmax = 80.0
-    # 從自己的車頭開始畫（device frame 原點在車頂上的虛擬相機：從 0 畫會蓋在自己的車上）
+    # start drawing at our own front bumper (the device-frame origin is the
+    # virtual camera on the roof: drawing from 0 would cover our own car)
     xmin = max(0.0, float(pkt.get("r2c", 0.0)))
-    # 自己的車在路面圖層的前面：先存下自車框（追尾畫面的正規化座標），畫完路徑／車道線／前車再半透明貼回去
+    # our own car sits in front of the road layer: save the ego box (normalized chase-frame
+    # coordinates) first, then paste it back semi-transparent after the path / lane lines / lead car
     car = None
     er = pkt.get("ego_rect")
     if er and len(er) == 4:
         ex0, ey0, ex1, ey1 = (int(round(er[0] * w)), int(round(er[1] * h)), int(round(er[2] * w)), int(round(er[3] * h)))
         if 0 <= ex0 < ex1 <= w and 0 <= ey0 < ey1 <= h:
             car = (ex0, ey0, img[ey0:ey1, ex0:ex1].copy())
-    # 行駛路徑（模型計畫）：車寬的帶狀區域。modelV2.position 是相機原點的軌跡（z ≈ 0 = 相機高度），
-    # 跟 openpilot 的 UI 一樣加上相機離地高度才會貼在路面上（model_renderer.py 的 _path_offset_z）
+    # Driving path (model plan): a car-wide band. modelV2.position is the camera-origin trajectory (z ≈ 0 = camera height);
+    # like the openpilot UI, add the camera's height above ground
+    # so it lies on the road (_path_offset_z in model_renderer.py)
     path = pkt.get("path")
     if path:
         xs, ys, zs = (np.asarray(a, float) for a in path)
@@ -222,7 +245,7 @@ def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
                 ov = img.copy()
                 cv2.fillPoly(ov, [poly.astype(np.int32)], GREEN if engaged else GRAY)
                 cv2.addWeighted(ov, 0.30, img, 0.70, 0, img)
-    # 車道線（機率 → 透明度）與路緣
+    # lane lines (probability → opacity) and road edges
     for ln, prob in zip(pkt.get("lanes") or [], pkt.get("lane_probs") or []):
         if prob < 0.15:
             continue
@@ -235,8 +258,8 @@ def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
         xs, ys, zs = (np.asarray(a, float) for a in ed)
         keep = (xs > xmin) & (xs < xmax)
         _poly(img, project(np.c_[xs[keep], ys[keep], zs[keep]], pkt, w, h), RED, max(2, int(3 * s)), 0.8)
-    # 前車（openpilot 的 leadOne：雷達座標 → device frame 要加 radar_to_camera；yRel 左正 = −device y，
-    # 跟 openpilot UI 的 _map_to_screen(d_rel, -y_rel, ...) 一樣）
+    # Lead car (openpilot leadOne: radar frame → device frame needs radar_to_camera; yRel left positive = −device y,
+    # same as _map_to_screen(d_rel, -y_rel, ...) in the openpilot UI)
     lead = pkt.get("lead")
     if lead:
         d, y = lead[0], lead[1]
@@ -247,25 +270,27 @@ def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
             col = RED if d < 15 else YELLOW
             cv2.fillPoly(img, [np.array([[u, v], [u - sz, v + sz // 2], [u + sz, v + sz // 2]], np.int32)], col, cv2.LINE_AA)
             _text(img, f"{d:.0f} m", (u + sz + 4, v + sz // 2), 0.6 * s, col, 1)
-    if car is not None:  # 框內的疊圖只留 45%：路徑淡淡穿過車身，車頭前方才是實的
+    # keep only 45% of the overlay inside the box: the path shows faintly through the body, solid ahead of the bumper
+    if car is not None:
         ex0, ey0, patch = car
         roi = img[ey0:ey0 + patch.shape[0], ex0:ex0 + patch.shape[1]]
         cv2.addWeighted(roi, 0.45, patch, 0.55, 0, roi)
-    # YOLO 看到的東西（自己的車除外）：細框＋英文標籤
+    # what YOLO sees (except our own car): thin boxes + English labels
     for name, conf, (bx0, by0, bx1, by1) in (pkt.get("dets") or []) if debug else []:
         p0, p1 = (int(bx0 * w), int(by0 * h)), (int(bx1 * w), int(by1 * h))
         cv2.rectangle(img, p0, p1, (200, 200, 200), 1, cv2.LINE_AA)
         _text(img, f"{name} {conf:.2f}", (p0[0], max(12, p0[1] - 4)), 0.38 * s, (220, 220, 220), 1)
-    # AEB 偵測框
+    # AEB detection boxes
     aeb = pkt.get("aeb")
     if aeb and aeb.get("box"):
         x0, y0, x1, y1 = aeb["box"]
         col = RED if aeb.get("mode") == "brake" else ORANGE if aeb.get("mode") == "cut" else YELLOW
         cv2.rectangle(img, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)), col, max(2, int(3 * s)))
         _text(img, f"{aeb.get('name', '')} {aeb.get('gap', 0):.1f} m", (int(x0 * w), max(20, int(y0 * h) - 8)), 0.6 * s, col, 1)
-    # 狀態列（上方中央：左上角是 GTA 的血條、右上角是 PS5 通知、左下角是小地圖）
+    # status bar (top centre: GTA's health bar is top left, PS5 notifications top right, the minimap bottom left)
     st = pkt.get("state", "not_ready")
-    # comma 的用語：openpilot ENGAGED／DISENGAGED（車上是綠框／灰框）；按兩下 Create 之後、openpilot 真的接上之前是 ENGAGING
+    # comma's terms: openpilot ENGAGED/DISENGAGED (green/grey border in the car); after
+    # the double Create press and before openpilot actually engages it is ENGAGING
     chip, ccol = {"engaged": ("openpilot ENGAGED", GREEN), "ready": ("openpilot READY", WHITE)}.get(
         st, ("openpilot NOT READY", GRAY))
     if pkt.get("assist") == "off":
@@ -297,11 +322,11 @@ def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
         reason = reason or f"AEB {aeb['mode']}: {aeb.get('name', '')} {aeb.get('gap', 0):.1f} m"
     foot = (f"cam pitch {pkt.get('pitch', 0):.1f} deg  |  ego mask {pkt.get('ego', '-')}  |  "
             f"speed scale {pkt.get('spd_scale', 1.0):.2f}")
-    # 一列一件事，不重疊：狀態 → 車速 → 原因（有才顯示）→ 小字
+    # one item per row, no overlap: status → speed → reason (if any) → small text
     rows = [(chip, 0.8, ccol, 2, 30), (line2, 0.65, WHITE, 1, 28)]
     if reason:
         rows.append((reason[:46], 0.55, ORANGE, 1, 26))
-    if pkt.get("notice"):  # 設定檔熱重載（opbridge/settings.py）：顯示幾秒
+    if pkt.get("notice"):  # settings file hot reload (opbridge/settings.py): shown for a few seconds
         rows.append((pkt["notice"][:60], 0.5, (255, 210, 120), 1, 24))
     if debug:
         rows.append((foot, 0.42, GRAY, 1, 20))
@@ -319,7 +344,8 @@ def draw(img: np.ndarray, pkt: dict, debug: bool = True) -> np.ndarray:
 
 
 def draw_advice(img: np.ndarray, adv: dict, age_s: float) -> np.ndarray:
-    """外接顧問最新的建議：畫面上方一條橫幅（英文）。舊的（> 30 s）不畫。"""
+    """Latest advice from the external advisor: a banner across the
+    top of the screen (English). Old advice (> 30 s) is not drawn."""
     if age_s > 30.0:
         return img
     h, w = img.shape[:2]

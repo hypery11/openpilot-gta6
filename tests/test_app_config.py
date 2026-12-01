@@ -32,7 +32,7 @@ def test_parse_overrides():
 
 
 def test_highway_hold_fallback_goes_straight_then_times_out():
-    """大路模式看不到車道線：直走（heading 0、限速），超過時限 → 感知無效。"""
+    """Open-road mode sees no lane lines: drive straight (heading 0, speed-limited); past the limit -> perception invalid."""
     import types
 
     import numpy as np
@@ -56,8 +56,8 @@ def test_highway_hold_fallback_goes_straight_then_times_out():
         out.append(pp._fuse(fr, None, None, None, None, op))
     assert out[0].debug["lat_source"] == "hold" and out[0].heading_err_rad == 0.0 and out[0].path_xy is None
     assert out[0].target_speed <= cfg.perception.openpilot_hold_speed
-    assert out[-1].valid is True  # 7 s × 3 m/s = 21 m < 40 m：還在直走額度內
-    for i in range(140, 400):  # 再開 13 s（共 60 m）→ 超過 40 m
+    assert out[-1].valid is True  # 7 s × 3 m/s = 21 m < 40 m: still within the straight-driving allowance
+    for i in range(140, 400):  # drive another 13 s (60 m total) -> beyond 40 m
         t_ns = int(1e9 + i * 5e7)
         fr = Frame(seq=i, t_capture_ns=t_ns, width=64, height=48, fmt=FMT_NV12, data=np.zeros((72, 64), np.uint8))
         last = pp._fuse(fr, None, None, None, None, op)
@@ -65,7 +65,7 @@ def test_highway_hold_fallback_goes_straight_then_times_out():
 
 
 def test_route_beside_or_far_turns_toward_route():
-    """路線在左後方 → turn（往左、航向誤差夾在 75°、限速）；路線離車太遠 → approach 朝最近路線點。"""
+    """Route behind on the left -> turn (to the left, heading error clamped at 75°, speed-limited); route too far from the car -> approach toward the nearest route point."""
     import math
     import types
 
@@ -80,7 +80,7 @@ def test_route_beside_or_far_turns_toward_route():
     pp = PerceptionPipeline(cfg)
     fr = Frame(seq=1, t_capture_ns=int(5e9), width=64, height=48, fmt=FMT_NV12, data=np.zeros((72, 64), np.uint8))
     s = np.linspace(0, 30, 16)
-    behind_left = np.stack([-0.3 * s, 0.9 * s], 1)  # 從自車往左後方
+    behind_left = np.stack([-0.3 * s, 0.9 * s], 1)  # from the ego car toward the back left
     mm = types.SimpleNamespace(found=True, route_xy=behind_left, heading_err_rad=2.0, confidence=0.8, turn_ahead=0)
     plan = pp._fuse(fr, mm, None, None, None, None)
     assert plan.debug["lat_source"] == "turn" and plan.valid

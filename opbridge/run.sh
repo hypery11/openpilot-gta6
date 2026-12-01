@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在 openpilot 的 venv 裡跑 opbridge/run.py（GTA6 ⇄ openpilot 轉接器）。參數見 run.py --help。
+# Run opbridge/run.py (the GTA6 ⇄ openpilot adapter) in openpilot's venv. See run.py --help for arguments.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../scripts/opdir.sh

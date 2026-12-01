@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""用遊戲小地圖上的「導航剩餘距離」當里程表，線上校正光流車速的比例（speed_scale）。
+"""Use the "remaining route distance" on the game minimap as an odometer
+to calibrate the optical-flow speed scale (speed_scale) online.
 
-為什麼：光流車速的尺度取決於追尾鏡頭的高度與俯角，而每台車的追尾鏡頭都不一樣。2026-11-20 白天實測一台皮卡：
-導航距離算出的真實車速 46.4 km/h，估計值只有約 39.7 → 低估 14%，車子一直比設定速度快。
-導航距離（GTA6：「X.XX 公里」或「NNN 公尺」，小地圖左上角）是遊戲自己算的，沿著路線開時，每秒減少的量就是真實車速。
+Why: the scale of optical-flow speed depends on the chase camera's height and pitch, and every car's chase camera differs.
+Measured on a pickup on 2026-11-20 (daytime): true speed from the route distance 46.4 km/h, estimate only about 39.7 →
+14% low, so the car kept going faster than the set speed.
+The route distance (GTA6: "X.XX km" or "NNN m", top left of the minimap) is computed by the game itself; while driving
+along the route, its decrease per second is the true speed.
 
-  read_route_distance(bgr) → (公尺, "km"|"m") 或 None（需要 tesseract）
-  SpeedScaleCalibrator：每 12 s 一個窗口，比較「導航距離減少量」和「估計車速積分」→ 慢慢修正比例
+  read_route_distance(bgr) → (metres, "km"|"m") or None (needs tesseract)
+  SpeedScaleCalibrator: one window every 12 s compares "route distance
+  decrease" with "integrated estimated speed" → nudges the scale
 
-導航重算路線（距離跳）、OCR 讀錯、沒照路線開（距離沒有穩定減少）的窗口都丟掉。
+Windows where the route is recalculated (distance jumps), OCR misreads, or
+the car leaves the route (distance doesn't decrease steadily) are discarded.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import numpy as np
 
 from opgta6.paths import config_dir
 
-LABEL_BOX = (36, 886, 240, 922)  # 1920x1080 上導航距離文字的位置（小地圖左上角）
+LABEL_BOX = (36, 886, 240, 922)  # position of the route distance text on 1920x1080 (top left of the minimap)
 STATE = config_dir() / "speed_scale.json"
 
 
@@ -45,14 +50,17 @@ def _tesseract(img: np.ndarray) -> str:
 
 
 def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"\d+(\.\d+)?",)) -> str | None:
-    """一行白字（灰階）的開頭數字部分 → 第一個符合 patterns 的 tesseract 結果；讀不到 → None。
+    """Leading digits of a line of white text (grayscale) → the first tesseract result matching patterns; unreadable → None.
 
-    數字範圍：白色（>= thr）欄位，到第一個寬度 >= 6 px 的空白為止（後面是「公里／公尺」）。
-    三種前處理各讀一次再多數決（平手取軟門檻）：軟門檻（白天淺色小地圖也行）、灰階反相＋Otsu（夜間最準、
-    白天只剩描邊）、對比拉伸。（硬門檻＋最近鄰放大只有 4/11：8、5 常被讀成 3、9。）"""
+    Digit span: white (>= thr) columns, up to the first gap >= 6 px wide (the unit text follows).
+    Reads once with each of three preprocessings, then majority vote (ties go to the soft threshold): soft threshold (also
+    works on the light daytime minimap), inverted grayscale + Otsu (most accurate at night, only the outline survives in
+    daytime), contrast stretch. (Hard threshold + nearest-neighbour
+    upscaling got only 4/11: 8 and 5 often read as 3 and 9.)"""
     import cv2
 
-    # 先用 HUD 字型的模板比對（opbridge/hudocr.py：32/32、< 2 ms）；沒把握才退回 tesseract
+    # Try template matching on the HUD font first (opbridge/hudocr.py:
+    # 32/32, < 2 ms); fall back to tesseract only when unsure
     try:
         from opbridge.hudocr import read_number
 
@@ -60,7 +68,7 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
         if r is not None and r[1] >= 0.7 and any(re.fullmatch(p, r[0]) for p in patterns):
             return r[0]
     except (OSError, KeyError, ValueError):
-        pass  # 沒有模板檔
+        pass  # no template file
     cols = (gray >= thr).sum(axis=0)
     xs = np.where(cols > 0)[0]
     if len(xs) < 5:
@@ -80,12 +88,13 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
         return cv2.copyMakeBorder(cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC), b, b, b, b,
                                   cv2.BORDER_CONSTANT, value=255)
 
-    # (1) 軟門檻：只有很亮的（字）變黑，背景與字的深色描邊變白，保留抗鋸齒（白天淺色小地圖也行）
+    # (1) soft threshold: only very bright pixels (text) turn black, the background and dark
+    # text outline turn white, anti-aliasing kept (also works on the light daytime minimap)
     soft = (255.0 * (1.0 - np.clip((c - (float(thr) - 45.0)) / 80.0, 0.0, 1.0))).astype(np.uint8)
     _, v1 = cv2.threshold(pad(soft, 4, 20), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # (2) 灰階反相＋Otsu（夜間深色背景最準；白天會只剩描邊）
+    # (2) inverted grayscale + Otsu (most accurate on the dark night background; in daytime only the outline survives)
     _, v2 = cv2.threshold(pad(255 - c8, 4, 20), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # (3) 對比拉伸
+    # (3) contrast stretch
     lo, hi = np.percentile(c, 5), np.percentile(c, 99.5)
     v3 = pad((255 - np.clip((c - lo) / max(1.0, hi - lo) * 255, 0, 255)).astype(np.uint8), 5, 30)
     outs = []
@@ -95,12 +104,13 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
             outs.append(out)
     if not outs:
         return None
-    best = max(set(outs), key=lambda o: (outs.count(o), -outs.index(o)))  # 多數決；平手取優先順序在前的
+    # majority vote; ties go to the earlier one in priority order
+    best = max(set(outs), key=lambda o: (outs.count(o), -outs.index(o)))
     return best
 
 
 def read_route_distance(bgr: np.ndarray, thr: int = 215) -> tuple[float, str] | None:
-    """小地圖左上角的導航剩餘距離 → (公尺, 單位)。"""
+    """Remaining route distance at the top left of the minimap → (metres, unit)."""
     import cv2
 
     if bgr.shape[:2] != (1080, 1920):
@@ -118,27 +128,29 @@ def read_route_distance(bgr: np.ndarray, thr: int = 215) -> tuple[float, str] | 
 
 @dataclass
 class CalibConfig:
-    window_s: float = 12.0  # 一個窗口多久
-    min_samples: int = 12  # 窗口內至少幾筆導航距離
-    min_est_m: float = 60.0  # 估計走了至少這麼遠才算（km 顯示 10 m 一格 → 60 m 以上誤差 < 17%）
-    max_resid_m: float = 12.0  # 線性回歸殘差（距離跳 = 導航重算）
-    # 單一窗口的「真實／估計」比值合理範圍。2026-11-20：接近目的地時導航距離減得比實際行駛慢（路線要繞到標記點），
-    # 量到 0.64 → 比例從 1.0 掉到 0.85、而且存檔 → 之後每趟都低估車速 15%。收窄，並且終點前不學
+    window_s: float = 12.0  # window length
+    min_samples: int = 12  # minimum route-distance readings per window
+    # estimated distance travelled must be at least this (the km display moves in 10 m steps → error < 17% above 60 m)
+    min_est_m: float = 60.0
+    max_resid_m: float = 12.0  # linear regression residual (distance jump = route recalculated)
+    # Sane range for a single window's "true / estimated" ratio. 2026-11-20: near the destination the route distance dropped
+    # slower than the distance driven (the route detours to the marker); measured 0.64 → the scale fell from 1.0 to 0.85 and
+    # was saved → every later drive underestimated speed by 15%. Narrowed, and no learning near the destination
     ratio_range: tuple[float, float] = (0.8, 1.25)
-    min_dist_m: float = 150.0  # 窗口內導航距離低於這個（快到目的地）→ 不學
-    gain: float = 0.35  # 每個窗口往比值移動多少（對數空間）
+    min_dist_m: float = 150.0  # route distance in the window below this (almost at the destination) → don't learn
+    gain: float = 0.35  # how far to move towards the ratio per window (log space)
     scale_range: tuple[float, float] = (0.7, 1.6)
-    jump_m: float = 60.0  # 單筆讀數離預期超過這麼多 → 當作讀錯
+    jump_m: float = 60.0  # a single reading farther than this from the prediction → treated as a misread
 
 
 class SpeedScaleCalibrator:
     def __init__(self, scale: float = 1.0, cfg: CalibConfig | None = None) -> None:
         self.cfg = cfg or CalibConfig()
         self.scale = scale
-        self.gt: deque[tuple[float, float, float]] = deque()  # (時間, 導航距離, 當時的估計里程)
-        self.est_total = 0.0  # 估計車速的積分（一直累加；窗口取頭尾相減）
+        self.gt: deque[tuple[float, float, float]] = deque()  # (time, route distance, estimated odometer at that time)
+        self.est_total = 0.0  # integral of estimated speed (keeps accumulating; a window takes end minus start)
         self.t0: float | None = None
-        self._last: tuple[float, float] | None = None  # 上一筆估計車速（積分用）
+        self._last: tuple[float, float] | None = None  # previous estimated speed (for integration)
         self.updates = 0
         self.outliers = 0
         self.last_info = ""
@@ -148,7 +160,7 @@ class SpeedScaleCalibrator:
         self.t0 = t
 
     def add_est(self, t: float, v: float) -> None:
-        """估計車速（已乘上目前的 scale）→ 積分成估計距離。"""
+        """Estimated speed (already multiplied by the current scale) → integrated into estimated distance."""
         if self._last is not None and 0 < t - self._last[0] < 0.5:
             self.est_total += 0.5 * (self._last[1] + max(0.0, v)) * (t - self._last[0])
         self._last = (t, max(0.0, v))
@@ -156,15 +168,16 @@ class SpeedScaleCalibrator:
             self.t0 = t
 
     def add_gt(self, t: float, dist_m: float) -> float | None:
-        """一筆導航距離。窗口滿了就評估；有更新時回傳新的 scale。"""
+        """One route-distance reading. Evaluates when the window is full; returns the new scale if it changed."""
         c = self.cfg
         if self.t0 is None:
             self.t0 = t
         if self.gt:
             tp, dp, ep = self.gt[-1]
-            pred = dp - (self.est_total - ep)  # 上一筆減掉之後估計開了多遠
+            pred = dp - (self.est_total - ep)  # previous reading minus the estimated distance driven since
             if abs(dist_m - pred) > c.jump_m + 0.3 * (self.est_total - ep):
-                # OCR 偶爾讀錯（約一成：5→9、小數點掉了）→ 只丟這一筆；連續 3 筆都對不上才是導航重算 → 窗口重來
+                # OCR occasionally misreads (about 1 in 10: 5→9, dropped decimal point) → drop just this
+                # reading; only 3 mismatches in a row mean the route was recalculated → restart the window
                 self.outliers += 1
                 if self.outliers < 3:
                     return None
@@ -180,7 +193,7 @@ class SpeedScaleCalibrator:
     def _evaluate(self) -> float | None:
         c = self.cfg
         a = np.array(self.gt) if self.gt else np.zeros((0, 3))
-        est_m = float(a[-1, 2] - a[0, 2]) if len(a) else 0.0  # 同一段時間的估計里程
+        est_m = float(a[-1, 2] - a[0, 2]) if len(a) else 0.0  # estimated distance over the same period
         if len(a) < c.min_samples or est_m < c.min_est_m:
             self.last_info = f"skip (n={len(a)}, est {est_m:.0f} m)"
             return None
@@ -214,8 +227,9 @@ def _read_state() -> dict:
 
 
 def load_scale(default: float = 1.0, profile: str = "gta-vcam") -> float:
-    """這個 profile 上一趟學到的比例。每個 profile 分開存：模擬器和 GTA 的光流尺度不同，共用一個值會互相污染
-    （2026-11-21：模擬器回歸測試讀到 GTA 學的 0.966，車速估計低了 6%）。舊格式 {"scale": x} 是在 GTA 學的。"""
+    """Scale learned for this profile on the previous drive. Stored per profile: the simulator and GTA have different
+    optical-flow scales, and a shared value contaminates both (2026-11-21: a simulator regression test picked up the 0.966
+    learned in GTA and underestimated speed by 6%). The old format {"scale": x} was learned in GTA."""
     d = _read_state()
     v = d.get(profile)
     if v is None and profile == "gta-vcam":

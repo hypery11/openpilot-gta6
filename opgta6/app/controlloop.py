@@ -1,4 +1,4 @@
-"""60 Hz 控制執行緒：讀最新 Plan 與 bridge 遙測 → 狀態機 → 橫向／縱向控制 → 送指令。"""
+"""60 Hz control thread: read the latest Plan and bridge telemetry -> state machine -> lateral/longitudinal control -> send commands."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .config import AppConfig
 
 @dataclass
 class ControlStatus:
-    """給 UI 與記錄用的控制狀態快照。"""
+    """Control state snapshot for the UI and recording."""
 
     t: float = 0.0
     state: State = State.DISABLED
@@ -47,7 +47,7 @@ class ControlStatus:
 
 
 def curvature_ahead(plan: Plan, v: float, horizon_s: float = 4.0) -> float | None:
-    """前方 horizon 內最大的路徑曲率（給彎道限速用）。"""
+    """Max path curvature within the horizon ahead (for curve speed limits)."""
     best = None
     if plan.path_xy is not None and len(plan.path_xy) >= 3:
         dist = max(15.0, v * horizon_s)
@@ -76,15 +76,15 @@ class ControlLoop(threading.Thread):
         self._wake_until = 0.0
         self.recovery = StuckRecovery(cfg.recovery)
         self._wake_t0 = 0.0
-        self._cam_t0 = -1e9  # 鏡頭重置（R3）開始時間
+        self._cam_t0 = -1e9  # camera reset (R3) start time
         self._cam_last = -1e9
         self._cam_warned = False
         self._cam_auto_count = 0
-        self._prev_state = State.DISABLED  # 用來偵測「剛啟用」
+        self._prev_state = State.DISABLED  # used to detect "just engaged"
         self.status = ControlStatus()
-        self.use_model_curvature = False  # openpilot 通過影子模式檢查後才設 True
+        self.use_model_curvature = False  # set True only after openpilot passes the shadow-mode check
 
-    # ---- 由其他執行緒呼叫 ----
+    # ---- called from other threads ----
     def set_plan(self, plan: Plan) -> None:
         with self._lock:
             self._plan = plan
@@ -97,20 +97,20 @@ class ControlLoop(threading.Thread):
         self.eng.request_disengage("emergency stop")
 
     def wake(self, seconds: float = 0.25) -> None:
-        """把遊戲從閒置電影視角叫回來：送很小的左搖桿左右擺動（車上 = 前輪擺一下、步行 = 挪半步）。
-        不用 R3：還不知道玩家在不在車上；鏡頭重置（R3）等啟用後才做。"""
+        """Bring the game back from the idle cinematic camera: send a very small left-stick wiggle (in a car = front wheels twitch, on foot = half a step).
+        Not R3: we don't know yet whether the player is in a car; the camera reset (R3) waits until engaged."""
         self._wake_t0 = time.monotonic()
         self._wake_until = self._wake_t0 + seconds
 
     def reset_camera(self, force: bool = False, now: float | None = None) -> bool:
-        """按住 R3 一下再放開 → 追尾鏡頭回到車正後方。有最短間隔（force 可略過）。"""
+        """Hold R3 briefly and release -> chase camera returns behind the car. Has a minimum interval (force skips it)."""
         now = time.monotonic() if now is None else now
         if not self.cfg.camera_reset_r3:
             return False
         if not force and now - self._cam_last < self.cfg.camera_reset_min_interval_s:
             return False
         if now - self._cam_t0 < self.cfg.camera_reset_hold_s + self.cfg.camera_reset_settle_s:
-            return False  # 正在重置
+            return False  # reset in progress
         self._cam_t0 = self._cam_last = now
         return True
 
@@ -125,7 +125,7 @@ class ControlLoop(threading.Thread):
     def stop(self) -> None:
         self._stop_evt.set()
 
-    # ---- 執行緒本體 ----
+    # ---- thread body ----
     def run(self) -> None:
         dt = 1.0 / self.cfg.control_rate_hz
         next_t = time.monotonic()
@@ -136,7 +136,7 @@ class ControlLoop(threading.Thread):
             try:
                 self._tick(now, dt, late)
             except Exception:  # noqa: BLE001
-                # 控制執行緒絕不能無聲停掉：記錄錯誤、解除、送放開（不帶 AUTOPILOT → bridge 放行人類或中立）
+                # The control thread must never die silently: log the error, disengage, send release (no AUTOPILOT -> bridge passes through human input or neutral)
                 n_err += 1
                 if n_err <= 3:
                     traceback.print_exc()
@@ -144,12 +144,12 @@ class ControlLoop(threading.Thread):
                 self.status.alerts = ["Control error: disengaged (see log)"]
                 self.sender.send(Pad(), 0)
             next_t += dt
-            if next_t < now - 0.1:  # 落後太多就重新對齊，不追趕
+            if next_t < now - 0.1:  # too far behind: realign instead of catching up
                 next_t = now + dt
             sleep = next_t - time.monotonic()
             if sleep > 0:
                 time.sleep(sleep)
-        # 結束時送中立值（不帶 AUTOPILOT 旗標，bridge 會放行人類或中立）
+        # On exit send neutral (no AUTOPILOT flag; the bridge passes through human input or neutral)
         for _ in range(3):
             self.sender.send(Pad(), 0)
 
@@ -165,7 +165,7 @@ class ControlLoop(threading.Thread):
             self.eng.request_disengage("player not in a vehicle")
             self.recovery.reset()
             self._cam_t0 = -1e9
-        # 脫困、鏡頭重置進行中：鏡頭朝後或還在轉，小地圖／openpilot 暫時看不懂 → 不因感知無效而軟性解除
+        # Recovery or camera reset in progress: camera faces back or is still turning, minimap/openpilot temporarily unreadable -> don't soft-disengage on invalid perception
         cam_phase = self.camera_phase(now)
         rec_active = self.recovery.active or cam_phase is not None
         eo: EngagementOutput = self.eng.update(
@@ -208,7 +208,7 @@ class ControlLoop(threading.Thread):
             if eo.lift_throttle:
                 thr = 0.0
             if eo.soft_brake:
-                steer = self.lat.u_prev  # 軟性解除時維持方向，不再追新路徑
+                steer = self.lat.u_prev  # on soft disengage hold steering, stop tracking new paths
             pad = make_pad(steer, thr, brk)
             flags = command_flags(True)
             st.lat_mode, st.k_target, st.k_cmd = mode, k_t, self.lat.debug.k_cmd
@@ -223,7 +223,7 @@ class ControlLoop(threading.Thread):
                 pad = Pad(lx=stick_from_float(0.35 if now - self._wake_t0 < half else -0.35))
                 flags = command_flags(True)
             st.lat_mode, st.k_target, st.k_cmd = "none", 0.0, 0.0
-        # 鏡頭重置的自動觸發（只在開放 R3 時）：剛啟用、或低速時小地圖說鏡頭沒對正／感知失效
+        # Auto-trigger for camera reset (only when R3 is allowed): just engaged, or at low speed the minimap says the camera is off-center / perception lost
         from ..control.state import State as _State
 
         if cfg.camera_reset_r3 and not estop and not on_foot:
@@ -232,24 +232,24 @@ class ControlLoop(threading.Thread):
             if engaged_any and self._prev_state == _State.DISABLED:
                 self.reset_camera(force=True, now=now)
             elif engaged_any and slow and plan is not None and (plan.debug.get("mm_misaligned") or not plan.valid):
-                # 擺正鏡頭後還是一樣（路線真的在旁邊、或根本沒有路線）→ 不要一直按：最多連續 2 次
+                # Still the same after straightening the camera (route really is beside us, or there is no route) -> don't keep pressing: at most 2 in a row
                 if self._cam_auto_count < 2 and self.reset_camera(now=now):
                     self._cam_auto_count += 1
             elif v_est is not None and v_est > 2.0:
-                self._cam_auto_count = 0  # 真的開起來了才清零（按住 R3 時鏡頭朝後，感知可能短暫「有效」，不能拿來清零）
+                self._cam_auto_count = 0  # reset only once really driving (while R3 is held the camera faces back and perception may briefly look "valid"; can't reset on that)
             cam_phase = self.camera_phase(now)
         self._prev_state = eo.state
-        # 卡住脫困（覆蓋一般控制）
+        # Stuck recovery (overrides normal control)
 
         engaged_now = eo.state == _State.ENABLED and not estop
         k_last = st.k_target if engaged_now else 0.0
-        # 路線在車後方（轉向／接近模式的方位角 > 120°）而且幾乎停著 → 直接倒車掉頭（不要往前撞）
+        # Route behind the car (turn/approach bearing > 120 deg) and nearly stopped -> reverse and turn around directly (don't drive forward into things)
         mdeg = plan.debug.get("maneuver_deg") if plan is not None else None
         if (engaged_now and mdeg is not None and abs(mdeg) > cfg.perception.turnaround_min_deg and (v_est is None or v_est < 1.0)
                 and cam_phase is None and not self.recovery.active):
             if self.recovery.trigger_turnaround(now, k_target=math.copysign(0.05, mdeg)):
                 eo.alerts.append(f"Route behind: turning around ({mdeg:+.0f} deg)")
-        # 卡住判定用「最快」的車速估計：光流在暗處常回報 0（其實在動），openpilot 位姿至少還看得出有沒有在動
+        # Stuck detection uses the "fastest" speed estimate: optical flow often reports 0 in the dark (while moving); openpilot pose at least shows whether we're moving
         v_moving = [x for x in (v_est, (plan.debug.get("v_op") if plan is not None else None)) if x is not None]
         v_check = max(v_moving) if v_moving else None
         rec = self.recovery.update(now, engaged=engaged_now, throttle_cmd=thr, v_est=v_check, k_target=k_last)
@@ -266,7 +266,7 @@ class ControlLoop(threading.Thread):
             steer, thr, brk = rec.steer, rec.throttle, rec.brake
             st.lat_mode = f"recover:{rec.phase}"
             eo.alerts.append(f"Stuck: recovering ({rec.phase}, attempt {self.recovery.count}, level {self.recovery.level})")
-        # 鏡頭重置（覆蓋一般控制，脫困時由脫困流程自己處理 R3）：按住 R3 → 放開等鏡頭轉回；期間維持方向盤、不給油
+        # Camera reset (overrides normal control; during recovery the recovery flow handles R3 itself): hold R3 -> release and wait for the camera to swing back; hold steering, no throttle meanwhile
         if cam_phase is not None and not self.recovery.active and not estop:
             hold_steer = self.lat.u_prev if eo.state != _State.DISABLED else 0.0
             pad = Pad(buttons=BTN_R3 if cam_phase == "press" else 0, lx=stick_from_float(hold_steer))
@@ -283,7 +283,7 @@ class ControlLoop(threading.Thread):
         if on_foot:
             eo.alerts.append("Not in a vehicle: get in a car to engage")
         seq = self.sender.send(pad, flags)
-        # 狀態快照
+        # State snapshot
         st.t = now
         st.state = eo.state
         st.steer, st.throttle, st.brake = steer, thr, brk

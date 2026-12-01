@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""轉向的線上辨識：這台車的「搖桿 → 車身曲率」延遲與增益（每台車不同，車道維持以外的循線控制要用）。
+"""Online steering identification: this car's "stick → body curvature" delay and gain (differs per car; needed by route
+following outside of lane keeping).
 
-為什麼：循線（opbridge/turnassist.py RouteFollower）的延遲補償與滿舵曲率原本是轎車實測的常數
-（延遲 0.7 s、滿舵 0.14 1/m）。2026-11-21 換開曳引車：方向盤轉得慢，偏航反應晚了約 1.2 s、
-滿舵曲率只有一半 → 循線每 6 s 左右打滿來回（63% 的時間搖桿在 ±0.9 以上）。
-openpilot 自己的 lagd 也是這樣學延遲，但只在 openpilot 接合轉向時學；循線是轉接層自己的控制器。
+Why: the delay compensation and full-lock curvature in route following (opbridge/turnassist.py RouteFollower) were constants
+measured on a sedan (delay 0.7 s, full lock 0.14 1/m). On 2026-11-21 we drove a semi truck: the steering wheel turns slowly,
+the yaw response lagged by about 1.2 s, and full-lock curvature was only half → route following swung lock to lock every
+~6 s (stick beyond ±0.9 63% of the time).
+openpilot's own lagd learns delay the same way, but only while openpilot is steering; route following is the bridge's own
+controller.
 
-做法（跟 lagd 一樣用互相關）：
-- 每個控制 tick 記錄（時間、指令的名目曲率、量到的車身曲率 = −偏航率 / 車速），只收 1–12 m/s；
-- 每 2 s 在最近 24 s 上重取樣（0.05 s），對 0.2–2.0 s 的每個延遲算相關係數，取最大的；
-- 指令要夠「動」（標準差 ≥ 0.02 1/m）、峰值相關 ≥ 0.55、配對樣本 ≥ 8 s 才採用；
-- 增益 = 那個延遲下實際曲率對名目曲率的迴歸斜率；延遲、增益各自指數平滑，夾在合理範圍。
+Method (cross-correlation, like lagd):
+- every control tick log (time, commanded nominal curvature, measured body curvature = −yaw rate / speed), only at 1–12 m/s;
+- every 2 s resample the last 24 s (0.05 s), compute the correlation at each delay in 0.2–2.0 s and take the maximum;
+- accept only if the command moves enough (std ≥ 0.02 1/m), peak correlation ≥ 0.55 and paired samples ≥ 8 s;
+- gain = regression slope of actual on nominal curvature at that delay; delay and gain are each smoothed exponentially and
+  clamped to sane ranges.
 """
 
 from __future__ import annotations
@@ -28,14 +32,14 @@ class SteerIdConfig:
     dt: float = 0.05
     lag_min_s: float = 0.2
     lag_max_s: float = 2.0
-    min_v: float = 1.0  # m/s：太慢時偏航率 / 車速很吵
+    min_v: float = 1.0  # m/s: yaw rate / speed is noisy when too slow
     max_v: float = 12.0
-    min_cmd_std: float = 0.02  # 1/m：指令要有變化才辨識得出來
+    min_cmd_std: float = 0.02  # 1/m: the command must vary to be identifiable
     min_corr: float = 0.55
-    min_pairs_s: float = 8.0  # 有效配對至少這麼多秒
-    gap_s: float = 0.15  # 取樣點離最近的紀錄超過這個 → 無效（中間斷掉）
+    min_pairs_s: float = 8.0  # at least this many seconds of valid pairs
+    gap_s: float = 0.15  # sample point farther than this from the nearest log entry → invalid (gap in the data)
     every_s: float = 2.0
-    alpha: float = 0.35  # 平滑
+    alpha: float = 0.35  # smoothing
     lag_bounds: tuple = (0.3, 1.8)
     gain_bounds: tuple = (0.3, 2.0)
 
@@ -43,15 +47,16 @@ class SteerIdConfig:
 class SteerId:
     def __init__(self, cfg: SteerIdConfig | None = None) -> None:
         self.cfg = cfg or SteerIdConfig()
-        self.buf: deque = deque()  # (t, 名目曲率 右正, 實際曲率 右正)
+        self.buf: deque = deque()  # (t, nominal curvature right positive, actual curvature right positive)
         self.lag: float | None = None
         self.gain: float | None = None
         self.corr = 0.0
-        self.n = 0  # 採用了幾次
+        self.n = 0  # number of accepted estimates
         self.t_last = -1e9
 
     def add(self, t: float, k_cmd: float, yaw_rate: float | None, v: float) -> None:
-        """k_cmd：這個 tick 送出的搖桿的名目曲率（1/m 右正）；yaw_rate：量到的偏航率（rad/s 左正）。"""
+        """k_cmd: nominal curvature of the stick sent this tick (1/m, right
+        positive); yaw_rate: measured yaw rate (rad/s, left positive)."""
         c = self.cfg
         if yaw_rate is None or not (c.min_v <= v <= c.max_v) or not math.isfinite(yaw_rate):
             return
@@ -60,7 +65,7 @@ class SteerId:
             self.buf.popleft()
 
     def update(self, now: float) -> bool:
-        """每 every_s 估一次；有新的採用 → True（self.lag / self.gain 更新）。"""
+        """Estimate once every every_s; True if a new estimate was accepted (self.lag / self.gain updated)."""
         c = self.cfg
         if now - self.t_last < c.every_s or len(self.buf) < 20:
             return False
@@ -80,7 +85,7 @@ class SteerId:
 
 
 def estimate(rows: np.ndarray, c: SteerIdConfig) -> tuple[float, float, float] | None:
-    """rows：N×3（t, 名目曲率, 實際曲率）→（延遲 s, 增益, 峰值相關）；資料不夠 → None。"""
+    """rows: N×3 (t, nominal curvature, actual curvature) → (delay s, gain, peak correlation); not enough data → None."""
     t = rows[:, 0]
     if t[-1] - t[0] < c.min_pairs_s + c.lag_max_s:
         return None
@@ -111,23 +116,25 @@ def estimate(rows: np.ndarray, c: SteerIdConfig) -> tuple[float, float, float] |
 
 @dataclass
 class GainAdaptConfig:
-    """openpilot 接合時的轉向增益線上校正（車道維持那條路：openpilot 曲率 → 搖桿）。"""
+    """Online steering-gain calibration while openpilot is engaged (the lane-keeping path: openpilot curvature → stick)."""
     bands: tuple = ((3.0, 8.0), (8.0, 12.0), (12.0, 20.0), (20.0, 45.0))  # m/s
     every_s: float = 3.0
     min_corr: float = 0.8
     lag_bounds: tuple = (0.2, 1.5)
-    step_bounds: tuple = (0.8, 1.25)  # 每次最多改 ±20–25%
-    damping: float = 0.5  # 新比例 = 舊比例 × 估計值^damping
+    step_bounds: tuple = (0.8, 1.25)  # at most ±20–25% per update
+    damping: float = 0.5  # new ratio = old ratio × estimate^damping
     scale_bounds: tuple = (0.6, 1.8)
 
 
 class GainAdapter:
-    """分車速段估「實際曲率 / 要求曲率」（互相關，延遲 0.2–1.5 s），把該段的增益比例往 1 拉：
-    實際轉太多（> 1）→ 比例變大 → 同樣的曲率給比較小的搖桿。每次更新後清掉該段的資料（舊資料是用舊比例開的）。
+    """Per speed band, estimate "actual curvature / requested curvature" (cross-correlation, delay 0.2–1.5 s) and pull that
+    band's gain ratio towards 1: turning too much (> 1) → larger ratio → less stick for the same curvature. After each
+    update the band's data is cleared (old data was driven with the old ratio).
 
-    為什麼：搖桿 → 曲率的對應表是用某一台轎車量的，換車（卡車、廂型車、跑車）或換車速段就不準。
-    2026-11-21 紀錄：GTA 實車 3–8 m/s 實際是要求的 1.7 倍、8–20 m/s 1.2 倍；另一台車 0.94–1.04；
-    模擬器 1.25–1.6 倍 → 過彎轉過頭、衝到隔壁車道就留在那裡。openpilot 的 torqued 對扭力車做的是同一件事。"""
+    Why: the stick → curvature table was measured on one sedan; it is off for other vehicles (trucks, vans, sports cars) and
+    other speed bands. 2026-11-21 logs: the GTA car turned 1.7× the request at 3–8 m/s and 1.2× at 8–20 m/s; another car
+    0.94–1.04; the simulator 1.25–1.6× → overshoot in corners, drift into the next lane and stay there. openpilot's torqued
+    does the same thing for torque-controlled cars."""
 
     def __init__(self, cfg: GainAdaptConfig | None = None) -> None:
         self.cfg = cfg or GainAdaptConfig()
@@ -147,7 +154,7 @@ class GainAdapter:
         return None
 
     def add(self, t: float, k_req: float, yaw_rate: float | None, v: float) -> None:
-        """k_req：openpilot 要的曲率（1/m，右正）；yaw_rate：量到的偏航率（rad/s，左正）。"""
+        """k_req: curvature openpilot wants (1/m, right positive); yaw_rate: measured yaw rate (rad/s, left positive)."""
         i = self._band(v)
         if i is None or yaw_rate is None or not math.isfinite(yaw_rate):
             return
@@ -180,12 +187,12 @@ class GainAdapter:
             if abs(new - self.scales[i]) > 1e-3:
                 self.scales[i] = new
                 changed = True
-            b.clear()  # 之後的資料才是新比例開出來的
+            b.clear()  # data from here on is driven with the new ratio
         if changed:
             self.n_updates += 1
         return changed
 
     def scale(self, v: float) -> float:
-        """車速 v 的增益比例（各段中心之間線性內插）。"""
+        """Gain ratio at speed v (linear interpolation between band centres)."""
         centers = [0.5 * (lo + hi) for lo, hi in self.cfg.bands]
         return float(np.interp(v, centers, self.scales))

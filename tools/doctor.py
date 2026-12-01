@@ -1,7 +1,7 @@
-"""環境健康檢查：今晚開車前跑一次。
+"""Environment health check: run it once before driving tonight.
 
-  uv run python tools/doctor.py            # Remote Play 版
-  uv run python tools/doctor.py --camera   # 另外檢查鏡頭版需要的東西
+  uv run python tools/doctor.py            # Remote Play variant
+  uv run python tools/doctor.py --camera   # also check what the camera variant needs
 """
 
 from __future__ import annotations
@@ -31,11 +31,11 @@ def main() -> None:
     args = ap.parse_args()
     bad = 0
 
-    print("系統")
+    print("System")
     line(OK if platform.machine() == "arm64" else FAIL, f"{platform.mac_ver()[0]} {platform.machine()}")
 
     print("rpbridge")
-    # 跟 scripts/rpbridge_bin.sh 同樣的順序：$RPBRIDGE → bridge/build（同一個資料夾）→ third_party/rpbridge/build（下載的）
+    # same order as scripts/rpbridge_bin.sh: $RPBRIDGE → bridge/build (same folder) → third_party/rpbridge/build (downloaded)
     cands = [Path(p) for p in (os.environ.get("RPBRIDGE"),) if p] + [
         ROOT / "bridge" / "build" / "rpbridge", ROOT / "third_party" / "rpbridge" / "build" / "rpbridge"]
     rp = next((c for c in cands if c.exists()), cands[-1])
@@ -45,19 +45,19 @@ def main() -> None:
         bad += 1
         build = "bash scripts/build_bridge.sh" if (ROOT / "bridge").is_dir() else "bash scripts/get_rpbridge.sh"
         line(FAIL, "rpbridge is not built", build)
-    reg = Path("~/.config/rpbridge/ps5_registration.json").expanduser()  # rpbridge 的預設路徑
+    reg = Path("~/.config/rpbridge/ps5_registration.json").expanduser()  # rpbridge's default path
     host = None
     if reg.exists():
         try:
             d = json.loads(reg.read_text())
             host = d.get("host") or d.get("host_addr") or d.get("ip")
             nick = d.get("nickname") or d.get("server_nickname") or "?"
-            line(OK, f"PS5 已註冊（{nick} @ {host}）" if args.show_private else "PS5 已註冊（暱稱與位址已隱藏；--show-private 顯示）")
+            line(OK, f"PS5 registered ({nick} @ {host})" if args.show_private else "PS5 registered (nickname and address hidden; --show-private shows them)")
         except Exception as e:  # noqa: BLE001
-            line(WARN, f"註冊檔讀取失敗：{e}")
+            line(WARN, f"could not read the registration file: {e}")
     else:
         bad += 1
-        line(FAIL, "PS5 還沒註冊", "README 第 2 節：rpbridge register --host … --psn-account-id … --pin …")
+        line(FAIL, "PS5 not registered yet", "README section 2: rpbridge register --host … --psn-account-id … --pin …")
     if rp.exists():
         try:
             out = subprocess.run([str(rp), "discover", "--timeout", "2"], capture_output=True, text=True, timeout=10)
@@ -65,47 +65,47 @@ def main() -> None:
             found = [ln for ln in txt.splitlines() if "PS5" in ln or "PS4" in ln]
             if found:
                 for ln in found[:3]:
-                    line(OK, f"discover：{ln.strip()}" if args.show_private else "discover：found a PS5 on the local network (details hidden; --show-private)")
+                    line(OK, f"discover: {ln.strip()}" if args.show_private else "discover: found a PS5 on the local network (details hidden; --show-private)")
             else:
-                line(WARN, "區網上找不到 PS5", "PS5 要開機或待機（允許從網路開啟），而且跟 Mac 在同一個網段")
+                line(WARN, "no PS5 found on the local network", "the PS5 must be on or in standby (with network wake allowed) and on the same subnet as the Mac")
         except Exception as e:  # noqa: BLE001
-            line(WARN, f"discover 失敗：{e}")
+            line(WARN, f"discover failed: {e}")
 
-    print("模型")
+    print("Models")
     op = ROOT / "models" / "openpilot" / "driving_supercombo.onnx"
-    line(OK if op.exists() else WARN, f"openpilot 模型 {'OK' if op.exists() else '缺少'}",
+    line(OK if op.exists() else WARN, f"openpilot model {'OK' if op.exists() else 'missing'}",
          "" if op.exists() else "uv run python tools/fetch_openpilot_model.py")
     yolo = sorted((ROOT / "models" / "yolo").glob("*.mlpackage"))
-    line(OK if yolo else WARN, f"YOLO Core ML {'：' + yolo[0].name if yolo else '缺少'}",
-         "" if yolo else "uv run --with ultralytics python tools/export_yolo_coreml.py（或從另一台 Mac 複製 models/yolo/）")
+    line(OK if yolo else WARN, f"YOLO Core ML {': ' + yolo[0].name if yolo else 'missing'}",
+         "" if yolo else "uv run --with ultralytics python tools/export_yolo_coreml.py (or copy models/yolo/ from another Mac)")
 
-    print("設定")
+    print("Settings")
     for p, hint in (
-        ("configs/local.toml", "照 README 第 4 節建立（延遲、鏡頭參數、車速尺度）"),
+        ("configs/local.toml", "create it per README section 4 (latency, camera parameters, speed scale)"),
         ("configs/minimap.json", "uv run python tools/minimap_tune.py --shm rpb_frames"),
         ("configs/gains.json", "uv run python tools/sysid.py record / fit"),
     ):
         ok = (ROOT / p).exists()
-        line(OK if ok else WARN, f"{p} {'OK' if ok else '尚未建立（會用預設值）'}", "" if ok else hint)
+        line(OK if ok else WARN, f"{p} {'OK' if ok else 'not created yet (defaults will be used)'}", "" if ok else hint)
 
     if args.camera:
-        print("鏡頭版")
+        print("Camera variant")
         try:
             from opgta6.sources.camera import camera_authorization_status, list_cameras
 
             cams = list_cameras()
-            line(OK if cams else FAIL, "鏡頭：" + (", ".join(c.name for c in cams) if cams else "沒有"))
+            line(OK if cams else FAIL, "cameras: " + (", ".join(c.name for c in cams) if cams else "none"))
             st = camera_authorization_status()
-            line(OK if str(st).lower().endswith("authorized") else WARN, f"鏡頭權限：{st}",
-                 "系統設定 → 隱私權與安全性 → 相機 → 允許你的終端機 App")
+            line(OK if str(st).lower().endswith("authorized") else WARN, f"camera permission: {st}",
+                 "System Settings → Privacy & Security → Camera → allow your terminal app")
         except Exception as e:  # noqa: BLE001
-            line(WARN, f"鏡頭檢查失敗：{e}")
+            line(WARN, f"camera check failed: {e}")
         sc = ROOT / "configs" / "screen_calib.json"
-        line(OK if sc.exists() else WARN, f"螢幕校正 {'OK' if sc.exists() else '尚未建立'}",
-             "" if sc.exists() else "uv run python tools/camera_preview.py --device FaceTime --layout side，鎖定後按 s")
+        line(OK if sc.exists() else WARN, f"screen calibration {'OK' if sc.exists() else 'not created yet'}",
+             "" if sc.exists() else "uv run python tools/camera_preview.py --device FaceTime --layout side, then press s once locked")
 
     print()
-    print("可以開車了。" if bad == 0 else f"還有 {bad} 個必要項目沒完成。")
+    print("Ready to drive." if bad == 0 else f"{bad} required item(s) still missing.")
 
 
 if __name__ == "__main__":

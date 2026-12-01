@@ -1,4 +1,4 @@
-"""畫面來源：rpbridge／模擬器的共享記憶體（即時）、opbridge 錄影（重播），以及影像小工具。"""
+"""Frame sources: rpbridge / simulator shared memory (live), opbridge recordings (replay), and small image helpers."""
 
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ def bgr_to_nv12(bgr: np.ndarray) -> np.ndarray:
 
 
 class LiveFrames:
-    """rpbridge 共享記憶體：取最新、而且內容有更新的那張（遊戲 30 fps、串流 60 fps → 重複內容跳過）。"""
+    """rpbridge shared memory: take the newest frame whose content has
+    changed (game 30 fps, stream 60 fps → duplicate content skipped)."""
 
     def __init__(self, shm: str | None = None) -> None:
         from opgta6.ipc.shm import FrameRingReader
@@ -31,12 +32,13 @@ class LiveFrames:
         if not self.r.open(wait_s=5.0):
             raise SystemExit(f"[opbridge] shared memory {shm or '/rpb_frames'} not found: start scripts/run_bridge.sh (or opgta6.sim) first")
         self.last_key: int | None = None
-        self.latest = None  # 最後讀到的一張（可能是重複內容）
+        self.latest = None  # last frame read (may be duplicate content)
         self.done = False
 
     def get(self, timeout_s: float) -> tuple[np.ndarray, float, dict | None] | None:
-        """優先回傳內容有更新的影格；等到期限還沒有（車停著、畫面完全靜止）就回傳最新那張重複的
-        （時間用擷取時間）。不這樣做的話，靜止畫面會讓 openpilot 收不到影像。"""
+        """Prefer a frame with new content; if none arrives by the deadline (car stopped, image fully still) return the
+        latest duplicate (timestamped with capture time). Otherwise
+        a still image would leave openpilot with no frames."""
         deadline = time.monotonic() + timeout_s
         while True:
             f = self.r.read_latest()
@@ -54,10 +56,11 @@ class LiveFrames:
 
 
 class ReplayFrames:
-    """錄影回放，以 20 Hz 播放。
+    """Recording replay at 20 Hz.
 
-    opbridge 自己的錄影（--record：frames.mp4 + frames.jsonl 內含當時的車速／偏航率）→ 直接用紀錄的運動，
-    同一段畫面可重複做 A/B（遮罩、焦距、俯仰）；舊的 logs/drive_*（frames.mkv）→ 以播放時間重算光流。
+    opbridge's own recordings (--record: frames.mp4 + frames.jsonl with the speed / yaw rate at the time) → use the
+    logged motion directly, so the same footage can be re-run for A/B (mask, focal length,
+    pitch); old logs/drive_* (frames.mkv) → recompute optical flow from playback time.
     """
 
     def __init__(self, log_dir: Path, start_s: float = 0.0) -> None:
@@ -91,7 +94,8 @@ class ReplayFrames:
 
 
 def letterbox(y: np.ndarray) -> bool:
-    """過場（電影黑邊）：上下 4% 幾乎全黑（NV12 黑 = 16）、中間有畫面。與 perception.py 相同的門檻。"""
+    """Cutscene (cinematic letterbox): top and bottom 4% nearly black (NV12
+    black = 16) with picture in between. Same threshold as perception.py."""
     h = y.shape[0]
     b = max(1, int(h * 0.04))
     top, bot, mid = y[:b:2, ::8], y[h - b::2, ::8], y[h // 3: 2 * h // 3: 8, ::8]

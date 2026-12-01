@@ -1,1 +1,1 @@
-"""影像感知模組：小地圖路線、物件偵測、光流測速、車道線、螢幕校正。"""
+"""Image perception modules: minimap route, object detection, optical-flow speed, lane lines, screen rectification."""

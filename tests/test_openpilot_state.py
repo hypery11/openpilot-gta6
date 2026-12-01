@@ -1,6 +1,6 @@
-"""遞迴狀態：state_* 每步由 next_state_* 回填、reset、自動 reset、暖機，以及 desire / traffic / action_t 輸入。
+"""Recurrent state: state_* is fed back from next_state_* every step; reset, automatic reset, warm-up; desire / traffic / action_t inputs.
 
-前半用假後端（不需要模型檔）；後半用真的 driving_supercombo.onnx（沒下載就跳過）驗證 ONNX 內的 FIFO 語意。
+The first half uses a fake backend (no model file needed); the second half uses the real driving_supercombo.onnx (skipped if not downloaded) to verify the FIFO semantics inside the ONNX.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ def fake_driver(**kw) -> tuple[OpenpilotDriver, FakeSupercomboRunner]:
     return OpenpilotDriver(None, CAM, runner=fake, **kw), fake
 
 
-# --------------------------------------------------------------------- 假後端
+# --------------------------------------------------------------------- fake backend
 def test_state_outputs_are_fed_back_next_step() -> None:
     drv, fake = fake_driver()
     assert set(drv.state_pairs) == {"state_img_q", "state_desire_q", "state_feat_q"}
@@ -35,7 +35,7 @@ def test_state_outputs_are_fed_back_next_step() -> None:
     for k in range(1, 4):
         for name, nxt in drv.state_pairs.items():
             np.testing.assert_array_equal(fake.calls[k][name], fake.results[k - 1][nxt])
-    # 第一步的狀態全為 0
+    # the state is all zeros on the first step
     for name in drv.state_pairs:
         assert not fake.calls[0][name].any()
 
@@ -70,7 +70,7 @@ def test_warmup_flags() -> None:
     assert [r.step for r in res] == list(range(WARMUP_STEPS + 2))
 
 
-@pytest.mark.parametrize("next_t", [10 * DT_NS + 2_000_000_000, 5 * DT_NS])  # 中斷 2 s / 時間倒退
+@pytest.mark.parametrize("next_t", [10 * DT_NS + 2_000_000_000, 5 * DT_NS])  # 2 s gap / time going backwards
 def test_auto_reset_on_gap_or_time_reversal(next_t: int) -> None:
     drv, fake = fake_driver(reset_gap_s=1.0)
     fs = frames(10)
@@ -78,7 +78,7 @@ def test_auto_reset_on_gap_or_time_reversal(next_t: int) -> None:
         drv.step(fs[i], t_ns=(i + 1) * DT_NS)
     r = drv.step(fs[0], t_ns=next_t)
     assert r.step == 0 and r.warming_up and r.dt_s is None
-    assert not fake.calls[-1]["state_img_q"].any()  # 送進模型的是歸零後的狀態
+    assert not fake.calls[-1]["state_img_q"].any()  # the model receives the zeroed state
 
 
 def test_dt_reported() -> None:
@@ -92,10 +92,10 @@ def test_dt_reported() -> None:
 def test_desire_is_rising_edge_pulse() -> None:
     drv, fake = fake_driver()
     fs = frames(6)
-    drv.step(fs[0], t_ns=DT_NS)  # none → 全 0
+    drv.step(fs[0], t_ns=DT_NS)  # none -> all zeros
     drv.desire = 3  # laneChangeLeft
     drv.step(fs[1], t_ns=2 * DT_NS)
-    drv.step(fs[2], t_ns=3 * DT_NS)  # 持續要求也只在上升緣送一次
+    drv.step(fs[2], t_ns=3 * DT_NS)  # a sustained request is still sent only once, on the rising edge
     drv.desire = 0
     drv.step(fs[3], t_ns=4 * DT_NS)
     drv.desire = 3
@@ -110,7 +110,7 @@ def test_desire_is_rising_edge_pulse() -> None:
 def test_traffic_convention_and_action_t() -> None:
     drv, fake = fake_driver(latency_s=0.2)
     drv.step(frames(1)[0], t_ns=DT_NS)
-    np.testing.assert_array_equal(fake.calls[0]["traffic_convention"], [[1.0, 0.0]])  # 右駕道路（左駕車）
+    np.testing.assert_array_equal(fake.calls[0]["traffic_convention"], [[1.0, 0.0]])  # right-hand traffic (left-hand-drive car)
     # modeld：lat = delay + DT_MDL/2；long = delay + LONG_SMOOTH_SECONDS(0.3) + DT_MDL/2
     np.testing.assert_allclose(fake.calls[0]["action_t"], [[0.225, 0.525]], rtol=1e-6)
     drv2, fake2 = fake_driver(right_hand_traffic=False, latency_s=0.3, long_latency_s=0.5)
@@ -119,9 +119,9 @@ def test_traffic_convention_and_action_t() -> None:
     np.testing.assert_allclose(fake2.calls[0]["action_t"], [[0.325, 0.825]], rtol=1e-6)
 
 
-# --------------------------------------------------------------------- 真模型
+# --------------------------------------------------------------------- real model
 needs_model = pytest.mark.skipif(not DEFAULT_MODEL_PATH.is_file(),
-                                 reason="沒有模型檔（uv run tools/fetch_openpilot_model.py）")
+                                 reason="no model file (uv run tools/fetch_openpilot_model.py)")
 
 
 @pytest.fixture(scope="module")
@@ -144,7 +144,7 @@ def test_real_model_io_contract(real_driver: OpenpilotDriver) -> None:
 
 @needs_model
 def test_real_model_fifo_semantics(real_driver: OpenpilotDriver) -> None:
-    """真 ONNX：影像佇列是 5 格 FIFO（最新在最後）；desire / 特徵佇列每步左移一格。"""
+    """Real ONNX: the image queue is a 5-slot FIFO (newest last); the desire / feature queues shift left by one each step."""
     drv = real_driver
     drv.reset()
     fs = frames(7, seed=1)
@@ -154,7 +154,7 @@ def test_real_model_fifo_semantics(real_driver: OpenpilotDriver) -> None:
         res = drv.step(f, t_ns=(i + 1) * DT_NS)
         q = drv.state["state_img_q"]
         assert q.shape == (2, 5, 6, 128, 256) and q.dtype == np.uint8
-        for k in range(5):  # q[:, 4] 是這一步、q[:, 3] 是上一步 … 不足的補 0
+        for k in range(5):  # q[:, 4] is this step, q[:, 3] the previous one, ...; missing entries are zero-filled
             j = i - (4 - k)
             if j >= 0:
                 np.testing.assert_array_equal(q[:, k], packed[j])
@@ -172,7 +172,7 @@ def test_real_model_fifo_semantics(real_driver: OpenpilotDriver) -> None:
 
 @needs_model
 def test_real_model_state_matters(real_driver: OpenpilotDriver) -> None:
-    """同一張影格、不同歷史 → 輸出不同（確認狀態真的有送進模型）。"""
+    """Same frame, different history -> different output (confirms the state really reaches the model)."""
     drv = real_driver
     fs = frames(6, seed=2)
     drv.reset()

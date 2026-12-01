@@ -1,0 +1,39 @@
+# Aggressive driving style: opbridge/run.sh ... --style aggressive
+#
+# Sharper and faster steering, higher speeds. Loaded on top of configs/opbridge.toml and
+# configs/opbridge.local.toml, under any --settings files and --set overrides (those still win).
+# Hot reload works for every section except [run], which needs a restart.
+
+[run]
+# Normal style fades the steering out below 6 m/s (and fully below 4 m/s) because openpilot's
+# small low-speed errors become big curvatures. Here it steers from 2 m/s up.
+lat_min_speed = 2.0
+# Stick change per second while openpilot steers (normal 3): reach full lock in 1/8 s instead of 1/3 s.
+steer_slew = 8.0
+# steer_boost stays 1.0: the "car turns only 0.1-0.3 of what openpilot asks" measured on 2026-11-27 was the
+# in-game left-stick deadzone (4, the default) swallowing small stick inputs. opbridge now sends steering just
+# past that deadzone (--game-deadzone 0.25), so the calibrated steer_curve is right and a boost would oversteer.
+cruise_kph = 60.0
+unmarked_kph = 35.0
+throttle_max = 0.9
+
+[follow]
+# Route following (junctions, ramps, getting back to the road).
+slew_per_s = 6.0          # normal 2.5
+tau_s = 0.06              # curvature low-pass, normal 0.15
+max_lat_accel = 5.0       # normal 2.0: allows ~0.05 1/m at 10 m/s instead of ~0.02
+stick_max = 1.0           # normal 0.95
+look_min_m = 4.0          # shorter lookahead reacts earlier (normal 5.0)
+look_per_mps = 0.9        # normal 1.2
+look_corner_min_m = 3.0   # normal 3.5
+turn_kph = 14.0           # normal 9
+cruise_kph = 22.0         # normal 13
+
+[speed]
+# Floor it when openpilot plans >= 1.5 m/s^2 (its MPC already accounts for a lead car: that much means the road
+# ahead is clear and we are well below the set speed). Normal style feeds only 0.06 R2 per m/s^2, so a 2.0 m/s^2
+# plan got R2 ~0.58 and 0.6-1.0 m/s^2 (2026-11-28). Back to the normal controller above 3 m/s^2 measured:
+# openpilot latches "excessive actuation" past 4 m/s^2.
+kickdown_accel = 1.5
+kickdown_amax = 3.0
+launch_throttle_max = 0.6   # normal 0.45

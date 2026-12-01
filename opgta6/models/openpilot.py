@@ -1,34 +1,34 @@
-"""openpilot 目前的裝置端駕駛模型（driving_supercombo.onnx）在任意畫面上執行。
+"""Run openpilot's current on-device driving model (driving_supercombo.onnx) on any picture.
 
-    from c4g.models.openpilot import OpenpilotDriver, CameraModel
+    from opgta6.models.openpilot import OpenpilotDriver, CameraModel
     cam = CameraModel.from_hfov(1920, 1080, hfov_deg=70, height_m=1.3, pitch_deg=2)
     drv = OpenpilotDriver("models/openpilot/driving_supercombo.onnx", cam, backend="ort-cpu")
-    res = drv.step(frame)            # 每 50 ms（20 Hz）一張
-    drv.draw(img_bgr, res)           # comma 風格疊圖（任何解析度）
+    res = drv.step(frame)            # one frame every 50 ms (20 Hz)
+    drv.draw(img_bgr, res)           # comma-style overlay (any resolution)
 
-與 openpilot modeld（b1a6620）一致的地方
-----------------------------------------
-- 兩個視角都從同一張影格裁切（沒有廣角鏡頭時 modeld 的作法）：narrow = medmodel（f 910，
-  約 31° HFOV）、wide = sbigmodel（f 455，約 59° HFOV），warp 與 YUV420 6 通道排列與
-  tinygrad compile_warp.py 逐位元相同（op_geometry.FramePacker）。
-- 遞迴狀態：模型的輸入中凡是有對應 next_* 輸出的（state_img_q、state_desire_q、
-  state_feat_q）每步回填；reset() 歸零（同 modeld warmup 之後）。
-  影像佇列是 5 格 FIFO，模型取 [t-4, t] 兩張（20 Hz 下相隔 0.2 s）——這就是「兩張疊圖」，
-  所以呼叫頻率一定要是 20 Hz，否則模型對速度的感知會跟著縮放。
-- desire 只在上升緣送一次脈衝；預設 none（全 0）。traffic_convention 預設右駕道路 [1, 0]。
-- action_t = [lat_delay + DT_MDL + DT_MDL/2, long_delay + 0.3 + DT_MDL + DT_MDL/2]（modeld 的公式），
-  這裡把 lat_delay + DT_MDL 合成「從擷取到遊戲反應的總延遲」latency_s。
-- desired_curvature = action[0] / max(2.5, v)²、desired_accel 0.3 s 一階平滑、should_stop、
-  低速（< 0.3 m/s）保持上一筆曲率（get_action_from_model）；信心 green/yellow/red 與
-  hardBrakePredicted 同 fill_model_msg。
+What matches openpilot modeld (b1a6620)
+---------------------------------------
+- Both views are cropped from the same frame (what modeld does without a wide camera): narrow = medmodel (f 910,
+  about 31 deg HFOV), wide = sbigmodel (f 455, about 59 deg HFOV); the warp and the YUV420 6-channel layout are
+  bit-identical to tinygrad compile_warp.py (op_geometry.FramePacker).
+- Recurrent state: every model input with a matching next_* output (state_img_q, state_desire_q,
+  state_feat_q) is fed back each step; reset() zeroes them (as after modeld warmup).
+  The image queue is a 5-slot FIFO and the model takes [t-4, t] (0.2 s apart at 20 Hz) -- these are the "two stacked frames",
+  so it must be called at 20 Hz, otherwise the model's sense of speed scales accordingly.
+- desire is sent as a pulse on the rising edge only; default none (all 0). traffic_convention defaults to right-hand traffic [1, 0].
+- action_t = [lat_delay + DT_MDL + DT_MDL/2, long_delay + 0.3 + DT_MDL + DT_MDL/2] (modeld's formula);
+  here lat_delay + DT_MDL are combined into latency_s, "total delay from capture to game response".
+- desired_curvature = action[0] / max(2.5, v)^2, desired_accel with 0.3 s first-order smoothing, should_stop,
+  hold the previous curvature at low speed (< 0.3 m/s) (get_action_from_model); confidence green/yellow/red and
+  hardBrakePredicted as in fill_model_msg.
 
-座標慣例轉換（openpilot calib：x 前 y 右 z 下 → 專案 ego：x 前 y 左 z 上，原點在相機正下方路面）
-------------------------------------------------------------------------------------------
-- 曲率、側向加速度、偏航角與偏航率：openpilot 右轉為正 → 這裡左轉為正（取負號）。
-  依據：controlsd 的 curvature = -VM.calc_curvature(steeringAngleDeg)（方向盤角左正），
-  paramsd 的道路偏航率 = -angular_velocity.z；實測 rlog 中 desiredCurvature 與方向盤角相關 -0.91。
-- 位置：y → -y；z → height_m - z（車道線、路緣在路面上，z≈0）。路徑（plan）是相機的軌跡，
-  換成相機正下方路面點的軌跡：z → -z（平路 z≈0）。
+Coordinate convention conversion (openpilot calib: x forward y right z down -> project ego: x forward y left z up, origin on the road below the camera)
+---------------------------------------------------------------------------------------------------------------------------------------------------
+- Curvature, lateral acceleration, yaw and yaw rate: openpilot is positive for right turns -> here positive for left turns (negated).
+  Basis: controlsd's curvature = -VM.calc_curvature(steeringAngleDeg) (steering angle positive left),
+  paramsd's road yaw rate = -angular_velocity.z; in measured rlogs desiredCurvature vs steering angle correlates at -0.91.
+- Position: y -> -y; z -> height_m - z (lane lines and road edges are on the road, z~0). The path (plan) is the camera's trajectory,
+  converted to the trajectory of the road point below the camera: z -> -z (flat road z~0).
 """
 
 from __future__ import annotations
@@ -78,17 +78,17 @@ __all__ = [
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_PATH = ROOT / "models" / "openpilot" / "driving_supercombo.onnx"
 
-# log.capnp Desire 的順序
+# Order of Desire in log.capnp
 DESIRES = ("none", "turnLeft", "turnRight", "laneChangeLeft", "laneChangeRight", "keepLeft", "keepRight")
 
 T_IDXS = np.array(ModelConstants.T_IDXS, dtype=np.float32)
 X_IDXS = np.array(ModelConstants.X_IDXS, dtype=np.float32)
 LEAD_T_IDXS = np.array(ModelConstants.LEAD_T_IDXS, dtype=np.float32)
 
-# 影像佇列 5 格、模型取 [t-4, t]：reset 後前 4 步沒有真正的 t-4 影格
+# Image queue has 5 slots and the model takes [t-4, t]: after reset the first 4 steps have no real t-4 frame
 WARMUP_STEPS = 4
 
-# calibrationd 的「直線且夠快」條件（用來估計 pitch / yaw 殘差）
+# calibrationd's "straight and fast enough" condition (used to estimate pitch / yaw residuals)
 CALIB_MIN_SPEED = 15 * 0.44704  # 15 mph
 CALIB_MAX_YAW_RATE = math.radians(2.0)
 CALIB_MAX_VEL_ANGLE_STD = math.radians(0.25)
@@ -96,15 +96,15 @@ CALIB_MAX_VEL_ANGLE_STD = math.radians(0.25)
 
 @dataclass
 class OPLead:
-    """一個前車假設（modelV2.leadsV3[i]），已轉成 ego 座標（y 左正）。"""
+    """One lead-car hypothesis (modelV2.leadsV3[i]), converted to ego coordinates (y positive left)."""
 
-    prob: float  # 這個假設成立的機率
-    prob_time_s: float  # 0 / 2 / 4：「t 秒後前方有車」的假設
-    t: np.ndarray  # (6,) 秒，LEAD_T_IDXS
-    x: np.ndarray  # (6,) 前方距離 m（相機為原點）
-    y: np.ndarray  # (6,) 橫向 m，左正
-    v: np.ndarray  # (6,) 前車速度 m/s（絕對速度，不是相對速度）
-    a: np.ndarray  # (6,) 前車加速度 m/s²
+    prob: float  # probability that this hypothesis holds
+    prob_time_s: float  # 0 / 2 / 4: hypothesis "a car ahead in t seconds"
+    t: np.ndarray  # (6,) seconds, LEAD_T_IDXS
+    x: np.ndarray  # (6,) distance ahead, m (camera at origin)
+    y: np.ndarray  # (6,) lateral, m, positive left
+    v: np.ndarray  # (6,) lead speed m/s (absolute, not relative)
+    a: np.ndarray  # (6,) lead acceleration m/s^2
     x_std: np.ndarray
     y_std: np.ndarray
     v_std: np.ndarray
@@ -113,77 +113,77 @@ class OPLead:
 
 @dataclass
 class OPResult:
-    """一步推論的結果；幾何量都在專案 ego 座標（x 前、y 左、z 上，原點在相機正下方路面）。"""
+    """Result of one inference step; geometry is in project ego coordinates (x forward, y left, z up, origin on the road below the camera)."""
 
     t_capture_ns: int
     frame_seq: int
-    step: int  # reset() 後第幾步（從 0 開始）
-    valid: bool  # 輸出都是有限值且已暖機（下游只該用 valid 的結果）
-    warming_up: bool  # 前 WARMUP_STEPS（4）步還沒有真正的 t-4 影格，輸出不可信
-    # ---- 控制（左轉為正）----
+    step: int  # step number since reset() (from 0)
+    valid: bool  # all outputs finite and warmed up (downstream should only use valid results)
+    warming_up: bool  # the first WARMUP_STEPS (4) steps have no real t-4 frame yet; outputs are untrustworthy
+    # ---- control (positive for left turns) ----
     desired_curvature: float  # 1/m
-    desired_accel: float  # m/s²（openpilot 0.3 s 平滑後）
+    desired_accel: float  # m/s^2 (after openpilot's 0.3 s smoothing)
     should_stop: bool
-    desired_lat_accel: float  # action[0]：期望側向加速度 m/s²，左正
-    desired_curvature_raw: float  # 未經低速保持
-    desired_accel_raw: float  # 未平滑
-    v_ego: float  # 換算曲率用的車速 m/s
+    desired_lat_accel: float  # action[0]: desired lateral acceleration m/s^2, positive left
+    desired_curvature_raw: float  # without the low-speed hold
+    desired_accel_raw: float  # unsmoothed
+    v_ego: float  # speed used to convert to curvature, m/s
     v_ego_source: str  # "given" | "pose" | "plan"
-    action_t: tuple[float, float]  # 實際送進模型的 (lat, long) 秒
-    # ---- 路徑（33 點，T_IDXS = 10·(i/32)² 秒）----
+    action_t: tuple[float, float]  # (lat, long) seconds actually fed to the model
+    # ---- path (33 points, T_IDXS = 10*(i/32)^2 seconds) ----
     plan_t: np.ndarray  # (33,)
     plan_xyz: np.ndarray  # (33, 3) m
     plan_xyz_std: np.ndarray  # (33, 3)
     plan_v: np.ndarray  # (33, 3) m/s
     plan_a: np.ndarray  # (33, 3) m/s²
-    plan_yaw: np.ndarray  # (33,) rad，左正
-    plan_yaw_rate: np.ndarray  # (33,) rad/s，左正
-    # ---- 車道線與路緣（X_IDXS = 192·(i/32)² 公尺）----
-    lane_lines: np.ndarray  # (4, 33, 2) [x, y]；0 最左 → 3 最右（1、2 是自車道左右線）
+    plan_yaw: np.ndarray  # (33,) rad, positive left
+    plan_yaw_rate: np.ndarray  # (33,) rad/s, positive left
+    # ---- lane lines and road edges (X_IDXS = 192*(i/32)^2 meters) ----
+    lane_lines: np.ndarray  # (4, 33, 2) [x, y]; 0 leftmost -> 3 rightmost (1, 2 are the ego lane's left and right lines)
     lane_lines_z: np.ndarray  # (4, 33)
     lane_line_probs: np.ndarray  # (4,)
-    lane_line_stds: np.ndarray  # (4,) 近處 y 的標準差
-    road_edges: np.ndarray  # (2, 33, 2) [x, y]；0 左、1 右
+    lane_line_stds: np.ndarray  # (4,) std of y near the car
+    road_edges: np.ndarray  # (2, 33, 2) [x, y]; 0 left, 1 right
     road_edges_z: np.ndarray  # (2, 33)
     road_edge_stds: np.ndarray  # (2,)
-    # ---- 前車 ----
+    # ---- lead cars ----
     leads: list[OPLead]
-    # ---- 自車運動（視覺里程計，cameraOdometry）----
-    pose_v: np.ndarray  # (3,) m/s：x 前、y 左、z 上
-    pose_w: np.ndarray  # (3,) rad/s：滾轉、俯仰、偏航率（偏航左正）
+    # ---- ego motion (visual odometry, cameraOdometry) ----
+    pose_v: np.ndarray  # (3,) m/s: x forward, y left, z up
+    pose_w: np.ndarray  # (3,) rad/s: roll, pitch, yaw rate (yaw positive left)
     pose_v_std: np.ndarray
     pose_w_std: np.ndarray
-    model_height_m: float  # 模型估的相機離地高度（road_transform z；calibrationd 用它）
-    # ---- 信心 / 不確定度 ----
-    confidence: float  # 0..1，由 openpilot 信心分數單調換算：green ≥ 0.7 > yellow ≥ 0.3 > red（暖機中 0）
-    confidence_class: str  # "green" | "yellow" | "red"（openpilot modelV2.confidence）
-    confidence_score: float  # openpilot 原始分數，越大越不確定（< 0.01165 green，< 0.06157 yellow）
+    model_height_m: float  # camera height above ground estimated by the model (road_transform z; used by calibrationd)
+    # ---- confidence / uncertainty ----
+    confidence: float  # 0..1, monotonic map of openpilot's confidence score: green >= 0.7 > yellow >= 0.3 > red (0 while warming up)
+    confidence_class: str  # "green" | "yellow" | "red" (openpilot modelV2.confidence)
+    confidence_score: float  # raw openpilot score, higher = more uncertain (< 0.01165 green, < 0.06157 yellow)
     engaged_prob: float
-    disengage_probs: np.ndarray  # (5,) 2/4/6/8/10 s 內任何接管（油門/煞車/方向盤）的機率
+    disengage_probs: np.ndarray  # (5,) probability of any takeover (gas/brake/steering) within 2/4/6/8/10 s
     hard_brake_predicted: bool
     desire_state: np.ndarray  # (8,)
-    calib_obs_rpy_deg: np.ndarray | None  # 直線且夠快時，依位姿算出的建議 rpyCalib（度）
-    # ---- 時間 ----
+    calib_obs_rpy_deg: np.ndarray | None  # when straight and fast enough, suggested rpyCalib from pose (degrees)
+    # ---- time ----
     preprocess_ms: float
     inference_ms: float
     total_ms: float
-    dt_s: float | None  # 與上一步的時間差（t_ns）
-    raw: dict[str, np.ndarray] | None = field(default=None, repr=False)  # keep_raw=True 時：openpilot 慣例的解析結果
+    dt_s: float | None  # time since the previous step (t_ns)
+    raw: dict[str, np.ndarray] | None = field(default=None, repr=False)  # with keep_raw=True: parsed results in openpilot conventions
 
     @property
     def plan_xy(self) -> np.ndarray:
-        """(33, 2) 路徑的 [x, y]（ego，y 左正）。"""
+        """[x, y] of the (33, 2) path (ego, y positive left)."""
         return self.plan_xyz[:, :2]
 
     @property
     def lead(self) -> OPLead | None:
-        """t=0 的前車（機率 > 0.5 才算）。"""
+        """Lead car at t=0 (only counts if probability > 0.5)."""
         ld = self.leads[0] if self.leads else None
         return ld if ld is not None and ld.prob > 0.5 else None
 
     @property
     def lane_center_y(self) -> float | None:
-        """自車道中心在 x≈0 的橫向位置（左正）；兩條線機率都 > 0.3 才算。"""
+        """Lateral position of the ego lane center at x~0 (positive left); only when both lines have probability > 0.3."""
         if self.lane_line_probs[1] > 0.3 and self.lane_line_probs[2] > 0.3:
             return float(0.5 * (self.lane_lines[1, 0, 1] + self.lane_lines[2, 0, 1]))
         return None
@@ -197,7 +197,7 @@ class OPResult:
         if lead is not None:
             closing = self.v_ego - float(lead.v[0])
             ttc = float(lead.x[0]) / closing if closing > 0.1 else None
-        idx = int(np.searchsorted(self.plan_t, 1.0))  # 1 秒後的航向
+        idx = int(np.searchsorted(self.plan_t, 1.0))  # heading 1 second ahead
         return Plan(
             t_capture_ns=self.t_capture_ns,
             valid=self.valid,
@@ -218,7 +218,7 @@ class OPResult:
 
 
 def _flip_lr(a: np.ndarray) -> np.ndarray:
-    """openpilot (x, y右, z下) 的向量 → ego (x, y左, z上)：diag(1, -1, -1)（繞 x 軸 180°）。"""
+    """openpilot (x, y right, z down) vectors -> ego (x, y left, z up): diag(1, -1, -1) (180 deg about the x axis)."""
     out = np.array(a, dtype=np.float64, copy=True)
     out[..., 1] *= -1
     out[..., 2] *= -1
@@ -226,7 +226,7 @@ def _flip_lr(a: np.ndarray) -> np.ndarray:
 
 
 class OpenpilotDriver:
-    """openpilot 駕駛模型的單機執行器（不需要 openpilot 本體）。"""
+    """Standalone runner for the openpilot driving model (no openpilot install needed)."""
 
     def __init__(
         self,
@@ -245,27 +245,27 @@ class OpenpilotDriver:
         vhood: VirtualHood | None = None,
     ) -> None:
         """
-        model_path：driving_supercombo.onnx（預設 models/openpilot/，用 tools/fetch_openpilot_model.py 下載）。
-        cam：來源相機；None 時用 1920×1080、HFOV 70° 的預設。
-        backend："ort-cpu" | "ort-coreml" | "tinygrad"（見 op_backends.py）。
-        latency_s：從畫面擷取到遊戲反應方向的總延遲（秒）→ action_t[0] = latency_s + DT_MDL/2。
-            openpilot 實車約 0.15–0.65 s（lagd 的範圍），模型只在這附近訓練過。
-        long_latency_s：縱向（油門 / 煞車）總延遲，預設同 latency_s → action_t[1] = long + 0.3 + DT_MDL/2。
-        v_ego_source：沒給 v_ego 時用哪個模型估計值換算曲率："pose"（視覺里程計）或 "plan"（路徑 t=0 速度）。
-        reset_gap_s：與上一步的時間差超過這個值（或時間倒退）就自動 reset()。
-        runner：直接給一個已建立的推論後端（測試用假後端、或多個 driver 共用一個 session）。
+        model_path: driving_supercombo.onnx (default models/openpilot/, download with tools/fetch_openpilot_model.py).
+        cam: source camera; None uses a 1920x1080, 70 deg HFOV default.
+        backend: "ort-cpu" | "ort-coreml" | "tinygrad" (see op_backends.py).
+        latency_s: total delay from frame capture to the game's steering response (s) -> action_t[0] = latency_s + DT_MDL/2.
+            On real openpilot cars about 0.15-0.65 s (lagd's range); the model was only trained around there.
+        long_latency_s: total longitudinal (gas / brake) delay, defaults to latency_s -> action_t[1] = long + 0.3 + DT_MDL/2.
+        v_ego_source: which model estimate converts to curvature when v_ego isn't given: "pose" (visual odometry) or "plan" (path speed at t=0).
+        reset_gap_s: if the time since the previous step exceeds this (or time goes backward), reset() automatically.
+        runner: pass an already built inference backend (a fake backend for tests, or one session shared by several drivers).
         """
         self.model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL_PATH
         self.cam = cam if cam is not None else CameraModel.from_hfov(1920, 1080, 70.0)
         if v_ego_source not in ("pose", "plan"):
-            raise ValueError("v_ego_source 只能是 'pose' 或 'plan'")
+            raise ValueError("v_ego_source must be 'pose' or 'plan'")
         self.backend = backend
         if runner is None:
             if not self.model_path.is_file():
-                raise FileNotFoundError(f"{self.model_path} 不存在；先跑 uv run tools/fetch_openpilot_model.py")
+                raise FileNotFoundError(f"{self.model_path} does not exist; run uv run tools/fetch_openpilot_model.py first")
             opts = dict(backend_options or {})
             if backend == "ort-coreml" and "coreml_cache_dir" not in opts:
-                # 編譯好的 CoreML 模型快取（第一次 7–13 s → 之後 0.2 s）；目錄帶模型 sha256，換模型不會用到舊快取
+                # Compiled CoreML model cache (first run 7-13 s -> 0.2 s afterwards); the directory includes the model sha256, so a new model never uses a stale cache
                 opts["coreml_cache_dir"] = self.model_path.parent / "coreml_cache" / model_sha256(self.model_path)[:16]
             runner = make_runner(self.model_path, backend, **opts)
         self.runner = runner
@@ -276,15 +276,15 @@ class OpenpilotDriver:
         self.state_pairs = {n: f"next_{n}" for n in self.input_specs if f"next_{n}" in out_names}
         missing = {"new_img", "desire", "traffic_convention", "action_t"} - set(self.input_specs)
         if missing:
-            raise RuntimeError(f"模型輸入不符（缺 {missing}）；這個版本支援 openpilot b1a6620 的 supercombo")
+            raise RuntimeError(f"model inputs don't match (missing {missing}); this version supports the openpilot b1a6620 supercombo")
         self.parser = Parser()
-        self.vhood = vhood  # 追尾鏡頭 → 虛擬車頭鏡頭（op_geometry.VirtualHood）；輸出座標原點改在虛擬鏡頭
+        self.vhood = vhood  # chase camera -> virtual hood camera (op_geometry.VirtualHood); output coordinate origin moves to the virtual camera
         self.packer = FramePacker(self.cam, vhood)
         self.right_hand_traffic = right_hand_traffic
         self.v_ego_source = v_ego_source
         self.reset_gap_s = reset_gap_s
         self.keep_raw = keep_raw
-        self.desire = 0  # DESIRES 的索引；0 = none
+        self.desire = 0  # index into DESIRES; 0 = none
         self.set_latency(latency_s, long_latency_s)
         self.reset()
 
@@ -301,8 +301,8 @@ class OpenpilotDriver:
         return info
 
     def set_latency(self, latency_s: float, long_latency_s: float | None = None) -> None:
-        """modeld：lat_action_t = lat_delay + frame_delay + action_delay；frame_delay = DT_MDL、
-        action_delay = DT_MDL/2。這裡 latency_s = lat_delay + frame_delay（擷取 → 反應）。"""
+        """modeld: lat_action_t = lat_delay + frame_delay + action_delay; frame_delay = DT_MDL,
+        action_delay = DT_MDL/2. Here latency_s = lat_delay + frame_delay (capture -> response)."""
         long_latency_s = latency_s if long_latency_s is None else long_latency_s
         self.latency_s, self.long_latency_s = float(latency_s), float(long_latency_s)
         lat_t = self.latency_s + DT_MDL / 2
@@ -310,14 +310,14 @@ class OpenpilotDriver:
         self.action_t = np.array([[lat_t, long_t]], dtype=np.float32)
 
     def set_camera(self, cam: CameraModel) -> None:
-        """換相機幾何（例如調 FOV / pitch 時）；不清除遞迴狀態。"""
+        """Change the camera geometry (e.g. while tuning FOV / pitch); the recurrent state is kept."""
         self.cam = cam
         self.packer = FramePacker(cam, self.vhood)
 
     def warmup(self, steps: int = 3) -> float:
-        """先用全黑畫面跑幾步再 reset()（tinygrad 第一、二步要編譯 / 擷取 JIT，CoreML 第一步要編譯）。
+        """Run a few steps on an all-black picture, then reset() (tinygrad compiles / captures the JIT on the first two steps, CoreML compiles on the first).
 
-        回傳花費秒數。即時迴圈開始前呼叫，避免頭幾張影格卡住。
+        Returns the seconds spent. Call before the real-time loop starts so the first frames don't stall.
         """
         t0 = time.perf_counter()
         black = np.zeros((self.cam.height // 2 * 2, self.cam.width // 2 * 2, 3), np.uint8)
@@ -327,7 +327,7 @@ class OpenpilotDriver:
         return time.perf_counter() - t0
 
     def reset(self) -> None:
-        """清空遞迴狀態（影像 / desire / 特徵佇列）、上一筆 action 與信心緩衝。"""
+        """Clear the recurrent state (image / desire / feature queues), the previous action and the confidence buffer."""
         self.state = {n: np.zeros(self.input_specs[n][0], self.input_specs[n][1]) for n in self.state_pairs}
         self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
         self.prev_action = Action()
@@ -340,22 +340,22 @@ class OpenpilotDriver:
         desire_pulse = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
         if 0 <= self.desire < ModelConstants.DESIRE_LEN:
             desire_pulse[self.desire] = 1
-        # modeld：模型自己決定動作何時結束，desire 只在上升緣送脈衝；none（索引 0）永遠是 0
+        # modeld: the model decides when an action ends; desire is pulsed only on the rising edge; none (index 0) is always 0
         desire_pulse[0] = 0
         desire = np.where(desire_pulse - self.prev_desire > 0.99, desire_pulse, 0).astype(np.float32)
         self.prev_desire[:] = desire_pulse
         traffic = np.zeros((1, 2), dtype=np.float32)
-        traffic[0, 0 if self.right_hand_traffic else 1] = 1.0  # modeld：traffic_convention[int(is_rhd)] = 1
+        traffic[0, 0 if self.right_hand_traffic else 1] = 1.0  # modeld: traffic_convention[int(is_rhd)] = 1
         feeds = {"new_img": new_img, "desire": desire.reshape(self.input_specs["desire"][0]),
                  "traffic_convention": traffic, "action_t": self.action_t}
         feeds.update(self.state)
         return feeds
 
     def step(self, frame: Any, v_ego: float | None = None, t_ns: int | None = None) -> OPResult:
-        """跑一步（應以 20 Hz 呼叫）。frame：c4g.types.Frame（NV12/BGR24）或 BGR ndarray。
+        """Run one step (call at 20 Hz). frame: opgta6.types.Frame (NV12/BGR24) or a BGR ndarray.
 
-        v_ego：已知車速 m/s（遊戲沒有就給 None，改用模型自己的估計）。
-        t_ns：這張影格的時間戳（預設 frame.t_capture_ns），用來偵測掉格 / 時間倒退。
+        v_ego: known speed m/s (None if the game doesn't provide it; the model's own estimate is used instead).
+        t_ns: this frame's timestamp (default frame.t_capture_ns), used to detect dropped frames / time going backward.
         """
         t0 = time.perf_counter()
         if t_ns is None:
@@ -375,7 +375,7 @@ class OpenpilotDriver:
         for name, next_name in self.state_pairs.items():
             self.state[name] = outs[next_name]
 
-        flat = np.array(outs["outputs"][0], dtype=np.float32)  # 新陣列：parser 的 softmax 會原地改寫
+        flat = np.array(outs["outputs"][0], dtype=np.float32)  # new array: the parser's softmax rewrites it in place
         raw_copy = flat.copy() if self.keep_raw else None
         net = self.parser.parse_outputs({k: flat[np.newaxis, s] for k, s in self.output_slices.items()})
         res = self._make_result(net, frame, t_ns, v_ego, dt_s)
@@ -388,7 +388,7 @@ class OpenpilotDriver:
         self.step_count += 1
         return res
 
-    process = step  # ARCHITECTURE.md：感知模組統一提供 process()
+    process = step  # ARCHITECTURE.md: perception modules all provide process()
 
     # ------------------------------------------------------------------
     def _make_result(self, net: dict[str, np.ndarray], frame: Any, t_ns: int, v_ego: float | None,
@@ -414,14 +414,14 @@ class OpenpilotDriver:
         curv_raw_op = a_lat_op / max(2.5, v_used) ** 2
 
         if warming:
-            # 前 4 步影像佇列裡的 t-4 還是 0，輸出（尤其自估車速）是垃圾：
-            # 不讓它進 0.3 s 加速度平滑與信心緩衝（openpilot 有真車速所以不需要這一步）
+            # During the first 4 steps t-4 in the image queue is still 0 and the outputs (especially the self-estimated speed) are garbage:
+            # keep them out of the 0.3 s acceleration smoothing and the confidence buffer (openpilot has real vehicle speed, so it doesn't need this)
             hard_brake, conf, score = False, "red", float("nan")
         else:
             self.prev_action = action
             hard_brake, conf, score = update_meta(net, self.publish_state, self.step_count - WARMUP_STEPS)
 
-        # 車道線 / 路緣：(n, 33, [y, z]) at X_IDXS
+        # Lane lines / road edges: (n, 33, [y, z]) at X_IDXS
         ll = net["lane_lines"][0]
         re = net["road_edges"][0]
         ll_xyz = calib_to_ego(np.stack([np.broadcast_to(X_IDXS, ll.shape[:2]), ll[..., 0], ll[..., 1]], -1), h)
@@ -443,7 +443,7 @@ class OpenpilotDriver:
 
         calib_obs = None if warming else self._calib_observation(pose, pose_std)
         finite = bool(np.isfinite(plan).all() and np.isfinite(net["action"]).all())
-        plan_xyz = _flip_lr(plan[:, Plan.POSITION])  # 相機軌跡；換成路面點後 z 不需再加高度
+        plan_xyz = _flip_lr(plan[:, Plan.POSITION])  # camera trajectory; once converted to road points z needs no extra height
 
         return OPResult(
             t_capture_ns=int(t_ns),
@@ -495,7 +495,7 @@ class OpenpilotDriver:
         )
 
     def _calib_observation(self, pose: np.ndarray, pose_std: np.ndarray) -> np.ndarray | None:
-        """calibrationd.handle_cam_odom：直線且夠快時，由相機移動方向推出新的 rpyCalib（度）。"""
+        """calibrationd.handle_cam_odom: when straight and fast enough, derive a new rpyCalib (degrees) from the camera's direction of motion."""
         trans, rot = pose[:3], pose[3:]
         if not (trans[0] > CALIB_MIN_SPEED and abs(rot[2]) < CALIB_MAX_YAW_RATE):
             return None
@@ -507,19 +507,19 @@ class OpenpilotDriver:
 
     # ------------------------------------------------------------------
     def project_to_image(self, points_xyz: np.ndarray, width: int | None = None, height: int | None = None) -> np.ndarray:
-        """ego 座標點 (..., 3) → 來源影像像素 (..., 2)（可指定輸出解析度）；相機後方為 NaN。"""
+        """Project ego points (..., 3) -> source image pixels (..., 2) (output resolution selectable); NaN behind the camera."""
         cam = self.cam if width is None or height is None else self.cam.scaled(width, height)
         return project_ego(cam, points_xyz)
 
     def draw(self, img_bgr: np.ndarray, result: OPResult, **kw: Any) -> np.ndarray:
-        """comma 風格疊圖（就地畫在 img_bgr 上並回傳）；任何解析度都可以。見 op_draw.draw_overlay。"""
+        """comma-style overlay (drawn in place on img_bgr and returned); any resolution works. See op_draw.draw_overlay."""
         from .op_draw import draw_overlay
 
         return draw_overlay(img_bgr, result, self.cam, **kw)
 
 
 def model_sha256(path: Path) -> str:
-    """模型檔 sha256：fetch 工具寫的 .json 旁注（大小相符時）優先，否則現算（70 MB 約 0.1 s）。"""
+    """Model file sha256: the .json sidecar written by the fetch tool wins (if the size matches); otherwise computed (70 MB takes about 0.1 s)."""
     side = path.with_suffix(".json")
     try:
         meta = json.loads(side.read_text())
@@ -546,20 +546,20 @@ def make_camera(
     roll_deg: float = 0.0,
     **kw: Any,
 ) -> CameraModel:
-    """方便函式：解析度 + 水平 FOV + 安裝高度 / 角度 → CameraModel（方形像素、主點在中心）。
+    """Convenience: resolution + horizontal FOV + mounting height / angles -> CameraModel (square pixels, principal point at the center).
 
-    pitch_deg + = 往下看（俯角）、yaw_deg + = 鏡頭往左；見 op_geometry 開頭的說明。
+    pitch_deg + = looking down, yaw_deg + = camera turned left; see the notes at the top of op_geometry.
     """
     return CameraModel.from_hfov(width, height, hfov_deg, height_m=height_m, pitch_deg=pitch_deg,
                                  yaw_deg=yaw_deg, roll_deg=roll_deg, **kw)
 
 
 def confidence_from_score(score: float) -> float:
-    """openpilot 信心分數（disengage 機率組合，越小越好）→ 0..1。
+    """openpilot confidence score (a combination of disengage probabilities, lower is better) -> 0..1.
 
-    分段線性、單調：0 → 1.0、RYG_GREEN(0.01165) → 0.7、RYG_YELLOW(0.06157) → 0.3、≥ 0.25 → 0。
-    注意這個分數是「模型預測人會接管（油門 / 煞車 / 方向盤）」的機率，人在開的時候本來就常是紅色；
-    它不是可靠的「畫面超出訓練分布」偵測器。
+    Piecewise linear and monotonic: 0 -> 1.0, RYG_GREEN(0.01165) -> 0.7, RYG_YELLOW(0.06157) -> 0.3, >= 0.25 -> 0.
+    Note this score is the probability that "the model predicts a human takeover (gas / brake / steering)", which is often red even while a human is driving;
+    it is not a reliable "picture outside the training distribution" detector.
     """
     if not math.isfinite(score):
         return 0.0

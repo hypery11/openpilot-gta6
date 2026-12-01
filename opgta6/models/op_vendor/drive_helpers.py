@@ -1,9 +1,9 @@
 # ---------------------------------------------------------------------------
-# 來源：commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
+# Source: commaai/openpilot @ b1a662033f5ec5507b61be47322fa30e1504d8d8
 #       openpilot/selfdrive/controls/lib/drive_helpers.py
-# Copyright (c) 2018, Comma.ai, Inc.  MIT License（全文見本目錄 LICENSE）
-# 修改：兩行 import 換成同值常數（openpilot/common/constants.py 的 ACCELERATION_DUE_TO_GRAVITY、
-#       openpilot/common/realtime.py 的 DT_CTRL / DT_MDL），其餘不變。
+# Copyright (c) 2018, Comma.ai, Inc.  MIT License (full text in LICENSE in this directory)
+# Changes: two imports replaced by equal-valued constants (ACCELERATION_DUE_TO_GRAVITY from openpilot/common/constants.py,
+#       DT_CTRL / DT_MDL from openpilot/common/realtime.py); everything else unchanged.
 # ---------------------------------------------------------------------------
 import numpy as np
 ACCELERATION_DUE_TO_GRAVITY = 9.81  # m/s^2  (openpilot/common/constants.py)

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""opbridge 一次執行（logs/opbridge_*/run.jsonl）的驗收指標（報告第 1 階段）。
+"""Acceptance metrics for one opbridge run (logs/opbridge_*/run.jsonl) (report phase 1).
 
-  engage           第一次接合的時間（目標 < 5 s，從可接合算起）
-  ego lead         模型 p > 0.5、x < OPGTA6_LEAD_MIN_X、|y| < 1.2 的「前車」比例（= 把自己的車當前車；radard 會濾掉）
-  radar lead < 3m  濾完還留在 radarState 的超近前車次數（自車漏網的上限）
-  e2e accel        模型 desiredAcceleration ≥ −0.3 的比例（目標 ≥ 95%；實驗模式才用得到）
-  dropped frames   modelV2 frameId 的跳號
-  curvature corr   回放時與原本 ORT 管線（plan.jsonl 的 op_k）逐影格比較
-用法：python3 opbridge/analyze.py [logs/opbridge_xxx ...]（不給 = 最新一次）
+  engage           time to first engagement (target < 5 s, counted from when engagement became possible)
+  ego lead share of model "leads" with p > 0.5, x < OPGTA6_LEAD_MIN_X, |y|
+                   < 1.2 (= own car taken as lead; radard filters them)
+  radar lead < 3m  count of very close leads still in radarState after filtering (upper bound on ego cars slipping through)
+  e2e accel        share of model desiredAcceleration ≥ −0.3 (target ≥ 95%; only matters in experimental mode)
+  dropped frames   gaps in modelV2 frameId
+  curvature corr   per-frame comparison with the original ORT pipeline (op_k in plan.jsonl) during replay
+Usage: python3 opbridge/analyze.py [logs/opbridge_xxx ...] (none = latest run)
 """
 
 from __future__ import annotations
@@ -54,10 +55,11 @@ def analyze(d: Path) -> dict:
     ma = [r["md_accel"] for r in R]
     out["e2e_accel_ok_pct"] = round(100 * sum(a >= -0.3 for a in ma) / len(ma), 1)
     fr = sorted({r["md_frame"] for r in R if r["md_frame"] > 0})
-    gaps = sum(1 for a, b in zip(fr, fr[1:]) if b - a > 1 and b - a < 50)  # 記錄 20 Hz、模型 20 Hz：偶爾漏記一筆不是掉幀
+    # logging 20 Hz, model 20 Hz: an occasional missed log line is not a dropped frame
+    gaps = sum(1 for a, b in zip(fr, fr[1:]) if b - a > 1 and b - a < 50)
     out["frame_ids"] = [fr[0], fr[-1]] if fr else None
     out["frame_gap_events"] = gaps
-    # 車道中心偏移（自車中心處、兩側車道線都有信心、車速 > 5 m/s、openpilot 開著）
+    # lane center offset (at the ego car center, both lane lines confident, speed > 5 m/s, openpilot on)
     cen = [0.5 * (r["ll"][0] + r["ll"][1]) for r in R
            if r.get("ll") and r["active"] and r["v"] > 5.0 and len(r.get("lane_probs") or []) == 4
            and min(r["lane_probs"][1], r["lane_probs"][2]) > 0.3]

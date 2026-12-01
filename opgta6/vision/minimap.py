@@ -1,13 +1,13 @@
-"""小地圖 GPS 路線 → 航向誤差、前方轉彎、自車座標的路線折線（仿 ETS2LA NavigationDetection）。
+"""Minimap GPS route -> heading error, turn ahead, and the route polyline in ego coordinates (modeled on ETS2LA NavigationDetection).
 
-流程：裁出小地圖 ROI → HSV 色彩門檻 → 形態學（開、閉）→ 取最靠近玩家箭頭的連通元件
-（相距很近、被圖示截斷的元件一起併入）→ 細線化（Zhang-Suen）後從箭頭沿骨架追出路線
-（沒有 cv2.ximgproc 時改用逐列掃描）→ 平滑、依弧長重取樣成公尺折線 → 算各項輸出。
+Pipeline: crop the minimap ROI -> HSV color threshold -> morphology (open, close) -> take the connected component closest to the player arrow
+(nearby components cut apart by icons are merged in) -> thin it (Zhang-Suen) and trace the route along the skeleton from the arrow
+(row-by-row scan when cv2.ximgproc is unavailable) -> smooth and resample by arc length into a polyline in meters -> compute the outputs.
 
-所有幾何設定都用正規化座標，可用 tools/minimap_tune.py 對著實際畫面調整後存到 configs/。
-預設值對應模擬器 HUD（docs/ARCHITECTURE.md）；GTA6 實際數值要等解鎖後重新量測。
+All geometry settings use normalized coordinates; tune them against the real picture with tools/minimap_tune.py and save to configs/.
+Defaults match the simulator HUD (docs/ARCHITECTURE.md); the GTA6 values are in configs/minimap_gta6.json.
 
-輸出慣例：自車座標 x 向前、y 向左（公尺）；角度與曲率左轉為正。
+Output conventions: ego coordinates x forward, y left (meters); angles and curvature positive for left turns.
 """
 
 from __future__ import annotations
@@ -27,67 +27,71 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = ROOT / "configs" / "minimap.json"
 
-# OpenCV HSV：H 0..179、S 0..255、V 0..255。每列 [h_lo, s_lo, v_lo, h_hi, s_hi, v_hi]；h_lo > h_hi 代表色相跨 0 環繞。
+# OpenCV HSV: H 0..179, S 0..255, V 0..255. Each row [h_lo, s_lo, v_lo, h_hi, s_hi, v_hi]; h_lo > h_hi means the hue wraps around 0.
 COLOR_PRESETS: dict[str, list[list[int]]] = {
-    # 模擬器／GTA6（據報為粉紅）：RGB(255, 64, 200) → H≈159、S≈191、V=255
+    # Simulator / GTA6 (reportedly pink): RGB(255, 64, 200) -> H≈159, S≈191, V=255
     "gta6_pink": [[146, 70, 110, 174, 255, 255]],
-    # GTA V 玩家自訂航點路線（紫色，約 RGB(164, 76, 242)）→ H≈136
+    # GTA V player-set waypoint route (purple, about RGB(164, 76, 242)) -> H≈136
     "gtav_purple": [[122, 70, 100, 148, 255, 255]],
-    # GTA V 任務路線（黃色，約 RGB(240, 200, 80)）→ H≈22
+    # GTA V mission route (yellow, about RGB(240, 200, 80)) -> H≈22
     "gtav_yellow": [[13, 90, 120, 34, 255, 255]],
 }
 
 
-# ====================================================================== 設定
+# ====================================================================== settings
 @dataclass
 class MinimapConfig:
-    # --- 幾何 ---
-    roi: tuple[float, float, float, float] = (0.015, 0.73, 0.175, 0.97)  # 小地圖矩形（正規化 x0, y0, x1, y1）
-    arrow_xy: tuple[float, float] = (0.5, 0.62)  # 玩家箭頭在 ROI 內的正規化位置
-    heading_up: bool = True  # True：小地圖隨車頭旋轉（上 = 前）；False：北朝上，需偵測箭頭方向
-    corner_radius_frac: float = 0.06  # ROI 圓角半徑 / ROI 短邊（圓角外的像素忽略；模擬器 0.014·H ≈ 0.058）
-    # --- 顏色 ---
+    # --- geometry ---
+    roi: tuple[float, float, float, float] = (0.015, 0.73, 0.175, 0.97)  # minimap rectangle (normalized x0, y0, x1, y1)
+    arrow_xy: tuple[float, float] = (0.5, 0.62)  # normalized position of the player arrow within the ROI
+    heading_up: bool = True  # True: minimap rotates with the car (up = forward); False: north up, arrow direction must be detected
+    corner_radius_frac: float = 0.06  # ROI corner radius / ROI short side (pixels outside the corners are ignored; simulator 0.014·H ≈ 0.058)
+    # --- color ---
     color_preset: str = "gta6_pink"
-    hsv_ranges: list[list[int]] = field(default_factory=list)  # 空 = 用 color_preset
-    # --- 尺度 ---
-    m_per_px: float = 1.5  # 在 ref_height 高的畫面上，小地圖 1 像素代表幾公尺
+    hsv_ranges: list[list[int]] = field(default_factory=list)  # empty = use color_preset
+    # --- scale ---
+    m_per_px: float = 1.5  # meters per minimap pixel on a picture ref_height tall
     ref_height: int = 720
-    route_width_frac: float = 0.012  # 路線線寬 / 畫面高度
-    max_work_height: int = 200  # ROI 高於此值時先縮小再處理（固定運算量）
-    # --- 前瞻與轉彎 ---
+    route_width_frac: float = 0.012  # route line width / picture height
+    max_work_height: int = 200  # ROIs taller than this are downscaled first (fixed compute cost)
+    # --- look-ahead and turns ---
     near_m: float = 25.0
     far_m: float = 80.0
-    tangent_window_m: float = 10.0  # 切線／曲率估計用的弧長半窗
-    turn_angle_deg: float = 35.0  # 路線方向偏離起始方向超過此角度 → 前方轉彎
+    tangent_window_m: float = 10.0  # arc-length half-window for tangent / curvature estimation
+    turn_angle_deg: float = 35.0  # route direction deviating from the start direction by more than this -> turn ahead
     turn_search_m: float = 150.0
-    curv_preview_m: float = 60.0  # curvature_ahead 取這段距離內的最大曲率
-    curv_window_m: float = 20.0  # 曲率估計的弧長窗（窗內切線方向變化 / 窗長）
-    turn_max_radius_m: float = 40.0  # 只有半徑小於此值的大角度轉向才算「前方轉彎」（緩彎交給 curvature_ahead）
-    turn_persist_m: float = 20.0  # 轉向要在命中後這段距離仍維持（排除局部抖動）
+    curv_preview_m: float = 60.0  # curvature_ahead takes the max curvature within this distance
+    curv_window_m: float = 20.0  # arc-length window for curvature estimation (tangent direction change within the window / window length)
+    turn_max_radius_m: float = 40.0  # only large-angle turns with radius below this count as a "turn ahead" (gentle curves are left to curvature_ahead)
+    turn_persist_m: float = 20.0  # the turn must still hold this far after the hit (rules out local jitter)
     resample_m: float = 2.0
-    # --- 透視（GTA6 開車時小地圖是往前傾的 3D 視角：遠處被壓縮，平行線往上收斂）---
-    # persp_horizon_y：消失線在 ROI 內的正規化 y（通常為負 = 在 ROI 上方）；None = 平面俯視（GTA V、模擬器）
-    # 量法：路線（固定寬度）的線寬 w(v) ∝ (v − 消失線)，量兩個高度的線寬就能解出來
-    # persp_ratio：箭頭那一列「前後方向 m/px ÷ 左右方向 m/px」；m_per_px 是箭頭那一列的左右方向
+    # --- perspective (while driving, the GTA6 minimap is a forward-tilted 3D view: far parts compressed, parallel lines converge upward) ---
+    # persp_horizon_y: normalized y of the vanishing line within the ROI (usually negative = above the ROI); None = flat top-down (GTA V, simulator)
+    # How to measure: the route's line width (fixed real width) w(v) ∝ (v − vanishing line); measuring the width at two heights solves it
+    # persp_ratio: on the arrow's row, "fore-aft m/px ÷ left-right m/px"; m_per_px is the left-right value on the arrow's row
     persp_horizon_y: float | None = None
     persp_ratio: float = 1.0
-    # --- 判斷門檻 ---
+    # --- decision thresholds ---
     min_route_len_m: float = 15.0
-    max_start_gap_m: float = 25.0  # 路線起點離箭頭的最大距離（箭頭會蓋住路線）
-    min_width_ratio: float = 0.35  # 量到的線寬 / 預期線寬
+    max_start_gap_m: float = 25.0  # max distance from the arrow to the route start (the arrow covers the route)
+    # Route start farther than connector_min_m from the arrow: find a path along minimap roads that connects to the route (BFS) instead of a straight line
+    # (2026-11-27: in the first 1.5 s of following the line off the road, the navigation line nearly always started from another road alongside; a straight fill = through grass and medians)
+    connector_min_m: float = 3.0
+    connector_max_m: float = 60.0  # max length of a connection along roads (longer counts as unreachable)
+    min_width_ratio: float = 0.35  # measured line width / expected line width
     max_width_ratio: float = 2.6
-    open_frac: float = 0.15  # 開運算核 / 線寬
-    close_frac: float = 0.5  # 閉運算核 / 線寬
-    # 與主元件相距小於幾倍線寬的元件一起併入（圖示、高架橋把線截斷）。1.5 → 2.2（2026-11-21）：州際公路的橋面
-    # 把導航線蓋斷 12–14 px；825 張存檔畫面讀到路線的從 250 張變 258 張，其他畫面的路線幾乎不變
+    open_frac: float = 0.15  # opening kernel / line width
+    close_frac: float = 0.5  # closing kernel / line width
+    # Components closer to the main component than this many line widths are merged in (icons and overpasses cut the line). 1.5 -> 2.2 (2026-11-21): interstate
+    # bridge decks cut the navigation line by 12-14 px; of 825 saved pictures, those with a route read went from 250 to 258, with routes in other pictures nearly unchanged
     merge_gap_frac: float = 2.2
-    arrow_fill_frac: float = 0.02  # 箭頭半徑 / 畫面高度：此範圍內的路線像素取凸包填滿（補上箭頭蓋住的缺口）
-    method: str = "thin"  # thin（細線化，預設）| rows（逐列掃描，僅適用車頭朝上）
-    # --- 箭頭（北朝上時必要；車頭朝上時可當 HUD 是否存在的檢查）---
+    arrow_fill_frac: float = 0.02  # arrow radius / picture height: route pixels within it are filled with their convex hull (plugs the gap under the arrow)
+    method: str = "thin"  # thin (thinning, default) | rows (row-by-row scan, heading-up only)
+    # --- arrow (required for north-up; for heading-up it can serve as a check that the HUD is present) ---
     arrow_check: bool = False
-    arrow_hsv: list[int] = field(default_factory=lambda: [0, 0, 175, 179, 70, 255])  # 白色箭頭
-    arrow_radius_frac: float = 0.07  # 箭頭搜尋半徑 / ROI 高
-    arrow_min_frac: float = 0.06  # 搜尋圓內箭頭色像素比例下限
+    arrow_hsv: list[int] = field(default_factory=lambda: [0, 0, 175, 179, 70, 255])  # white arrow
+    arrow_radius_frac: float = 0.07  # arrow search radius / ROI height
+    arrow_min_frac: float = 0.06  # minimum fraction of arrow-colored pixels within the search circle
 
     def __post_init__(self) -> None:
         self.roi = tuple(float(v) for v in self.roi)  # type: ignore[assignment]
@@ -98,11 +102,11 @@ class MinimapConfig:
 
     def apply_preset(self, name: str) -> None:
         if name not in COLOR_PRESETS:
-            raise KeyError(f"未知顏色預設 {name!r}；可用：{', '.join(COLOR_PRESETS)}")
+            raise KeyError(f"unknown color preset {name!r}; available: {', '.join(COLOR_PRESETS)}")
         self.color_preset = name
         self.hsv_ranges = [list(r) for r in COLOR_PRESETS[name]]
 
-    # ------------------------------------------------------------ 存取
+    # ------------------------------------------------------------ load / save
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         for k, v in d.items():
@@ -115,12 +119,12 @@ class MinimapConfig:
         names = {f.name for f in fields(cls)}
         unknown = sorted(set(d) - names)
         if unknown:
-            print(f"[minimap] 設定檔有未知欄位，忽略：{unknown}", file=sys.stderr)
+            print(f"[minimap] config has unknown fields, ignored: {unknown}", file=sys.stderr)
         return cls(**{k: v for k, v in d.items() if k in names})
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "MinimapConfig":
-        """讀 .json 或 .toml（TOML 可放在 [minimap] 表內）。"""
+        """Read .json or .toml (in TOML it may sit inside a [minimap] table)."""
         p = Path(path) if path else DEFAULT_CONFIG_PATH
         if p.suffix.lower() == ".toml":
             with open(p, "rb") as f:
@@ -135,7 +139,7 @@ class MinimapConfig:
         p.parent.mkdir(parents=True, exist_ok=True)
         d = self.to_dict()
         if p.suffix.lower() == ".toml":
-            p.write_text("# 小地圖路線設定（tools/minimap_tune.py 產生）\n[minimap]\n" + _toml_body(d))
+            p.write_text("# minimap route settings (generated by tools/minimap_tune.py)\n[minimap]\n" + _toml_body(d))
         else:
             p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
         return p
@@ -150,40 +154,41 @@ def _toml_value(v: Any) -> str:
         return json.dumps(v, ensure_ascii=False)
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_toml_value(x) for x in v) + "]"
-    raise TypeError(f"TOML 不支援的型別 {type(v)}")
+    raise TypeError(f"type not supported in TOML: {type(v)}")
 
 
 def _toml_body(d: dict[str, Any]) -> str:
-    # None（例如沒有透視設定）在 TOML 裡無法表示 → 省略，讀回來時用預設值
+    # None (e.g. no perspective setting) can't be represented in TOML -> omitted; the default is used when reading back
     return "".join(f"{k} = {_toml_value(v)}\n" for k, v in d.items() if v is not None)
 
 
-# ====================================================================== 結果
+# ====================================================================== result
 @dataclass
 class MinimapResult:
     found: bool
-    reason: str = ""  # 找不到時的原因
-    heading_err_rad: float | None = None  # 近前瞻點（near_m）方位角，左正
-    heading_err_far_rad: float | None = None  # 遠前瞻點（far_m）方位角
-    route_dir_rad: float | None = None  # 近前瞻處路線切線方向（相對車頭）
-    curvature: float | None = None  # 近前瞻處路線曲率 1/m（左正）
-    curvature_ahead: float | None = None  # curv_preview_m 內絕對值最大的曲率（左正）
-    turn_ahead: int = 0  # +1 左轉、-1 右轉、0 無
+    reason: str = ""  # reason when not found
+    heading_err_rad: float | None = None  # bearing of the near look-ahead point (near_m), left positive
+    heading_err_far_rad: float | None = None  # bearing of the far look-ahead point (far_m)
+    route_dir_rad: float | None = None  # route tangent direction at the near look-ahead (relative to the car heading)
+    curvature: float | None = None  # route curvature at the near look-ahead, 1/m (left positive)
+    curvature_ahead: float | None = None  # curvature with the largest magnitude within curv_preview_m (left positive)
+    turn_ahead: int = 0  # +1 left turn, -1 right turn, 0 none
     turn_angle_rad: float | None = None
     turn_distance_m: float | None = None
     turn_radius_m: float | None = None
-    route_xy: np.ndarray | None = None  # (N, 2) 公尺，自車座標，從路線起點開始
+    route_xy: np.ndarray | None = None  # (N, 2) meters, ego coordinates, starting from the route start
     route_len_m: float = 0.0
     start_gap_m: float | None = None
-    approach_xy: tuple[float, float] | None = None  # 路線離箭頭太遠（找不到）時，最近路線點的自車座標（公尺）
+    approach_xy: tuple[float, float] | None = None  # when the route is too far from the arrow (not found), ego coordinates (meters) of the nearest route point
+    connector_xy: np.ndarray | None = None  # (N, 2) meters: path from the ego car along minimap roads to the route (starting at [0,0]); None if unreachable
     confidence: float = 0.0
-    mask: np.ndarray | None = None  # 選中的路線元件（ROI 大小，uint8 0/255）
-    color_mask: np.ndarray | None = None  # 所有符合顏色的像素（形態學後）
+    mask: np.ndarray | None = None  # selected route component (ROI size, uint8 0/255)
+    color_mask: np.ndarray | None = None  # all pixels matching the color (after morphology)
     roi_px: tuple[int, int, int, int] = (0, 0, 0, 0)
-    arrow_px: tuple[float, float] = (0.0, 0.0)  # 箭頭在原始影格的像素位置
-    arrow_dir: tuple[float, float] = (0.0, -1.0)  # 箭頭（車頭）方向在影像中的單位向量
-    route_px: np.ndarray | None = None  # (N, 2) 路線在原始影格的像素座標（疊圖用）
-    m_per_px: float = 0.0  # 原始影格上每像素公尺數
+    arrow_px: tuple[float, float] = (0.0, 0.0)  # arrow pixel position in the original frame
+    arrow_dir: tuple[float, float] = (0.0, -1.0)  # unit vector of the arrow (car heading) direction in the image
+    route_px: np.ndarray | None = None  # (N, 2) route pixel coordinates in the original frame (for overlays)
+    m_per_px: float = 0.0  # meters per pixel in the original frame
     ms: float = 0.0
 
     @property
@@ -201,7 +206,7 @@ class MinimapResult:
         return float(p[0]), float(p[1])
 
     def plan_fields(self) -> dict[str, Any]:
-        """對應 opgta6.plan.Plan 的欄位（轉彎資訊放 debug）。"""
+        """Maps to the fields of opgta6.plan.Plan (turn info goes into debug)."""
         if not self.found:
             return {}
         return {
@@ -215,7 +220,7 @@ class MinimapResult:
         }
 
 
-# ====================================================================== 幾何小工具
+# ====================================================================== geometry helpers
 def _arclen(p: np.ndarray) -> np.ndarray:
     d = np.hypot(np.diff(p[:, 0]), np.diff(p[:, 1]))
     return np.concatenate([[0.0], np.cumsum(d)])
@@ -236,7 +241,7 @@ def _resample(p: np.ndarray, step: float) -> np.ndarray:
 
 
 def _smooth(p: np.ndarray, k: int) -> np.ndarray:
-    """移動平均（端點用較短的窗，保留起訖點位置）。"""
+    """Moving average (shorter windows at the ends, keeping the start and end positions)."""
     n = len(p)
     if k <= 1 or n < 3:
         return p
@@ -249,7 +254,7 @@ def _smooth(p: np.ndarray, k: int) -> np.ndarray:
 
 
 def _refine_centerline(path: np.ndarray, mask: np.ndarray, half_w: float) -> np.ndarray:
-    """把骨架點沿法線移到遮罩剖面的質心（次像素中心線；也消除細線化的鋸齒）。"""
+    """Move skeleton points along the normal to the centroid of the mask cross-section (sub-pixel center line; also removes thinning jaggies)."""
     if len(path) < 3:
         return path
     t = np.gradient(path, axis=0)
@@ -273,13 +278,13 @@ _OFFS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
 def _trace_skeleton(sk: np.ndarray, hint: tuple[float, float], fwd: tuple[float, float], min_branch_px: float) -> np.ndarray | None:
-    """在骨架上從最靠近箭頭（偏好前方）的像素出發，沿最「向前」的分支走到最遠端。回傳 (M, 2) 像素 (u, v)。"""
+    """Starting at the skeleton pixel closest to the arrow (preferring ahead), follow the most "forward" branch to its far end. Returns (M, 2) pixels (u, v)."""
     ys, xs = np.nonzero(sk)
     n = len(ys)
     if n < 2:
         return None
     h, w = sk.shape
-    idx = np.full((h + 2, w + 2), -1, np.int32)  # 外框一圈 -1，省去邊界判斷
+    idx = np.full((h + 2, w + 2), -1, np.int32)  # a -1 border ring, so no bounds checks are needed
     idx[ys + 1, xs + 1] = np.arange(n, dtype=np.int32)
     nb = np.stack([idx[ys + 1 + dy, xs + 1 + dx] for dy, dx in _OFFS], axis=1)
     du, dv = xs - hint[0], ys - hint[1]
@@ -303,7 +308,7 @@ def _trace_skeleton(sk: np.ndarray, hint: tuple[float, float], fwd: tuple[float,
                 parent[j] = i
                 branch[j] = j if i == s else bi
                 queue.append(j)
-    # 各分支的最遠點與起始方向
+    # Farthest point and starting direction of each branch
     best = None
     best_score = -1e9
     far: dict[int, int] = {}
@@ -314,7 +319,7 @@ def _trace_skeleton(sk: np.ndarray, hint: tuple[float, float], fwd: tuple[float,
     if not far:
         return np.array([[xs[s], ys[s]]], np.float64)
     for f in far.values():
-        # 起始方向：沿分支前進約 6 像素處
+        # Starting direction: about 6 pixels along the branch
         k = f
         while depth[k] > 6:
             k = parent[k]
@@ -333,8 +338,68 @@ def _trace_skeleton(sk: np.ndarray, hint: tuple[float, float], fwd: tuple[float,
     return np.stack([xs[path], ys[path]], axis=1).astype(np.float64)
 
 
+def road_masks(hsv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Road and ground (grass) masks (bool) for the GTA6 minimap; both daytime and dusk/night palettes were measured (2026-11-27).
+    Road: gray (low saturation) or daytime beige (H ≤ 33) + the navigation cyan drawn on roads; grass: daytime green / dry yellow-green grass (H 34-77), dark teal at night (H 78-100, dark).
+    Pale green grass (S 30-60) also matches "gray" -> subtracted from road."""
+    h, s, v = (hsv[..., i].astype(np.int32) for i in range(3))
+    cyan = (h >= 70) & (h <= 96) & (s >= 35) & (v >= 185)
+    # Night grass V 35-48; faded navigation-line tail V 64-86 -> threshold 60
+    # Daytime dry grass is yellow-green (H 36-40, S 52-83), beige roads H 16-31, S ≤ 49 -> grass starts at H 34
+    # Daytime light fields H 44-72, S 18-50, V 133-170 (very low saturation, but green hue; daytime road hues are all ≤ 31)
+    green = (((h > 33) & (h < 78) & ((s >= 30) | ((s >= 15) & (v > 100))))
+             | ((h >= 78) & (h <= 100) & (s >= 100) & (v <= 60))) & ~cyan
+    # Night roads are bluish gray (H 110-126, S 37-51, V 79-88) -> low-saturation threshold 60; night water has S ≥ 70 and doesn't get mixed in
+    road = (((s < 60) & (v > 55)) | ((h <= 33) & (s < 60) & (v > 90)) | cyan) & ~green
+    return road, green
+
+
+def road_path(road: np.ndarray, seeds: np.ndarray, targets: np.ndarray, max_steps: int) -> np.ndarray | None:
+    """Walk the road mask from seeds to the nearest targets (8-connected BFS); returns the pixel path (N, 2) (x, y), None if unreachable."""
+    from collections import deque
+
+    h, w = road.shape
+    passable = road | targets | seeds
+    parent = np.full(h * w, -1, np.int64)
+    dist = np.full(h * w, -1, np.int32)
+    q: deque[int] = deque()
+    for y, x in zip(*np.nonzero(seeds)):
+        i = int(y) * w + int(x)
+        dist[i] = 0
+        q.append(i)
+    tflat = targets.ravel()
+    pflat = passable.ravel()
+    nb = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    hit = -1
+    while q:
+        i = q.popleft()
+        if tflat[i] and dist[i] > 0:
+            hit = i
+            break
+        if dist[i] >= max_steps:
+            continue
+        y, x = divmod(i, w)
+        for dy, dx in nb:
+            yy, xx = y + dy, x + dx
+            if 0 <= yy < h and 0 <= xx < w:
+                j = yy * w + xx
+                if dist[j] < 0 and pflat[j]:
+                    dist[j] = dist[i] + 1
+                    parent[j] = i
+                    q.append(j)
+    if hit < 0:
+        return None
+    path = []
+    i = hit
+    while i >= 0:
+        y, x = divmod(i, w)
+        path.append((x, y))
+        i = int(parent[i])
+    return np.array(path[::-1], np.float64)
+
+
 def _trace_rows(mask: np.ndarray, hint: tuple[float, float], max_jump: float) -> np.ndarray | None:
-    """逐列掃描（車頭朝上）：從箭頭那一列往上，每列取最接近上一個中心的連續段的中點。"""
+    """Row-by-row scan (heading-up): from the arrow's row upward, take the midpoint of the run closest to the previous center in each row."""
     u_prev = hint[0]
     pts = []
     v0 = int(round(hint[1]))
@@ -355,9 +420,9 @@ def _trace_rows(mask: np.ndarray, hint: tuple[float, float], max_jump: float) ->
     return np.array(pts, np.float64) if len(pts) >= 2 else None
 
 
-# ====================================================================== 主類別
+# ====================================================================== main class
 class MinimapRoute:
-    """從小地圖讀出 GPS 路線。process(bgr) → MinimapResult；draw(img, result) 疊圖。"""
+    """Read the GPS route from the minimap. process(bgr) -> MinimapResult; draw(img, result) overlays it."""
 
     def __init__(self, cfg: MinimapConfig | None = None) -> None:
         self.cfg = cfg or MinimapConfig()
@@ -369,7 +434,7 @@ class MinimapRoute:
         self.cfg = cfg
         self._geom_key = None
 
-    # ------------------------------------------------------------ 幾何快取
+    # ------------------------------------------------------------ geometry cache
     def _geometry(self, w: int, h: int) -> None:
         c = self.cfg
         key = (
@@ -386,15 +451,15 @@ class MinimapRoute:
         x1, y1 = max(x0 + 2, min(w, x1)), max(y0 + 2, min(h, y1))
         self.roi_px = (x0, y0, x1, y1)
         rw, rh = x1 - x0, y1 - y0
-        self.scale = min(1.0, c.max_work_height / rh)  # 工作解析度 / 原始
+        self.scale = min(1.0, c.max_work_height / rh)  # working resolution / original
         self.work_wh = (max(2, int(round(rw * self.scale))), max(2, int(round(rh * self.scale))))
         ww, wh = self.work_wh
-        self.arrow_w = (c.arrow_xy[0] * ww, c.arrow_xy[1] * wh)  # 工作座標中的箭頭位置
-        # 原始影格每像素公尺數 → 工作座標每像素公尺數
+        self.arrow_w = (c.arrow_xy[0] * ww, c.arrow_xy[1] * wh)  # arrow position in working coordinates
+        # meters per pixel in the original frame -> meters per pixel in working coordinates
         self.mpp_frame = c.m_per_px * c.ref_height / h
         self.mpp = self.mpp_frame / self.scale
-        self.width_px = max(1.0, c.route_width_frac * h * self.scale)  # 工作座標中的預期線寬
-        # 核一定要奇數：OpenCV 偶數核的錨點不在中心，開／閉運算會把遮罩平移一個像素
+        self.width_px = max(1.0, c.route_width_frac * h * self.scale)  # expected line width in working coordinates
+        # Kernels must be odd: OpenCV's even kernels have an off-center anchor, so open/close would shift the mask by one pixel
         k_open = int(round(c.open_frac * self.width_px)) | 1
         k_close = int(round(c.close_frac * self.width_px)) | 1
         self.k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open)) if k_open >= 3 else None
@@ -402,7 +467,7 @@ class MinimapRoute:
         g = max(3, int(round(c.merge_gap_frac * self.width_px)) | 1)
         self.k_merge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (g, g))
         self.arrow_fill_px = int(round(c.arrow_fill_frac * h * self.scale))
-        # 圓角遮罩
+        # Rounded-corner mask
         cm = np.full((wh, ww), 255, np.uint8)
         r = int(round(c.corner_radius_frac * min(ww, wh)))
         if r >= 2:
@@ -412,7 +477,7 @@ class MinimapRoute:
             for cx, cy in ((r, r), (ww - 1 - r, r), (r, wh - 1 - r), (ww - 1 - r, wh - 1 - r)):
                 cv2.circle(cm, (cx, cy), r, 255, -1)
         self.corner_mask = cm
-        # 到小地圖外框（含圓角）的距離：路線在外框被截斷處，細線化的分叉要裁掉
+        # Distance to the minimap border (including corners): where the route is cut by the border, thinning branches must be trimmed
         padded = cv2.copyMakeBorder(cm, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
         self.border_dt = cv2.distanceTransform(padded, cv2.DIST_L2, 3)[1:-1, 1:-1]
         ar = max(2, int(round(c.arrow_radius_frac * wh)))
@@ -424,7 +489,7 @@ class MinimapRoute:
 
     @staticmethod
     def _fill_holes(mask: np.ndarray, max_area: float) -> np.ndarray:
-        """補上被前景完全包圍、面積小於 max_area 的背景洞。"""
+        """Fill background holes fully enclosed by foreground with area below max_area."""
         inv = (mask == 0).astype(np.uint8)
         n, lab, st, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
         if n <= 2:
@@ -440,10 +505,10 @@ class MinimapRoute:
             out[lab == i] = 255
         return out
 
-    # ------------------------------------------------------------ 顏色
+    # ------------------------------------------------------------ color
     @staticmethod
     def hsv_mask(hsv: np.ndarray, ranges: list[list[int]]) -> np.ndarray:
-        """多組 HSV 範圍的聯集（h_lo > h_hi 時跨 0 環繞）。"""
+        """Union of several HSV ranges (wraps around 0 when h_lo > h_hi)."""
         out = None
         for r in ranges:
             hl, sl, vl, hh, sh, vh = (int(v) for v in r)
@@ -455,7 +520,7 @@ class MinimapRoute:
         return out if out is not None else np.zeros(hsv.shape[:2], np.uint8)
 
     def _arrow_dir(self, hsv: np.ndarray) -> tuple[tuple[float, float] | None, float]:
-        """箭頭方向（影像中單位向量）與搜尋圓內箭頭色比例。用三角形「最尖的頂點」決定方向。"""
+        """Arrow direction (unit vector in the image) and the arrow-color fraction within the search circle. The triangle's "sharpest vertex" sets the direction."""
         m = self.hsv_mask(hsv, [self.cfg.arrow_hsv]) & self.arrow_disc
         frac = float(np.count_nonzero(m)) / self.arrow_disc_n
         if frac < self.cfg.arrow_min_frac:
@@ -472,7 +537,7 @@ class MinimapRoute:
         if tri is None:
             return None, frac
         tri = tri.reshape(-1, 2)
-        # 最尖的頂點 = 離另外兩點中點最遠者
+        # Sharpest vertex = the one farthest from the midpoint of the other two
         best, best_d = None, -1.0
         for i in range(3):
             a, b, c = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
@@ -485,10 +550,10 @@ class MinimapRoute:
             return None, frac
         return (vx / n, vy / n), frac
 
-    # ------------------------------------------------------------ 主流程
+    # ------------------------------------------------------------ main flow
     def px_to_ego(self, path_px: np.ndarray, fwd: tuple[float, float] = (0.0, -1.0)) -> np.ndarray:
-        """工作座標像素 → 自車座標（x 前、y 左，公尺）。有透視設定時（車頭朝上）用地面單應性換算：
-        左右 m/px 與「到消失線的距離」成反比；前後距離 = r·mpp·da·(da/d − 1)（da、d 為箭頭列、該列到消失線的距離）。"""
+        """Working-coordinate pixels -> ego coordinates (x forward, y left, meters). With a perspective setting (heading-up), convert via the ground homography:
+        left-right m/px is inversely proportional to the "distance to the vanishing line"; fore-aft distance = r·mpp·da·(da/d − 1) (da, d = distance from the arrow row and from that row to the vanishing line)."""
         c = self.cfg
         du = path_px[:, 0] - self.arrow_w[0]
         dv = path_px[:, 1] - self.arrow_w[1]
@@ -496,11 +561,139 @@ class MinimapRoute:
             vh = c.persp_horizon_y * self.work_wh[1]
             da = self.arrow_w[1] - vh
             if da > 1.0:
-                d = np.maximum(path_px[:, 1] - vh, 0.08 * da)  # 太靠近消失線時夾住（遠處誤差爆炸）
+                d = np.maximum(path_px[:, 1] - vh, 0.08 * da)  # clamp when too close to the vanishing line (error explodes far away)
                 k = da / d
                 return np.stack([c.persp_ratio * self.mpp * da * (k - 1.0), -du * self.mpp * k], axis=1)
         fx, fy = fwd
         return np.stack([(du * fx + dv * fy) * self.mpp, (du * fy - dv * fx) * self.mpp], axis=1)
+
+    def ego_to_px(self, xy: np.ndarray) -> np.ndarray:
+        """Inverse of px_to_ego (heading-up minimap): ego coordinates (x forward, y left, meters) -> working-coordinate pixels."""
+        c = self.cfg
+        p = np.asarray(xy, float).reshape(-1, 2)
+        x, y = p[:, 0], p[:, 1]
+        if c.persp_horizon_y is not None and c.heading_up:
+            vh = c.persp_horizon_y * self.work_wh[1]
+            da = self.arrow_w[1] - vh
+            if da > 1.0:
+                k = np.maximum(1.0 + x / (c.persp_ratio * self.mpp * da), 1e-3)
+                return np.stack([self.arrow_w[0] - y / (self.mpp * k), vh + da / k], axis=1)
+        return np.stack([self.arrow_w[0] - y / self.mpp, self.arrow_w[1] - x / self.mpp], axis=1)
+
+    def path_terrain(self, xy: np.ndarray, hsv: np.ndarray | None = None, x_min: float = 5.0, x_max: float = 22.0,
+                     step_m: float = 1.0, run_m: float = 4.0, half_w: float = 1.5) -> tuple[float | None, float, float] | None:
+        """Check the path openpilot wants to drive (camera coordinates: x forward, y left, meters) against minimap roads: how far ahead does the path start running over grass?
+
+        -> (off_m, checked_m, road_frac): off_m = start of the first continuous stretch of grass ≥ run_m meters (None if there is none); checked_m = how far
+        was checked (stops at the minimap border); road_frac = fraction of checked points on road. No usable minimap (process not run yet) -> None.
+        It counts only if the whole car would be on grass: the path point and points half_w meters to each side, 3x3 pixels each, grass ≥ 60% and road < 20%.
+        Looking at the center line alone gave constant false alarms on highways driven next to the median (minimap road width is inaccurate; the median's green strip is right beside the lane).
+        2026-11-27: without lane markings openpilot followed the model path across a junction onto the embankment under an overpass (run 60) and into residential grass
+        (run 54); the out-of-bounds check next to the arrow only fires after the car has already been on grass for 1 s.
+        """
+        hsv = hsv if hsv is not None else getattr(self, "last_hsv", None)
+        if hsv is None or self._geom_key is None:
+            return None
+        p = np.asarray(xy, float).reshape(-1, 2)
+        if len(p) < 2:
+            return None
+        s = _arclen(p)
+        qs = np.arange(0.0, s[-1], step_m)
+        pts = np.stack([np.interp(qs, s, p[:, 0]), np.interp(qs, s, p[:, 1])], axis=1)
+        if len(pts) < 3:
+            return None  # path too short (stopped)
+        tan = np.gradient(pts, axis=0)
+        tan /= np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
+        nrm = np.stack([-tan[:, 1], tan[:, 0]], axis=1)  # left-hand side of the path
+        keep = (pts[:, 0] >= x_min) & (pts[:, 0] <= x_max)
+        pts, nrm = pts[keep], nrm[keep]
+        if len(pts) < 2:
+            return None
+        road, green = road_masks(hsv)
+        h, w = road.shape
+        pxs = [self.ego_to_px(pts + k * half_w * nrm) for k in (0.0, 1.0, -1.0)]
+
+        def cell(u: float, v: float) -> tuple[float, float] | None:
+            iu, iv = int(round(u)), int(round(v))
+            if not (1 <= iu < w - 1 and 1 <= iv < h - 1) or self.corner_mask[iv, iu] == 0 or self.border_dt[iv, iu] < 2.0:
+                return None  # left the minimap
+            return road[iv - 1:iv + 2, iu - 1:iu + 2].mean(), green[iv - 1:iv + 2, iu - 1:iu + 2].mean()
+
+        n_road = n = 0
+        run_start = None
+        checked = float(pts[0, 0])
+        for i, (xm, _) in enumerate(pts):
+            cells = [cell(*pp[i]) for pp in pxs]
+            if cells[0] is None:
+                break
+            n += 1
+            checked = float(xm)
+            n_road += cells[0][0] >= 0.2
+            if all(c is not None and c[1] >= 0.6 and c[0] < 0.2 for c in cells):
+                run_start = xm if run_start is None else run_start
+                if xm - run_start >= run_m - 1e-6:
+                    return float(run_start), checked, n_road / max(n, 1)
+            else:
+                run_start = None
+        return None, checked, n_road / max(n, 1)
+
+    def _connector(self, hsv: np.ndarray, route_mask: np.ndarray, fwd) -> np.ndarray | None:
+        """Path from the arrow along minimap roads to the route (route_mask), in ego meters (N, 2), starting at [0, 0]; None if unreachable.
+        Done at half resolution (BFS over about 10-20 thousand cells)."""
+        c = self.cfg
+        road, _ = road_masks(hsv)
+        f = 2
+        hh, ww = road.shape[0] // f, road.shape[1] // f
+        if hh < 4 or ww < 4:
+            return None
+        def down(m: np.ndarray, frac: float) -> np.ndarray:
+            a = cv2.resize(m[: hh * f, : ww * f].astype(np.float32), (ww, hh), interpolation=cv2.INTER_AREA)
+            return a > frac
+        # A cell counts as road only if more than half is road (no closing): grass medians are often just 2-3 px wide; filling holes or "any bit counts" would erase them and the connection would cut straight through
+        r = down(road, 0.5) & down(self.corner_mask > 0, 0.5)
+        tg = down(route_mask > 0, 0.25)
+        ax, ay = self.arrow_w[0] / f, self.arrow_w[1] / f
+        yy, xx = np.mgrid[0:hh, 0:ww]
+        dd = np.hypot(xx - ax, yy - ay)
+        rad = max(2.0, 0.5 * np.sqrt(self.arrow_disc_n / np.pi) + 1.5)  # outer edge of the arrow disc (covering the road beneath)
+        seeds = (dd <= rad + 1.5) & (r | (dd <= rad))
+        if tg[seeds].any():
+            return None  # route right next to the arrow: no connection needed
+        max_steps = int(c.connector_max_m / (self.mpp * f)) + 1
+        path = road_path(r, seeds, tg, max_steps)
+        if path is None or len(path) < 2:
+            return None
+        px = path * f + 0.5 * (f - 1)
+        px = _smooth(px, 3) if len(px) >= 5 else px
+        x0, y0 = self.roi_px[0], self.roi_px[1]
+        self.last_connector_px = np.stack([x0 + px[:, 0] / self.scale, y0 + px[:, 1] / self.scale], axis=1)  # for overlay / debugging
+        xy = self.px_to_ego(px, fwd)
+        return np.vstack([[0.0, 0.0], xy])
+
+    def _terrain_check(self, hsv: np.ndarray, target_px: tuple[float, float]) -> tuple[bool, bool]:
+        """(Arrow on road?, is more than 30% of the straight line from the arrow to target grass?). The arrow has a black outline ring; the sampling ring sits outside it;
+        hugging the roadside, half on grass (road ≥ 0.2), still counts as on road."""
+        road, green = road_masks(hsv)
+        ax, ay = self.arrow_w
+        h, w = road.shape
+        rad = 0.5 * np.sqrt(self.arrow_disc_n / np.pi)
+        yy, xx = np.mgrid[0:h, 0:w]
+        dd = np.hypot(xx - ax, yy - ay)
+        ring = (dd >= rad + 2.5) & (dd <= rad + 6.0)
+        on_road = bool(ring.sum() > 0 and road[ring].mean() >= 0.2)
+        tx, ty = target_px
+        n = max(2, int(np.hypot(tx - ax, ty - ay)))
+        ts = np.linspace(0.0, 1.0, n)
+        px = np.clip(np.round(ax + (tx - ax) * ts).astype(int), 0, w - 1)
+        py = np.clip(np.round(ay + (ty - ay) * ts).astype(int), 0, h - 1)
+        keep = np.hypot(px - ax, py - ay) > rad + 2.5  # exclude the arrow disc and black outline
+        g = green[py[keep], px[keep]] if keep.sum() >= 2 else np.zeros(0, bool)
+        run = best = 0
+        for v in g:  # longest continuous grass run: a thin median is a small part of the whole line, but it is one continuous stretch
+            run = run + 1 if v else 0
+            best = max(best, run)
+        crosses = bool(len(g) and (g.mean() >= 0.3 or best >= 3))
+        return on_road, crosses
 
     def process(self, bgr: np.ndarray) -> MinimapResult:
         t0 = time.perf_counter()
@@ -512,9 +705,10 @@ class MinimapRoute:
         res.arrow_px = (x0 + self.arrow_w[0] / self.scale, y0 + self.arrow_w[1] / self.scale)
         roi = bgr[y0:y1, x0:x1]
         if self.scale < 1.0:
-            # 縮小比例不大（1080p 約 0.77）：線性內插比 INTER_AREA 快很多，粗線不受影響
+            # Downscale factor is mild (about 0.77 at 1080p): linear interpolation is much faster than INTER_AREA and thick lines are unaffected
             roi = cv2.resize(roi, self.work_wh, interpolation=cv2.INTER_LINEAR if self.scale > 0.5 else cv2.INTER_AREA)
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        self.last_hsv = hsv  # path_terrain() reuses it (no second color-space conversion)
 
         def done(reason: str) -> MinimapResult:
             res.reason = reason
@@ -543,7 +737,7 @@ class MinimapRoute:
         cand = [i for i in range(1, n_lab) if stats[i, cv2.CC_STAT_AREA] >= min_area]
         if not cand:
             return done("no_route_pixels")
-        # 每個元件離箭頭的最近距離
+        # Each component's closest distance to the arrow
         ys, xs = np.nonzero(labels)
         lab = labels[ys, xs]
         dist = np.hypot(xs - self.arrow_w[0], ys - self.arrow_w[1])
@@ -553,13 +747,19 @@ class MinimapRoute:
         start_gap_m = float(dmin[best]) * self.mpp
         res.start_gap_m = start_gap_m
         if start_gap_m > c.max_start_gap_m:
-            # 最近的路線點（例如停在停車場、路線在旁邊的馬路上）→ 回報方向，讓上層朝它開過去
+            # Nearest route point (e.g. parked in a lot with the route on the street beside it) -> report its direction so the upper layer drives toward it
             k = int(np.argmin(np.where(lab == best, dist, np.inf)))
             q = self.px_to_ego(np.array([[float(xs[k]), float(ys[k])]]), fwd)[0]
             res.approach_xy = (float(q[0]), float(q[1]))
+            on_road, crosses = self._terrain_check(hsv, (float(xs[k]), float(ys[k])))
+            if crosses:
+                # A straight line there would cross grass: follow roads if a connection exists; if on road and no connection -> don't drive straight there (keep driving on our own road; GTA will reroute)
+                res.connector_xy = self._connector(hsv, labels == best, fwd)
+                if res.connector_xy is None and on_road:
+                    res.approach_xy = None
             return done(f"route_far_from_arrow({start_gap_m:.0f}m)")
-        # 由近到遠試最多 3 個元件：離箭頭最近的那塊可能只是被高架橋截斷的一小段（不像線），
-        # 真正的路線在幾公尺外（2026-11-21 第四十八輪：州際公路兩個車道的橋面把線蓋斷兩次）
+        # Try up to 3 components from near to far: the one closest to the arrow may be just a small piece cut off by an overpass (not line-like),
+        # with the real route a few meters away (2026-11-21 run 48: interstate bridge decks over two lanes cut the line twice)
         fail = None
         got = None
         for best in sorted(cand, key=lambda i: dmin[i])[:3]:
@@ -576,8 +776,8 @@ class MinimapRoute:
             return done(fail or "trace_failed")
         route_mask, trace_mask, area, path_px, width_ratio = got
         res.mask = route_mask
-        # 粗線的兩端（線頭、ROI 邊緣截斷處）細線化後會分叉成短枝 → 兩端各去掉約半個線寬；
-        # 末端貼著小地圖外框時（路線出框）再往回裁到離外框 0.9 個線寬以上
+        # Thinning splits the ends of a thick line (line tips, ROI-edge cuts) into short branches -> trim about half a line width at both ends;
+        # when the end touches the minimap border (route leaves the frame), trim back further to at least 0.9 line widths from the border
         trim = int(round(0.5 * self.width_px))
         if len(path_px) > 4 * trim + 2:
             path_px = path_px[trim : len(path_px) - trim]
@@ -589,41 +789,65 @@ class MinimapRoute:
         while k > 2 and bd[k - 1] < 0.9 * self.width_px:
             k -= 1
         path_px = path_px[:k]
-        # 次像素中心線：沿法線取遮罩剖面的質心
+        # Sub-pixel center line: centroid of the mask cross-section along the normal
         path_px = _refine_centerline(path_px, trace_mask, 0.8 * self.width_px)
         path_px = _smooth(path_px, 5)
 
-        # 像素 → 自車座標（公尺）：前 = 箭頭方向，左 = 箭頭方向逆時針轉 90°（螢幕上看）
+        # Pixels -> ego coordinates (meters): forward = arrow direction, left = arrow direction rotated 90° counterclockwise (as seen on screen)
         xy = self.px_to_ego(path_px, fwd)
-        xy = np.vstack([[0.0, 0.0], xy])  # 路線從自車出發（被箭頭蓋住、被裁掉的一小段以直線補上）
-        path_px = np.vstack([[self.arrow_w[0], self.arrow_w[1]], path_px])
+        conn = None
+        on_road = crosses = False
+        # If the arrow lies on the route's backward extension (angle < 30°) -> the gap is the navigation line's tail fading near the arrow (faded cyan blended with the road beneath,
+        # yellow-green by day, dark teal at night, looks like grass): fill with a straight line as before. Only check when the arrow is "beside" the route (another parallel road)
+        m = min(len(path_px) - 1, max(1, int(round(2.0 / self.mpp))))
+        d0 = path_px[m] - path_px[0]
+        back = np.array(self.arrow_w) - path_px[0]
+        nd, nb = float(np.hypot(*d0)), float(np.hypot(*back))
+        aligned = nd > 0 and nb > 0 and float(np.dot(-d0, back)) / (nd * nb) > math.cos(math.radians(30.0))
+        if res.start_gap_m is not None and res.start_gap_m > c.connector_min_m and not aligned:
+            # Change only when "a straight fill would cross grass": the normal case (route drawn in the road center, ego car in the next lane) still gets a straight fill, behavior unchanged
+            on_road, crosses = self._terrain_check(hsv, (float(path_px[0, 0]), float(path_px[0, 1])))
+            if crosses:
+                conn = self._connector(hsv, route_mask, fwd)
+        if conn is not None:
+            # Connect along roads to the route: drop the route part before the junction point (behind it), so the path doesn't fold back
+            jx, jy = conn[-1]
+            k0 = int(np.argmin(np.hypot(xy[:, 0] - jx, xy[:, 1] - jy)))
+            xy = np.vstack([conn, xy[k0 + 1 :]])
+            res.connector_xy = conn
+        elif crosses and on_road:
+            # On road, with the route starting only across grass (across a median, a parallel road) and no road connection: don't produce a path through grass
+            return done(f"route_across_terrain({res.start_gap_m:.0f}m)")
+        else:
+            xy = np.vstack([[0.0, 0.0], xy])  # the route starts from the ego car (the small piece hidden by the arrow and trimmed off is filled with a straight line)
+        path_px = np.vstack([[self.arrow_w[0], self.arrow_w[1]], path_px])  # for overlay
         route = _resample(xy, c.resample_m)
         s = _arclen(route)
         L = float(s[-1])
         if L < c.min_route_len_m:
-            # 只看得到一小段（例如路線從車後開始、繞一圈才上大路）：回報這段的終點方向，讓上層朝它轉過去
+            # Only a short piece is visible (e.g. the route starts behind the car and loops around before the main road): report the direction of its end so the upper layer turns toward it
             if L > 1.0:
                 res.approach_xy = (float(route[-1, 0]), float(route[-1, 1]))
             return done(f"route_too_short({L:.0f}m)")
         res.route_xy = route
         res.route_len_m = L
-        # 疊圖用的影格像素座標
+        # Frame pixel coordinates for overlay
         rp = _resample(path_px, max(1.0, c.resample_m / self.mpp))
         res.route_px = np.stack([x0 + rp[:, 0] / self.scale, y0 + rp[:, 1] / self.scale], axis=1)
 
-        # 前瞻方位角
+        # Look-ahead bearings
         pn = _point_at(route, s, c.near_m)
         res.heading_err_rad = float(math.atan2(pn[1], pn[0]))
         if L >= 0.5 * c.far_m:
             pf = _point_at(route, s, c.far_m)
             res.heading_err_far_rad = float(math.atan2(pf[1], pf[0]))
-        # 近處切線與曲率
+        # Near tangent and curvature
         wnd = max(c.tangent_window_m, 2.0 * self.mpp)
         sa, sb = max(0.0, c.near_m - wnd), min(L, c.near_m + wnd)
         a, b = _point_at(route, s, sa), _point_at(route, s, sb)
         res.route_dir_rad = float(math.atan2(b[1] - a[1], b[0] - a[0]))
-        # 曲率與轉彎只看實際追到的路線：自車到路線起點的補線（路線畫在車道中心、自車在旁邊車道時會有一段斜線）不算
-        # 箭頭補洞範圍內的路線形狀是補出來的，也不算
+        # Curvature and turns use only the actually traced route: the fill line from the ego car to the route start (a diagonal when the route is drawn in the lane center and the ego car is in the next lane) doesn't count
+        # Route shape inside the arrow fill area is synthesized and doesn't count either
         s_skip = max(float(np.hypot(xy[1, 0], xy[1, 1])), (self.arrow_fill_px + 0.5 * self.width_px) * self.mpp)
         i_first = int(np.searchsorted(s, s_skip + 0.5 * c.resample_m))
         if len(route) - i_first >= 4:
@@ -634,11 +858,11 @@ class MinimapRoute:
         return res
 
     def _trace_component(self, labels: np.ndarray, best: int, cand: list[int], fwd) -> str | tuple:
-        """從元件 best 出發（併入鄰近元件、補缺口）追出路線中心線；失敗 → 原因字串，
-        成功 →（路線遮罩, 追蹤遮罩, 面積, 中心線像素, 線寬比）。"""
+        """Trace the route center line starting from component best (merging nearby components, filling gaps); failure -> reason string,
+        success -> (route mask, trace mask, area, center-line pixels, line width ratio)."""
         c = self.cfg
         sel = labels == best
-        # 被圖示截斷的鄰近元件一起併入（最多兩輪）
+        # Merge nearby components cut off by icons (at most two passes)
         cand_set = set(cand) - {best}
         for _ in range(2):
             if not cand_set:
@@ -651,14 +875,14 @@ class MinimapRoute:
             cand_set -= touch
         route_mask = sel.astype(np.uint8) * 255
         if len(set(np.unique(labels[sel]).tolist())) > 1 and self.k_merge is not None:
-            # 併入了好幾段：段與段之間的缺口補起來（高架橋、天橋畫在導航線上面，把線蓋斷成幾段；
-            # 不補的話骨架只追得到離箭頭最近的那一小段 → 判成「不像線」。2026-11-21 第四十七輪：
-            # 卡車在州際公路橋下，路線清清楚楚卻 60 s 讀不到）
+            # Several pieces merged: fill the gaps between them (overpasses and footbridges drawn over the navigation line cut it into pieces;
+            # without filling, the skeleton only traces the small piece nearest the arrow -> judged "not line-like". 2026-11-21 run 47:
+            # truck under an interstate bridge, route plainly visible but unreadable for 60 s)
             route_mask = cv2.morphologyEx(route_mask, cv2.MORPH_CLOSE, self.k_merge)
-        # 路線上的小圖示會在線帶中間挖洞（骨架會從旁邊的細縫繞過去）→ 把被路線包圍的小洞補起來
+        # Small icons on the route punch holes in the line band (the skeleton would detour through a thin gap beside them) -> fill small holes enclosed by the route
         route_mask = self._fill_holes(route_mask, max_area=4.0 * self.width_px * self.width_px)
 
-        # 箭頭畫在路線上面，兩側殘留的細條會讓骨架分叉 → 把箭頭附近的路線像素取凸包填滿（補上箭頭的缺口）
+        # The arrow is drawn over the route and thin leftovers on both sides make the skeleton branch -> fill route pixels near the arrow with their convex hull (plugs the arrow gap)
         trace_mask = route_mask
         if self.arrow_fill_px >= 1:
             ax, ay = self.arrow_w
@@ -674,10 +898,10 @@ class MinimapRoute:
                     cv2.fillConvexPoly(trace_mask, hull, 255)
         area = float(np.count_nonzero(trace_mask))
 
-        # 骨架與路線追蹤
+        # Skeleton and route tracing
         hint = self.arrow_w
         if c.method == "thin" and self.has_thinning:
-            # 只在路線的外接矩形內細線化（省時間；細線化的成本與面積成正比）
+            # Thin only within the route's bounding rectangle (saves time; thinning cost is proportional to area)
             bx, by, bw, bh = cv2.boundingRect(trace_mask)
             x0b, y0b = max(0, bx - 1), max(0, by - 1)
             x1b, y1b = min(trace_mask.shape[1], bx + bw + 1), min(trace_mask.shape[0], by + bh + 1)
@@ -699,8 +923,8 @@ class MinimapRoute:
         return route_mask, trace_mask, area, path_px, width_ratio
 
     def _turns(self, res: MinimapResult, route: np.ndarray, s: np.ndarray, wnd: float) -> None:
-        """沿路線的切線方向；曲率用固定弧長窗內的方向變化（比逐點微分穩定，720p 每像素 1.5 m 時尤其重要）。
-        偏離起始方向超過門檻、持續、且等效半徑夠小 → 前方轉彎（路口式）。"""
+        """Tangent direction along the route; curvature from the direction change within a fixed arc-length window (more stable than per-point derivatives, especially at 1.5 m per pixel at 720p).
+        Deviation from the start direction above the threshold, sustained, with a small enough equivalent radius -> turn ahead (junction-style)."""
         c = self.cfg
         n = len(route)
         k = max(1, int(round(0.5 * wnd / c.resample_m)))
@@ -727,16 +951,16 @@ class MinimapRoute:
             return
         i_hit = int(hit[0])
         sign = 1.0 if dth[i_hit] > 0 else -1.0
-        # 轉彎總角度：命中點之後 35 m 內同方向的最大偏轉
+        # Total turn angle: max deflection in the same direction within 35 m after the hit point
         after = (s >= s[i_hit]) & (s <= s[i_hit] + 35.0)
         total = float(np.max(sign * dth[after])) * sign
-        # 持續性：命中點之後 turn_persist_m 處的方向仍要偏在同一側（排除繞過圖示的局部抖動）
+        # Persistence: the direction turn_persist_m after the hit must still be off to the same side (rules out local jitter around icons)
         s_chk = min(float(s[i_hit]) + c.turn_persist_m, float(s[-1]))
         if s_chk - float(s[i_hit]) >= 0.5 * c.turn_persist_m:
             d_chk = float(np.interp(s_chk, s, dth))
             if sign * d_chk < 0.6 * thr:
                 return
-        # 轉彎位置：偏轉達到總角度一半之處；等效半徑：偏轉 10% → 90% 之間的弧長 / 0.8·總角度
+        # Turn position: where the deflection reaches half the total angle; equivalent radius: arc length between 10% -> 90% deflection / 0.8·total angle
         sd = sign * dth
         a_tot = abs(total)
         j = i_hit
@@ -769,7 +993,7 @@ class MinimapRoute:
         conf = c_len * c_gap * (0.4 + 0.6 * c_w) * (0.6 + 0.4 * c_clutter) * (0.7 + 0.3 * c_tmp)
         return float(min(1.0, max(0.0, conf)))
 
-    # ------------------------------------------------------------ 疊圖
+    # ------------------------------------------------------------ overlay
     def draw(self, img: np.ndarray, res: MinimapResult) -> np.ndarray:
         x0, y0, x1, y1 = res.roi_px
         if x1 <= x0:
@@ -815,7 +1039,7 @@ class MinimapRoute:
         return int(round(p[0])), int(round(p[1]))
 
 
-# ====================================================================== 合成畫面（測試與調校工具的示範用）
+# ====================================================================== synthetic pictures (demos for tests and tuning tools)
 def render_demo_frame(
     route_xy: np.ndarray | None,
     width: int = 1280,
@@ -828,10 +1052,10 @@ def render_demo_frame(
     draw_arrow: bool = True,
     seed: int = 0,
 ) -> np.ndarray:
-    """畫一張模擬器風格的畫面：背景雜訊＋左下圓角小地圖（深色底、灰色道路）＋粉紅路線＋白色箭頭。
+    """Draw a simulator-style picture: background noise + rounded minimap at bottom left (dark background, gray roads) + pink route + white arrow.
 
-    route_xy：自車座標（公尺）的路線折線；heading_map_rad：北朝上小地圖中車頭的方位（逆時針為正）。
-    heading_up 的設定時 heading_map_rad 應為 0。
+    route_xy: route polyline in ego coordinates (meters); heading_map_rad: car heading on a north-up minimap (counterclockwise positive).
+    With heading_up set, heading_map_rad should be 0.
     """
     cfg = cfg or MinimapConfig()
     rng = np.random.default_rng(seed)
@@ -845,7 +1069,7 @@ def render_demo_frame(
     y1 = int(round(cfg.roi[3] * height))
     rw, rh = x1 - x0, y1 - y0
     layer = np.full((rh, rw, 3), (58, 52, 46), np.uint8)
-    # 灰色道路格網（隨地圖方位旋轉）
+    # Gray road grid (rotated with the map orientation)
     mpp = cfg.m_per_px * cfg.ref_height / height
     ax, ay = cfg.arrow_xy[0] * rw, cfg.arrow_xy[1] * rh
     f = np.array([-math.sin(heading_map_rad), -math.cos(heading_map_rad)])
@@ -870,7 +1094,7 @@ def render_demo_frame(
         br = np.array([ax, ay]) - f * s * 0.7 - left * s * 0.75
         tri = np.round(np.array([tip, bl, br]) * 16).astype(np.int32).reshape(-1, 1, 2)
         cv2.fillPoly(layer, [tri], (245, 245, 245), cv2.LINE_AA, shift=4)
-    # 圓角合成
+    # Rounded-corner compositing
     m = np.zeros((rh, rw), np.uint8)
     rr = int(round(cfg.corner_radius_frac * min(rw, rh)))
     cv2.rectangle(m, (rr, 0), (rw - 1 - rr, rh - 1), 255, -1)
@@ -883,7 +1107,7 @@ def render_demo_frame(
 
 
 def demo_route(kind: str = "right_turn") -> np.ndarray:
-    """示範路線（自車座標，公尺）：straight / left_curve / right_turn / left_turn。"""
+    """Demo routes (ego coordinates, meters): straight / left_curve / right_turn / left_turn."""
     if kind == "straight":
         x = np.linspace(0.0, 200.0, 101)
         return np.stack([x, np.zeros_like(x)], axis=1)

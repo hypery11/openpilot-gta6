@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""openpilot 啟動前的冒煙測試（在 openpilot 的 venv 裡跑；launch_op.sh 呼叫）。
+"""Smoke test before openpilot starts (runs in openpilot's venv; called by launch_op.sh).
 
-我們的 patch（0002、0007、0008…）改的是 plannerd／radard 的執行期程式碼：拼錯欄位名稱只有真的跑 update() 才會炸，
-而 openpilot 的 manager 不會重啟當掉的程序 → 只看得到「processNotRunning」（2026-11-20：leadOne.status 不存在，
-plannerd 一啟動就掛）。這裡用真的 cereal 訊息把被改過的路徑都跑一次，失敗就不啟動。
+Our patches (0002, 0007, 0008...) change plannerd / radard runtime code: a misspelled field name only blows up when
+update() actually runs, and openpilot's manager does not restart crashed processes → all you see is "processNotRunning"
+(2026-11-20: leadOne.status did not exist, plannerd died right at startup). This runs
+every patched path once with real cereal messages and refuses to start on failure.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ def main() -> int:
           for s in ("carState", "controlsState", "radarState", "modelV2", "selfdriveState", "vehicleParameters")}
     for _ in range(3):
         planner.update(sm)
-    # radard 的前車否決（patch 0007）
+    # radard lead veto (patch 0007)
     from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x
 
     lead_veto_max_x()

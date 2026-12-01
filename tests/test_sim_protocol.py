@@ -1,7 +1,7 @@
-"""模擬器協定往返：共享記憶體 "opgta6_sim_test"、指令 47201、遙測 47202、真值 47203（不用預設值，避免干擾別人）。
+"""Simulator protocol round trip: shared memory "opgta6_sim_test", commands 47201, telemetry 47202, ground truth 47203 (not the defaults, so others are not disturbed).
 
-在同一個行程內用執行緒跑即時模擬器，從外面只透過協定（FrameRingReader、CommandSender、
-TelemetryReceiver、UDP 真值）互動；人類手把用 ScriptedHuman 注入。
+Runs the real-time simulator on a thread in the same process and talks to it only through the protocol (FrameRingReader, CommandSender,
+TelemetryReceiver, UDP ground truth); the human gamepad is injected with ScriptedHuman.
 """
 
 import json
@@ -22,7 +22,7 @@ from opgta6.sim.minimap import minimap_geometry
 from opgta6.sim.runner import RealtimeSim
 from opgta6.sim.testing import exclusive_resource
 
-# 即時模擬器上量影格率、延遲、遙測頻率：需要真的 Mac（CI 的共用虛擬機上跳過，見 tests/conftest.py）
+# measures frame rate, latency and telemetry rate on the real-time simulator: needs a real Mac (skipped on shared CI VMs, see tests/conftest.py)
 pytestmark = pytest.mark.realtime
 
 SHM = "opgta6_sim_test"
@@ -66,7 +66,7 @@ class GtSink:
 
 @pytest.fixture(scope="module")
 def env():
-    # 同一台機器上可能有別人也在跑整套測試：用檔案鎖排隊（共用 opgta6_sim_test 與 47201–47203）
+    # someone else may be running the full suite on the same machine: queue on a file lock (opgta6_sim_test and 47201-47203 are shared)
     with exclusive_resource("opgta6_sim_test"):
         yield from _env()
 
@@ -79,9 +79,9 @@ def _env():
     sim = RealtimeSim(cfg, human=human)
     th = threading.Thread(target=sim.run, name="sim", daemon=True)
     th.start()
-    # 先等遙測（bridge 執行緒啟動前共享記憶體已建好並寫完標頭）再開 reader：
-    # FrameRingReader.open() 只對 FileNotFoundError 重試，若剛好在 writer 的 shm_open 與 ftruncate
-    # 之間打開會得到 OSError(EINVAL)（大小 0 無法 mmap），所以這裡自己重試。
+    # wait for telemetry first (shared memory is created and its header written before the bridge thread starts), then open the reader:
+    # FrameRingReader.open() only retries on FileNotFoundError; opening right between the writer's shm_open and ftruncate
+    # gives OSError(EINVAL) (size 0 cannot be mmapped), so retry here.
     deadline = time.monotonic() + 15
     while (tel.latest()[0] is None or gt.latest() is None) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -92,7 +92,7 @@ def _env():
                 break
         except (OSError, RuntimeError):
             pass
-        assert time.monotonic() < deadline, "模擬器沒有建立共享記憶體"
+        assert time.monotonic() < deadline, "simulator did not create shared memory"
         time.sleep(0.05)
     tx = CommandSender(port=CMD_PORT)
     yield sim, human, reader, tx, tel, gt
@@ -134,21 +134,21 @@ def test_frames_on_shm(env):
         frames.append(f)
         lat.append((now - f.t_capture_ns) / 1e6)
     fps = len(frames) / 1.5
-    print(f"發佈 {fps:.1f} fps，讀取延遲中位數 {np.median(lat):.2f} ms")
+    print(f"published {fps:.1f} fps, median read latency {np.median(lat):.2f} ms")
     assert 50 <= fps <= 66
     f = frames[-1]
     assert (f.width, f.height, f.fmt) == (1280, 720, P.FMT_NV12)
     assert f.data.shape == (1080, 1280)
-    assert np.median(lat) < 10.0  # t_capture_ns = 發佈時間
-    # 30 fps 遊戲 → 60 Hz 串流：每張遊戲影格約發佈兩次；t_capture − t_source ≈ 管線延遲 60 ms（+ 0..16.7）
+    assert np.median(lat) < 10.0  # t_capture_ns = publish time
+    # 30 fps game -> 60 Hz stream: each game frame is published about twice; t_capture - t_source ≈ 60 ms pipeline latency (+ 0..16.7)
     uniq = {s for _, s in src}
-    print(f"不同遊戲影格 {len(uniq)} 張 / {len(src)} 次發佈")
+    print(f"{len(uniq)} distinct game frames / {len(src)} publishes")
     assert 1.6 <= len(src) / max(1, len(uniq)) <= 2.4
     pipe = [(c - s) / 1e6 for c, s in src]
-    print(f"t_capture − t_source：中位數 {np.median(pipe):.1f} ms，範圍 {min(pipe):.1f}–{max(pipe):.1f} ms")
+    print(f"t_capture - t_source: median {np.median(pipe):.1f} ms, range {min(pipe):.1f}-{max(pipe):.1f} ms")
     assert 58.0 <= np.median(pipe) <= 85.0
     assert min(pipe) >= 59.0
-    # 小地圖的粉紅路線在 NV12 往返後仍可辨識
+    # the pink minimap route is still recognizable after the NV12 round trip
     g = minimap_geometry(1280, 720)
     roi = f.bgr()[g.y0 : g.y1, g.x0 : g.x1].astype(int)
     pink = (abs(roi[..., 2] - 255) < 40) & (abs(roi[..., 1] - 64) < 40) & (abs(roi[..., 0] - 200) < 40)
@@ -161,9 +161,9 @@ def test_telemetry_idle(env):
     time.sleep(1.0)
     rate = tel.count - c0
     t, _ = tel.latest()
-    print(f"遙測 {rate} Hz；flags={t.flags:#x}")
+    print(f"telemetry {rate} Hz; flags={t.flags:#x}")
     assert 80 <= rate <= 115
-    assert t.session and t.gamepad  # ScriptedHuman = 有手把
+    assert t.session and t.gamepad  # ScriptedHuman = gamepad present
     assert t.flags & P.TEL_WATCHDOG and not t.ap_output and not t.override
     assert t.output == P.Pad() and t.last_cmd_age_us == 0xFFFFFFFF
     assert (t.video_width, t.video_height) == (1280, 720)
@@ -183,25 +183,25 @@ def test_commands_move_car_then_watchdog_neutralizes(env):
     assert t.ap_output and not t.flags & P.TEL_WATCHDOG and t.output.r2 == 200
     assert t.last_cmd_seq == tx.seq or t.last_cmd_seq == tx.seq - 1
     assert t.last_cmd_age_us < 60_000
-    # 輸入延遲：遊戲實際收到 r2 的時間 − 第一筆指令送出時間 ≈ 100 ms
+    # input latency: time the game actually receives r2 - time the first command was sent ≈ 100 ms
     first = next(m for m in gt.since(t_send - 50_000_000) if m["pad"]["r2"] > 0)
     delay_ms = (first["t_ns"] - t_send) / 1e6
-    print(f"指令 → 遊戲收到：{delay_ms:.1f} ms")
-    assert 98.0 <= delay_ms <= 130.0  # 100 ms + 物理 tick 量化（≤ 8.3 ms）＋排程抖動
+    print(f"command -> game received: {delay_ms:.1f} ms")
+    assert 98.0 <= delay_ms <= 130.0  # 100 ms + physics tick quantization (<= 8.3 ms) + scheduling jitter
     g = gt.latest()
     assert g["v"] > v0 + 4.0, g["v"]
-    # 往右推搖桿 → 右轉（偏航率為負）
+    # push the stick right -> turn right (negative yaw rate)
     _send_for(tx, 1.2, P.Pad(lx=9000, r2=120))
     t, _ = tel.latest()
     assert t.output.lx == 9000 and t.ap_output
     g = gt.latest()
     assert g["yaw_rate"] < -0.02, g["yaw_rate"]
-    # 畫面有在動
+    # the picture is moving
     a = reader.wait(0.5)
     time.sleep(0.3)
     b = reader.wait(0.5)
     assert a is not None and b is not None and np.abs(a.gray().astype(int) - b.gray().astype(int)).mean() > 2.0
-    # 停止送指令 → 100 ms 後 watchdog 中立化
+    # stop sending commands -> watchdog neutralizes after 100 ms
     t_stop = time.monotonic_ns()
     time.sleep(0.25)
     t, _ = tel.latest()
@@ -211,7 +211,7 @@ def test_commands_move_car_then_watchdog_neutralizes(env):
     time.sleep(0.3)
     later = gt.since(t_stop + 300_000_000)
     assert later and all(m["pad"]["r2"] == 0 and m["pad"]["lx"] == 0 for m in later)
-    assert later[-1]["a_long"] < 0.0  # 放開油門 → 減速滑行
+    assert later[-1]["a_long"] < 0.0  # throttle released -> coasting deceleration
     assert later[-1]["bridge"]["watchdog"] and not later[-1]["bridge"]["ap"]
 
 
@@ -241,16 +241,16 @@ def test_human_override_with_hold(env):
         time.sleep(0.3)
         t, _ = tel.latest()
         assert t.ap_output and t.output.lx == -5000
-        human.set(P.Pad(lx=20000))  # 人類推搖桿 > 8192
+        human.set(P.Pad(lx=20000))  # human pushes the stick > 8192
         time.sleep(0.1)
         t, _ = tel.latest()
         assert t.override and not t.ap_output
         assert t.human.lx == 20000 and t.output.lx == 20000
-        human.set(P.Pad())  # 放開
+        human.set(P.Pad())  # release
         t_release = time.monotonic()
         time.sleep(0.3)
         t, _ = tel.latest()
-        assert t.override and not t.ap_output and t.output == P.Pad()  # 500 ms 保持中
+        assert t.override and not t.ap_output and t.output == P.Pad()  # within the 500 ms hold
         while time.monotonic() - t_release < 0.65:
             time.sleep(0.01)
         t, _ = tel.latest()

@@ -1,1 +1,1 @@
-"""神經網路模型（openpilot 駕駛模型等）。"""
+"""Neural network models (the openpilot driving model, etc.)."""

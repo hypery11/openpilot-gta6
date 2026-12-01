@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""openpilot 駕駛模型各後端的每步耗時（前處理 + 推論），並估計 13 吋 MacBook Pro M1 的數字。
+"""Per-step time (preprocess + inference) of each openpilot driving-model backend, plus an estimate for a 13" MacBook Pro M1.
 
-    uv run tools/bench_openpilot.py                       # ort-cpu、ort-cpu 4 執行緒、CoreML 各變體
+    uv run tools/bench_openpilot.py                       # ort-cpu, ort-cpu with 4 threads, each CoreML variant
     uv run tools/bench_openpilot.py --rounds 7 --steps 300 --json logs/bench_openpilot.json
     uv run --with "tinygrad @ git+https://github.com/tinygrad/tinygrad.git@ec91b74b5b6b0fc924b72d3f27689679ca2438b9" \\
-        tools/bench_openpilot.py --backends tinygrad      # tinygrad METAL（不動專案 venv）
+        tools/bench_openpilot.py --backends tinygrad      # tinygrad METAL (leaves the project venv alone)
 
-這台機器上同時有其他編譯在跑，所以每個設定跑多輪、回報「各輪中位數的中位數」，並附上 load average。
+Other builds run on this machine at the same time, so each setting runs several rounds and reports the "median of per-round medians", along with the load average.
 
-M1 估計（不是實測）：
-- CPU：限制 4 個執行緒（M1 只有 4 顆效能核）實測 × 1.67（M4 Pro / M1 單核效能比，Geekbench 6 單核約 3950 / 2370）。
-- GPU / ANE（CoreML、tinygrad METAL）：× 2–3.5（M1 8 核 GPU 2.6 TFLOPS vs M4 Pro 20 核約 8 TFLOPS；
-  ANE fp16 約 1.7–3.5 倍；batch 1 的小模型多半受固定開銷限制，實際倍數通常落在區間下緣）。
+M1 estimates (not measurements):
+- CPU: measured with 4 threads (the M1 has only 4 performance cores) × 1.67 (M4 Pro / M1 single-core ratio, Geekbench 6 single-core about 3950 / 2370).
+- GPU / ANE (CoreML, tinygrad METAL): × 2–3.5 (M1 8-core GPU 2.6 TFLOPS vs M4 Pro 20-core about 8 TFLOPS;
+  ANE fp16 about 1.7–3.5x; small batch-1 models are mostly bound by fixed overhead, so the real ratio usually sits near the low end).
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def machine_info() -> dict:
 
 
 def coreml_partition_report(model: Path, fmt: str, units: str) -> dict:
-    """另開行程用 ORT verbose log 抓 CoreML EP 的切割結果（C++ log 直接寫 stderr，只能這樣拿）。"""
+    """Capture the CoreML EP partitioning from ORT's verbose log in a separate process (the C++ log goes straight to stderr; this is the only way to get it)."""
     code = (
         "import onnxruntime as ort, sys\n"
         "so = ort.SessionOptions(); so.log_severity_level = 0\n"
@@ -77,18 +77,18 @@ def coreml_partition_report(model: Path, fmt: str, units: str) -> dict:
     if not caps:
         return {"error": (log.strip().splitlines() or ["?"])[-1][:200]}
     last = caps[-1]
-    # 最後一次 GetCapability 之前、上一次之後的節點判定
+    # node decisions after the previous GetCapability and before the last one
     start = caps[-2].end() if len(caps) > 1 else 0
     seg = log[start:last.start()]
     unsupported = re.findall(r"Operator type: \[(\w+)\] index: \[\d+\] name: \[([^\]]*)\] supported: \[0\]", seg)
     reasons = sorted(set(re.findall(r"\[(\w+)\] Input type: \[(\d+)\] is not", seg)))
     return {"partitions": int(last.group(1)), "nodes": int(last.group(2)), "coreml_nodes": int(last.group(3)),
             "cpu_nodes": [f"{op}:{name}" for op, name in unsupported],
-            "reasons": [f"{op} 輸入型別 {ONNX_DTYPES.get(int(t), t)}" for op, t in reasons]}
+            "reasons": [f"{op} input type {ONNX_DTYPES.get(int(t), t)}" for op, t in reasons]}
 
 
 def make_frames(args: argparse.Namespace, n: int) -> list:
-    """測試影格：有 --video 用真實畫面，否則隨機雜訊（推論耗時與內容無關）。"""
+    """Test frames: real footage with --video, otherwise random noise (inference time does not depend on content)."""
     if args.video:
         import cv2
 
@@ -151,7 +151,7 @@ def run_config(label: str, backend: str, opts: dict, args: argparse.Namespace, f
 
 
 def accuracy_vs_cpu(backend: str, opts: dict, args: argparse.Namespace, frames: list, n: int = 30) -> dict:
-    """同一串影格從 reset 開始，與 ort-cpu 比 action / plan（暖機後）。"""
+    """Same frame sequence from reset; compare action / plan against ort-cpu (after warm-up)."""
     cam = CameraModel.from_hfov(args.width, args.height, 70.0)
     a = OpenpilotDriver(args.model, cam, "ort-cpu")
     b = OpenpilotDriver(args.model, cam, backend, backend_options=opts)
@@ -171,7 +171,7 @@ def m1_estimate(row: dict, cpu4: dict | None) -> str:
     if row["label"].startswith("ort-cpu"):
         base = cpu4 if cpu4 is not None else row
         est = base["total_ms"] * CPU_M1_FACTOR
-        return f"~{est:.0f} ms（4 執行緒實測 {base['total_ms']:.1f} × {CPU_M1_FACTOR}）"
+        return f"~{est:.0f} ms (measured {base['total_ms']:.1f} with 4 threads × {CPU_M1_FACTOR})"
     lo, hi = (row["inf_ms"] * f for f in GPU_M1_FACTOR)
     cpu_part = row["pre_ms"] * CPU_M1_FACTOR
     return f"~{lo + cpu_part:.0f}–{hi + cpu_part:.0f} ms"
@@ -180,25 +180,25 @@ def m1_estimate(row: dict, cpu4: dict | None) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
-    ap.add_argument("--backends", default="ort-cpu,ort-coreml", help="逗號分隔：ort-cpu, ort-coreml, tinygrad")
-    ap.add_argument("--coreml-variants", default=",".join(COREML_VARIANTS), help="ModelFormat:MLComputeUnits，逗號分隔")
-    ap.add_argument("--steps", type=int, default=200, help="每輪步數")
+    ap.add_argument("--backends", default="ort-cpu,ort-coreml", help="comma-separated: ort-cpu, ort-coreml, tinygrad")
+    ap.add_argument("--coreml-variants", default=",".join(COREML_VARIANTS), help="ModelFormat:MLComputeUnits, comma-separated")
+    ap.add_argument("--steps", type=int, default=200, help="steps per round")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=20)
-    ap.add_argument("--pause", type=float, default=1.0, help="每輪之間休息秒數")
+    ap.add_argument("--pause", type=float, default=1.0, help="seconds to rest between rounds")
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
-    ap.add_argument("--fmt", default="bgr", choices=("bgr", "nv12"), help="來源影格格式（Remote Play 是 nv12）")
-    ap.add_argument("--video", type=Path, help="用影片的真實畫面")
-    ap.add_argument("--no-partition", action="store_true", help="不跑 CoreML 切割報告")
+    ap.add_argument("--fmt", default="bgr", choices=("bgr", "nv12"), help="source frame format (Remote Play is nv12)")
+    ap.add_argument("--video", type=Path, help="use real frames from a video")
+    ap.add_argument("--no-partition", action="store_true", help="skip the CoreML partition report")
     ap.add_argument("--no-accuracy", action="store_true")
-    ap.add_argument("--json", type=Path, help="結果另存 JSON")
+    ap.add_argument("--json", type=Path, help="also save results as JSON")
     args = ap.parse_args(argv)
 
     info = machine_info()
-    print(f"機器：{info['cpu']}，{info['p_cores']}P+{info['e_cores']}E CPU，{info['gpu_cores']} 核 GPU，{info['mem_gb']} GB；"
+    print(f"machine: {info['cpu']}, {info['p_cores']}P+{info['e_cores']}E CPU, {info['gpu_cores']}-core GPU, {info['mem_gb']} GB; "
           f"load avg {os.getloadavg()[0]:.1f}")
-    print(f"影格 {args.width}x{args.height} {args.fmt}；{args.rounds} 輪 × {args.steps} 步（暖機 {args.warmup}）\n")
+    print(f"frames {args.width}x{args.height} {args.fmt}; {args.rounds} rounds × {args.steps} steps (warm-up {args.warmup})\n")
     frames = make_frames(args, 64)
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     configs: list[tuple[str, str, dict]] = []
@@ -214,15 +214,15 @@ def main(argv: list[str] | None = None) -> int:
 
             configs.append(("tinygrad", "tinygrad", {}))
         except ImportError:
-            print("（略過 tinygrad：未安裝）\n" + README_TINYGRAD)
+            print("(skipping tinygrad: not installed)\n" + README_TINYGRAD)
 
     results = []
     for label, backend, opts in configs:
         print(f"== {label}", flush=True)
         try:
             row = run_config(label, backend, opts, args, frames)
-        except Exception as e:  # 某個後端失敗不影響其他
-            print(f"   失敗：{type(e).__name__}: {e}")
+        except Exception as e:  # one backend failing does not affect the others
+            print(f"   failed: {type(e).__name__}: {e}")
             results.append({"label": label, "error": f"{type(e).__name__}: {e}"})
             continue
         if backend != "ort-cpu" and not args.no_accuracy:
@@ -230,38 +230,38 @@ def main(argv: list[str] | None = None) -> int:
         if backend == "ort-coreml" and not args.no_partition:
             row["partition"] = coreml_partition_report(args.model, opts["coreml_format"], opts["coreml_units"])
         results.append(row)
-        print(f"   載入 {row['load_s']} s，第一步 {row['first_step_ms']} ms；每步中位數 {row['total_ms']} ms"
-              f"（前處理 {row['pre_ms']}、推論 {row['inf_ms']}；p10 {row['p10']} / p90 {row['p90']}；"
-              f"各輪 {row['round_medians']}；load {row['load_avg']}）", flush=True)
+        print(f"   load {row['load_s']} s, first step {row['first_step_ms']} ms; median per step {row['total_ms']} ms"
+              f" (preprocess {row['pre_ms']}, inference {row['inf_ms']}; p10 {row['p10']} / p90 {row['p90']}; "
+              f"rounds {row['round_medians']}; load {row['load_avg']})", flush=True)
         if "accuracy_vs_cpu" in row:
-            print(f"   與 ort-cpu 差異：{row['accuracy_vs_cpu']}")
+            print(f"   difference vs ort-cpu: {row['accuracy_vs_cpu']}")
         if "partition" in row:
             p = row["partition"]
             if "error" in p:
-                print(f"   切割報告失敗：{p['error']}")
+                print(f"   partition report failed: {p['error']}")
             else:
-                print(f"   CoreML 節點 {p['coreml_nodes']}/{p['nodes']}，{p['partitions']} 個分割；留在 CPU："
+                print(f"   CoreML nodes {p['coreml_nodes']}/{p['nodes']}, {p['partitions']} partitions; left on CPU: "
                       f"{', '.join(p['cpu_nodes'])}")
                 if p["reasons"]:
-                    print(f"   原因：{'; '.join(p['reasons'])}")
+                    print(f"   reasons: {'; '.join(p['reasons'])}")
 
     cpu4 = next((r for r in results if r.get("label") == "ort-cpu(4 threads)" and "error" not in r), None)
-    print("\n| 後端 | 每步中位數 (ms) | 前處理 | 推論 | p90 | 與 ort-cpu 最大差（側向加速度 m/s²） | M1 估計 |")
+    print("\n| Backend | Median per step (ms) | Preprocess | Inference | p90 | Max diff vs ort-cpu (lateral accel m/s²) | M1 estimate |")
     print("|---|---|---|---|---|---|---|")
     for r in results:
         if "error" in r:
-            print(f"| {r['label']} | 失敗：{r['error'][:60]} | | | | | |")
+            print(f"| {r['label']} | failed: {r['error'][:60]} | | | | | |")
             continue
         r["m1_estimate"] = m1_estimate(r, cpu4)
         acc = r.get("accuracy_vs_cpu", {}).get("max_d_lat_accel", "—")
-        flag = "（不準）" if isinstance(acc, float) and acc > 0.1 else ""
+        flag = " (inaccurate)" if isinstance(acc, float) and acc > 0.1 else ""
         print(f"| {r['label']} | {r['total_ms']} | {r['pre_ms']} | {r['inf_ms']} | {r['p90']} | {acc}{flag} "
               f"| {r['m1_estimate']} |")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps({"machine": info, "args": {k: str(v) for k, v in vars(args).items()},
                                          "results": results}, indent=2, ensure_ascii=False) + "\n")
-        print(f"\n已存 {args.json}")
+        print(f"\nsaved {args.json}")
     return 0
 
 

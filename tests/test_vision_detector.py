@@ -1,4 +1,4 @@
-"""前車追蹤／TTC／緊急煞車（合成框）與 YOLO Core ML 偵測器（沒有模型檔就跳過）。"""
+"""Lead-car tracking / TTC / emergency braking (synthetic boxes) and the YOLO Core ML detector (skipped without a model file)."""
 
 import time
 
@@ -22,7 +22,7 @@ EGO_TOP, EGO_U0, EGO_U1 = float(_EGO[:, 1].min()), float(_EGO[:, 0].min()), floa
 
 
 def obj_box(gap: float, y: float = 0.0, length: float = 4.5, width: float = 1.85, height: float = 1.5) -> np.ndarray:
-    """自車前保險桿前方 gap 公尺、橫向 y 的長方體 → 偵測框（被自車擋住的下緣會被截掉）。"""
+    """A box-shaped object gap meters ahead of the ego front bumper at lateral y -> detection box (the bottom edge hidden by the ego car is cut off)."""
     x0 = EGO_FRONT + gap
     pts = np.array([[x, yy, z] for x in (x0, x0 + length) for yy in (y - width / 2, y + width / 2) for z in (0.0, height)])
     uv, ok = CAM.project(pts)
@@ -38,7 +38,7 @@ def det(box, name="car", conf=0.8, cls_id=2):
 
 
 def test_ttc_from_box_growth_and_distance():
-    """前車以 5 m/s 接近：TTC = 間距 / 5，間距由地面投影（遠）或車寬（近、框底被自車擋住）估計。"""
+    """Lead car closing at 5 m/s: TTC = gap / 5; gap is estimated from ground projection (far) or car width (near, box bottom hidden by the ego car)."""
     trk = LeadTracker(cam=CAM)
     v_close, fps = 5.0, 30.0
     got = []
@@ -52,7 +52,7 @@ def test_ttc_from_box_growth_and_distance():
     for gap, gap_est, ttc in got[::10]:
         assert gap_est == pytest.approx(gap, rel=0.15), (gap, gap_est)
         assert ttc == pytest.approx(gap / v_close, rel=0.10), (gap, ttc)
-    # 近距離（框底被自車擋住、改用框寬）也要對
+    # must also be right at close range (box bottom hidden by the ego car, box width used instead)
     near = [g for g in got if g[0] < 12.5]
     assert near and all(abs(ttc - gap / v_close) / (gap / v_close) < 0.10 for gap, _, ttc in near)
 
@@ -62,7 +62,7 @@ def test_emergency_brake_on_low_ttc():
     fired_at = None
     for i in range(150):
         t = i / 30.0
-        gap = 25.0 - 10.0 * t  # 36 km/h 接近靜止的車
+        gap = 25.0 - 10.0 * t  # closing on a stopped car at 36 km/h
         if gap < 2.0:
             break
         r = trk.update([det(obj_box(gap))], t, (1280, 720))
@@ -106,7 +106,7 @@ def test_person_in_path_triggers_brake_and_hold():
     assert r.emergency_brake and "person" in r.reason
     t_clear = 3 / 30.0
     r = trk.update([], t_clear + 0.2, (1280, 720))
-    assert r.emergency_brake  # 保持
+    assert r.emergency_brake  # held
     r = trk.update([], t_clear + 0.8, (1280, 720))
     assert not r.emergency_brake
 
@@ -131,11 +131,11 @@ def test_iou_tracking_keeps_ids_and_tolerates_misses():
     trk = LeadTracker(cam=CAM)
     ids = set()
     for i in range(20):
-        dets = [det(obj_box(20.0 - 0.1 * i))] if i % 5 != 3 else []  # 偶爾漏偵測
+        dets = [det(obj_box(20.0 - 0.1 * i))] if i % 5 != 3 else []  # occasional missed detection
         r = trk.update(dets, i / 30.0, (1280, 720))
         ids |= {tr.id for tr in r.tracks}
     assert ids == {1}
-    # car ↔ truck 類別跳動仍算同一台
+    # car <-> truck class flicker still counts as the same vehicle
     r = trk.update([det(obj_box(18.0), name="truck", cls_id=7, conf=0.4)], 21 / 30.0, (1280, 720))
     assert [tr.id for tr in r.tracks] == [1]
 
@@ -147,9 +147,9 @@ def test_accepts_detector_result_without_frame_size():
     assert trk._geom_wh == (1920, 1080) and len(r.tracks) == 1
 
 
-# ---------------------------------------------------------------- Core ML 偵測器
+# ---------------------------------------------------------------- Core ML detector
 MODEL = find_model()
-needs_model = pytest.mark.skipif(MODEL is None, reason="models/yolo 沒有 Core ML 模型（先跑 tools/export_yolo_coreml.py）")
+needs_model = pytest.mark.skipif(MODEL is None, reason="no Core ML model in models/yolo (run tools/export_yolo_coreml.py first)")
 
 
 @needs_model
@@ -170,7 +170,7 @@ def test_detector_contract_and_speed():
         t0 = time.perf_counter()
         d.process(img)
         ts.append(time.perf_counter() - t0)
-    assert np.median(ts) < 0.030  # M4 Pro 量測約 1.6–2.0 ms
+    assert np.median(ts) < 0.030  # measured about 1.6-2.0 ms on M4 Pro
 
 
 @needs_model
@@ -190,16 +190,16 @@ def test_detector_missing_model_raises(tmp_path):
 
 
 def test_corridor_follows_curved_path():
-    """右彎道上的前車：直走廊看不到，給了路徑（或曲率）後要算在路徑內。"""
-    k = -1.0 / 60.0  # 右彎、半徑 60 m
+    """Lead car on a right-hand bend: not visible in a straight corridor; once a path (or curvature) is given it must count as in-path."""
+    k = -1.0 / 60.0  # right bend, radius 60 m
     gap = 22.0
     x_rear = EGO_FRONT + gap
-    y_lead = 0.5 * k * (x_rear + 2.0) ** 2  # 前車中心沿彎道
+    y_lead = 0.5 * k * (x_rear + 2.0) ** 2  # lead car center follows the bend
     box = obj_box(gap, y=y_lead)
     trk = LeadTracker(cam=CAM)
     for i in range(4):
         r = trk.update([det(box)], i / 30.0, (1280, 720))
-    assert r.lead is None  # 直走廊：不在路徑上
+    assert r.lead is None  # straight corridor: not in the path
     xs = np.linspace(0.0, 90.0, 40)
     path = np.stack([xs, 0.5 * k * xs * xs], axis=1)
     trk2 = LeadTracker(cam=CAM)
@@ -213,24 +213,24 @@ def test_corridor_follows_curved_path():
 
 
 def test_side_by_side_negative_gap_is_not_lead_and_no_aeb():
-    """車尾在我方車頭後面（gap < 0）＝在旁邊並行：不能當前車，也不能觸發緊急煞車。"""
+    """Car's rear is behind our front (gap < 0) = driving alongside: must not become the lead car or trigger emergency braking."""
     import numpy as np
 
     from opgta6.vision.camera_model import EgoCarBox
     from opgta6.vision.detector import Detection, LeadTracker, LeadTrackerConfig
 
     W, H = 1280, 720
-    # 一個很大、底部貼近畫面下緣的車框（投影到自車附近 → gap 為負），沒有自車框排除
+    # a large car box with its bottom near the lower frame edge (projects near the ego car -> negative gap), no ego-box exclusion
     box = np.array([0.30 * W, 0.40 * H, 0.70 * W, 0.97 * H], np.float32)
-    for side_gap in (-0.3, -1e9):  # 第二組關掉新規則，確認這個框真的會造成 gap < 0
+    for side_gap in (-0.3, -1e9):  # second pass disables the new rule to confirm this box really produces gap < 0
         trk = LeadTracker(LeadTrackerConfig(min_hits=1, side_gap_m=side_gap), car=EgoCarBox(enabled=False))
         res = None
         for i in range(5):
             res = trk.update([Detection(2, "car", 0.9, box.copy())], t_s=i * 0.05, frame_wh=(W, H))
         gaps = [t.gap_m for t in res.tracks if t.gap_m is not None]
         if side_gap == -1e9:
-            assert gaps and min(gaps) < -0.3, f"測試框應該投影成負距離，得到 {gaps}"
-            assert res.emergency_brake  # 舊規則：會誤觸發
+            assert gaps and min(gaps) < -0.3, f"test box should project to a negative gap, got {gaps}"
+            assert res.emergency_brake  # old rule: false trigger
         else:
             assert res.lead is None
             assert not res.emergency_brake

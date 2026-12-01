@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""N16 導航模型離線重播：錄好的路口片段 → 虛擬相機 → openpilot 的 warp → nav 模型，比較不同 `navigation` 輸入的路徑。
+"""Offline replay of the N16 navigation model: recorded intersection clips → virtual camera → openpilot's warp → nav model, comparing paths for different `navigation` inputs.
 
-不連 openpilot（不開 msgq／VisionIPC、不送控制）：直接載入 modeld 用的兩個 pkl，照 modeld 的 ModelState
-（釘住版 4973478a ＋ 補丁 0006 的導航輸入）打包輸入、遞迴狀態、切輸出。每個條件都從零狀態、同一串畫面開始，
-只有 `navigation` 不同 → 輸出的差別就是導航輸入造成的。
+Not connected to openpilot (no msgq/VisionIPC, no control output): loads the two pkl files modeld uses directly and follows modeld's ModelState
+(pinned 4973478a + the navigation inputs from patch 0006) to pack inputs, carry recurrent state and slice outputs. Every condition starts from zero state on the same frames,
+and only `navigation` differs → any difference in output comes from the navigation input.
 
-  條件：none（全 0）、right:20／left:20（「右轉／左轉 20 m」，整段固定）、keep-right:300、gps（錄影當時讀到的指示）、
-       map-right:20（手畫的 nav_map：前方 20 m 十字路口、路線右轉）、desire-right（方向燈 → turnRight 意圖），可用 + 組合
-  路徑：plan 的 y（openpilot 座標右正）在 1／2／3 s；action[0] = 想要的側向加速度，曲率 = action[0] / max(2.5, v)²（右正）
+  Conditions: none (all 0), right:20 / left:20 ("turn right/left in 20 m", fixed for the whole clip), keep-right:300, gps (the instruction read during recording),
+       map-right:20 (hand-drawn nav_map: intersection 20 m ahead, route turns right), desire-right (turn signal → turnRight desire); combine with +
+  Path: plan y (openpilot coordinates, right positive) at 1/2/3 s; action[0] = desired lateral acceleration, curvature = action[0] / max(2.5, v)² (right positive)
 
-畫面：logs/opbridge_xxx/frames.mp4（追尾鏡頭，run.sh --record）＋ frames.jsonl；俯角、自車框、校正、車速取自 run.jsonl。
-會用 GPU（每張約 35–45 ms）：openpilot 接合中（最新的 run.jsonl active = true）就暫停等待，--no-guard 可略過。
+Frames: logs/opbridge_xxx/frames.mp4 (chase camera, run.sh --record) + frames.jsonl; pitch, ego box, calibration and speed come from run.jsonl.
+Uses the GPU (about 35–45 ms per frame): pauses while openpilot is engaged (latest run.jsonl has active = true); --no-guard skips this.
 
   uv run python tools/nav_model_replay.py logs/opbridge_20261120_104006 --start 90 --frames 120
   uv run python tools/nav_model_replay.py logs/opbridge_20261120_104006 --cond none right:20 gps --bench 20 \\
@@ -46,7 +46,7 @@ DESIRE_LEN = 8
 DT_MDL = 0.05
 
 
-# ---------------------------------------------------------------- openpilot 幾何（common/transformations，純 numpy 複製）
+# ---------------------------------------------------------------- openpilot geometry (common/transformations, pure numpy copy)
 def _rot_from_euler(rpy) -> np.ndarray:
     r, p, y = rpy
     rx = np.array([[1, 0, 0], [0, math.cos(r), -math.sin(r)], [0, math.sin(r), math.cos(r)]])
@@ -61,12 +61,12 @@ _SBIG_K = np.array([[455.0, 0.0, 256.0], [0.0, 455.0, 0.5 * (256 + 47.6)], [0.0,
 
 
 def get_warp_matrix(rpy_calib, intrinsics: np.ndarray, bigmodel_frame: bool) -> np.ndarray:
-    """= openpilot.common.transformations.model.get_warp_matrix（相機像素 ← 模型輸入像素）。"""
+    """= openpilot.common.transformations.model.get_warp_matrix (camera pixels ← model input pixels)."""
     calib_from_model = np.linalg.inv((_SBIG_K if bigmodel_frame else _MED_K) @ _VIEW_FROM_DEVICE)
     return intrinsics @ _VIEW_FROM_DEVICE @ _rot_from_euler(rpy_calib) @ calib_from_model
 
 
-# ---------------------------------------------------------------- modeld 的 ModelState（Mac：METAL、非 chestnut）
+# ---------------------------------------------------------------- modeld's ModelState (Mac: METAL, not chestnut)
 class _OnlySlices(pickle.Unpickler):
     def find_class(self, module, name):
         if (module, name) == ("builtins", "slice"):
@@ -75,7 +75,7 @@ class _OnlySlices(pickle.Unpickler):
 
 
 class NavModelState:
-    """modeld.ModelState 的離線複製：pack_inputs、狀態佇列（輸出直接寫回輸入緩衝）、run（含補丁 0006 的導航輸入）。"""
+    """Offline copy of modeld.ModelState: pack_inputs, state queues (outputs written straight back to the input buffers), run (with patch 0006's navigation inputs)."""
 
     def __init__(self, pkl: Path, warp_pkl: Path, cam_w: int = 1928, cam_h: int = 1208):
         from tinygrad import Context, Tensor
@@ -84,8 +84,8 @@ class NavModelState:
         from examples.openpilot.helpers import load_pickle
         from opbridge.frames import nv12_info
 
-        # 這兩個 pkl 是本機編出來的 tinygrad JIT（modeld 自己也是這樣 unpickle）；只能給自己編的檔案
-        with Context(DEV="METAL"):  # = modeld helpers.load_oob（Darwin）
+        # these two pkl files are tinygrad JITs compiled on this machine (modeld unpickles them the same way); only use files you built yourself
+        with Context(DEV="METAL"):  # = modeld helpers.load_oob (Darwin)
             jits = load_pickle(str(pkl), out_of_band=True)
         self.jits = jits
         self.model_device = jits["input_specs"]["new_img"][2]
@@ -136,8 +136,8 @@ class NavModelState:
                             "M_inv": self.input_queues.pop("tfm")}
 
     def reset(self) -> None:
-        """回到剛載入的狀態（遞迴狀態、desire 脈衝、打包緩衝全 0）。
-        用 host → GPU 的複製清狀態，不用 assign(0)：那要即時編一個 kernel，在 Mac 上需要 HCQ_RUNTIME_DEV 的編譯器。"""
+        """Return to the freshly loaded state (recurrent state, desire pulse, packed buffers all 0).
+        Clears state with a host → GPU copy rather than assign(0): that would compile a kernel on the fly, which on a Mac needs the HCQ_RUNTIME_DEV compiler."""
         from tinygrad.device import Buffer
 
         self.packed_input[:] = 0
@@ -155,7 +155,7 @@ class NavModelState:
         self.prev_desire[:] = inputs["desire_pulse"]
         self.npy["traffic_convention"][:] = inputs["traffic_convention"]
         self.npy["action_t"][:] = inputs["action_t"]
-        for name in NAV_INPUTS:  # 補丁 0006：只有 nav 模型有這兩個輸入；沒給 → 0
+        for name in NAV_INPUTS:  # patch 0006: only the nav model has these two inputs; not given → 0
             if name in self.npy:
                 self.npy[name][:] = inputs.get(name, 0)
         self.copy_inputs()
@@ -187,9 +187,9 @@ def _compile_copy(tensor):
     return lambda: jit([], {})
 
 
-# ---------------------------------------------------------------- 輸出 → 指標
+# ---------------------------------------------------------------- outputs → metrics
 def metrics(raw: np.ndarray, sl: dict, v_ego: float) -> dict:
-    plan = raw[sl["plan"]][: 33 * 15].reshape(33, 15)  # parse_mdn：前半是平均
+    plan = raw[sl["plan"]][: 33 * 15].reshape(33, 15)  # parse_mdn: the first half is the mean
     ds = raw[sl["desire_state"]].astype(np.float64)
     ds = np.exp(ds - ds.max())
     ds /= ds.sum()
@@ -201,7 +201,7 @@ def metrics(raw: np.ndarray, sl: dict, v_ego: float) -> dict:
     return out
 
 
-# ---------------------------------------------------------------- 錄影
+# ---------------------------------------------------------------- recordings
 def _read_jsonl(p: Path) -> list[dict]:
     rows = []
     for line in open(p):
@@ -227,7 +227,7 @@ def bgr_to_nv12(bgr: np.ndarray) -> np.ndarray:
 
 
 def load_segment(drive: Path, start: int, n: int, profile_name: str, frame_copy_size: int) -> dict:
-    """錄影的 [start, start+n) 張 → 虛擬相機（run.py 的同一套）→ openpilot 收到的 NV12（只留 modeld 會讀的部分）。"""
+    """Recording frames [start, start+n) → virtual camera (same code as run.py) → the NV12 openpilot receives (only the parts modeld reads)."""
     import cv2
 
     from opbridge import profiles
@@ -258,7 +258,7 @@ def load_segment(drive: Path, start: int, n: int, profile_name: str, frame_copy_
             continue
         t = meta[i]["t"]
         r = _nearest(rows, tms, t)
-        # 跟錄影當時一樣：線上校正改了俯角、YOLO 量到新的自車框 → 虛擬相機換表
+        # same as during recording: online calibration changed the pitch, YOLO measured a new ego box → rebuild the virtual camera tables
         if r.get("src_pitch") is not None and abs(float(r["src_pitch"]) - vc.src_pitch_deg) > 1e-6:
             vc.set_src_pitch(float(r["src_pitch"]), background=False)
         if r.get("ego_rect") and tuple(r["ego_rect"]) != vc.ego_rect_wanted:
@@ -278,11 +278,11 @@ def load_segment(drive: Path, start: int, n: int, profile_name: str, frame_copy_
             "M_extra": get_warp_matrix(rpy, K, True).astype(np.float32)}
 
 
-# ---------------------------------------------------------------- 安全：openpilot 接合中不要搶 GPU
+# ---------------------------------------------------------------- safety: do not compete for the GPU while openpilot is engaged
 def openpilot_engaged() -> bool:
     runs = sorted((ROOT / "logs").glob("opbridge_*/run.jsonl"), key=lambda p: p.stat().st_mtime)
     if not runs or time.time() - runs[-1].stat().st_mtime > 5.0:
-        return False  # run.py 沒在跑
+        return False  # run.py is not running
     with open(runs[-1], "rb") as f:
         f.seek(max(0, runs[-1].stat().st_size - 16384))
         lines = f.read().decode(errors="ignore").strip().splitlines()
@@ -309,21 +309,21 @@ def wait_not_engaged(enabled: bool) -> None:
         print("[nav_replay] openpilot disengaged: resuming", flush=True)
 
 
-# ---------------------------------------------------------------- 條件
+# ---------------------------------------------------------------- conditions
 DESIRE_TURN = {"left": 1, "right": 2}  # log.Desire.turnLeft / turnRight
 
 
 def synthetic_nav_map(side: str, dist_m: float, road_px: float = 15.0) -> np.ndarray:
-    """手畫的 `nav_map`（照釘住版 navigation/renderer.py 的格式）：1 m/px、自車在 (128, 192) 朝上、背景 0、
-    道路 255（寬 road_px，約次要幹道）、路線 128（5 px，覆蓋在道路上）、自車白色箭頭加黑框。
-    十字路口在前方 dist_m，路線從畫面下緣直走到路口再往 side 轉。只用來看「有地圖時」模型會不會轉。"""
+    """Hand-drawn `nav_map` (in the format of the pinned navigation/renderer.py): 1 m/px, ego at (128, 192) facing up, background 0,
+    roads 255 (width road_px, about a secondary arterial), route 128 (5 px, drawn over the road), ego as a white arrow with a black outline.
+    Intersection dist_m ahead; the route runs straight from the bottom edge to the intersection, then turns to `side`. Only for checking whether the model turns "when it has a map"."""
     import cv2
 
     img = np.zeros((256, 256), np.uint8)
     ego, cy = (128, 192), int(round(192 - dist_m))
     w = max(1, int(round(road_px)))
-    cv2.line(img, (128, 255), (128, 0), 255, w, cv2.LINE_AA)  # 直走的路
-    cv2.line(img, (0, cy), (255, cy), 255, w, cv2.LINE_AA)  # 橫向的路
+    cv2.line(img, (128, 255), (128, 0), 255, w, cv2.LINE_AA)  # road straight ahead
+    cv2.line(img, (0, cy), (255, cy), 255, w, cv2.LINE_AA)  # cross road
     end = (255, cy) if side == "right" else (0, cy)
     cv2.polylines(img, [np.array([(128, 255), (128, cy), end], np.int32)], False, 128, 5, cv2.LINE_AA)
     arrow = (np.array([(0, -9), (7, 7), (0, 3), (-7, 7)], np.float64) + ego).round().astype(np.int32)
@@ -333,8 +333,8 @@ def synthetic_nav_map(side: str, dist_m: float, road_px: float = 15.0) -> np.nda
 
 
 def parse_cond(cond: str) -> dict:
-    """'none'、'gps'、'right:20'、'keep-left:300'、'map-right:20'（只有地圖）、'desire-right'（轉彎意圖），可用 + 組合：
-    'right:20+map-right:20+desire-right'。"""
+    """'none', 'gps', 'right:20', 'keep-left:300', 'map-right:20' (map only), 'desire-right' (turn desire); combine with +:
+    'right:20+map-right:20+desire-right'."""
     out = {"nav": None, "map": None, "desire": None}
     for part in cond.split("+"):
         if part == "none":
@@ -381,7 +381,7 @@ def main() -> None:
     ap.add_argument("--json", type=Path, help="write per-frame results here")
     ap.add_argument("--no-guard", action="store_true", help="run even while openpilot is engaged")
     args = ap.parse_args()
-    sys.dont_write_bytecode = True  # tinygrad 從 openpilot 的 checkout 載入：不在那裡留下 __pycache__
+    sys.dont_write_bytecode = True  # tinygrad loads from the openpilot checkout: do not leave __pycache__ there
     sys.path.insert(0, str(args.tinygrad))
     sys.path.insert(0, str(ROOT))
     drive = args.drive if args.drive.is_absolute() or args.drive.exists() else ROOT / args.drive
@@ -421,7 +421,7 @@ def main() -> None:
             inputs = {"desire_pulse": np.zeros(DESIRE_LEN, dtype=np.float32),
                       "traffic_convention": np.array([1.0, 0.0], dtype=np.float32),
                       "action_t": np.array([lat_t, long_t], dtype=np.float32)}
-            if spec["desire"] is not None:  # 方向燈一直開著：modeld 只在上升緣給模型一次脈衝
+            if spec["desire"] is not None:  # turn signal stays on: modeld gives the model a pulse only on the rising edge
                 inputs["desire_pulse"][DESIRE_TURN[spec["desire"]]] = 1.0
             nv = nav_vector_for(spec, inf["gps"])
             if nv is not None:
@@ -470,7 +470,7 @@ def main() -> None:
             others.append((p.name, NavModelState(p, args.warp)))
         for name, m in [(args.pkl.name, model)] + others:
             bench[name] = []
-        for _ in range(args.bench):  # 交錯跑：同樣的 GPU 負載下比較
+        for _ in range(args.bench):  # interleaved: compare under the same GPU load
             wait_not_engaged(guard)
             for name, m in [(args.pkl.name, model)] + others:
                 st = time.perf_counter()

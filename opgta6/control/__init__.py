@@ -1,1 +1,1 @@
-"""控制器與狀態機。"""
+"""Controllers and state machine."""

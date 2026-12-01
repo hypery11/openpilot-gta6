@@ -1,11 +1,11 @@
-"""迴路延遲測試：送一個「甩鏡頭」指令，量到畫面開始變化為止的時間（指令 → 看見效果）。
+"""Loop latency test: send a "camera flick" command and time how long until the image starts changing (command → visible effect).
 
   uv run python tools/latency_test.py --trials 60
-前提：rpbridge（或 opgta6.sim）在跑、GTA 裡的車停著、畫面上方不要有大量移動物（找安靜的地方）。
-預設用右搖桿 X（遊戲鏡頭旋轉），每次甩完會反向甩回來。
-結果（中位數、p90、最大值）存到 logs/latency_*.json，並建議 configs 的 lateral.theta_loop_s。
-注意：這個時間包含遊戲本身的輸入延遲、遊戲鏡頭的反應、Remote Play 串流與解碼，
-就是控制器要補償的整段死時間。改了 fps、畫質、網路或電視設定後要重測。
+Assumes: rpbridge (or opgta6.sim) is running, the car in GTA is parked, and nothing large moves in the upper part of the screen (find a quiet spot).
+Uses the right stick X (game camera rotation) by default, flicking back the other way after each trial.
+Results (median, p90, max) are saved to logs/latency_*.json, with a suggested lateral.theta_loop_s for configs.
+Note: this time includes the game's own input lag, the game camera's response, Remote Play streaming and decoding;
+it is the whole dead time the controller must compensate. Re-measure after changing fps, quality, network or TV settings.
 """
 
 from __future__ import annotations
@@ -42,11 +42,11 @@ def main() -> None:
     ap.add_argument("--shm", default=SHM_DEFAULT_NAME)
     ap.add_argument("--cmd-port", type=int, default=CMD_PORT)
     ap.add_argument("--trials", type=int, default=40)
-    ap.add_argument("--axis", choices=["rx", "lx", "r2"], default="rx", help="rx=甩鏡頭（車停著）、lx=轉向、r2=油門")
+    ap.add_argument("--axis", choices=["rx", "lx", "r2"], default="rx", help="rx=camera flick (car parked), lx=steering, r2=throttle")
     ap.add_argument("--amount", type=float, default=0.8)
     ap.add_argument("--pulse-ms", type=float, default=250)
-    ap.add_argument("--roi", type=float, nargs=4, default=[0.25, 0.08, 0.75, 0.5], help="偵測區域 x0 y0 x1 y1（正規化）")
-    ap.add_argument("--k", type=float, default=6.0, help="變化門檻 = 基線雜訊 × k")
+    ap.add_argument("--roi", type=float, nargs=4, default=[0.25, 0.08, 0.75, 0.5], help="detection region x0 y0 x1 y1 (normalized)")
+    ap.add_argument("--k", type=float, default=6.0, help="change threshold = baseline noise × k")
     args = ap.parse_args()
 
     src = ShmSource(args.shm)
@@ -54,7 +54,7 @@ def main() -> None:
     tx = CommandSender(port=args.cmd_port, claim="latency_test")
 
     def pump(seconds: float, pad: Pad, flags: int = CMD_AUTOPILOT, collect=None):
-        """在 seconds 內以 60 Hz 送 pad，同時收影格；collect(frame) 回傳 True 時提前結束。"""
+        """Send pads at 60 Hz for `seconds` while receiving frames; stop early when collect(frame) returns True."""
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             tx.send(pad, flags)
@@ -72,15 +72,15 @@ def main() -> None:
             return make_pad(a, 0.0, 0.0)
         return make_pad(0.0, max(0.0, a), 0.0)
 
-    print("暖身：確認有影格…")
+    print("warm-up: checking for frames…")
     if src.read(timeout_s=3.0) is None:
-        print("3 秒內沒有影格：rpbridge / opgta6.sim 有在跑嗎？")
+        print("no frames within 3 s: is rpbridge / opgta6.sim running?")
         return
     results = []
     sign = 1.0
     try:
         for i in range(args.trials):
-            # 1) 靜止基線
+            # 1) still baseline
             prev = None
             diffs = []
 
@@ -95,7 +95,7 @@ def main() -> None:
             pump(random.uniform(1.2, 2.5), Pad(), CMD_AUTOPILOT, baseline)
             noise = float(np.median(diffs)) if diffs else 1.0
             thresh = max(1.5, noise * args.k)
-            # 2) 送脈衝並等畫面變化
+            # 2) send the pulse and wait for the image to change
             t_send_ns = time.monotonic_ns()
             hit = {}
 
@@ -116,8 +116,8 @@ def main() -> None:
                 results.append(ms)
                 print(f"[{i + 1:3d}/{args.trials}] {ms:6.1f} ms  (noise {noise:.2f}, thresh {thresh:.2f})")
             else:
-                print(f"[{i + 1:3d}/{args.trials}]  沒偵測到變化（門檻 {thresh:.2f}）")
-            # 3) 反向甩回來
+                print(f"[{i + 1:3d}/{args.trials}]  no change detected (threshold {thresh:.2f})")
+            # 3) flick back the other way
             if args.axis == "rx":
                 pump(args.pulse_ms / 1000, axis_pad(-sign), CMD_AUTOPILOT)
             pump(0.3, Pad(), CMD_AUTOPILOT)
@@ -126,7 +126,7 @@ def main() -> None:
             tx.send(Pad(), 0)
         src.stop()
     if not results:
-        print("沒有任何有效量測")
+        print("no valid measurements")
         return
     a = np.array(results)
     summary = {
@@ -137,9 +137,9 @@ def main() -> None:
     out = ROOT / "logs" / time.strftime("latency_%Y%m%d_%H%M%S.json")
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(summary, indent=2))
-    print(f"\n中位數 {summary['median_ms']:.0f} ms、p90 {summary['p90_ms']:.0f} ms、最大 {summary['max_ms']:.0f} ms（n={a.size}）")
-    print(f"建議在 configs/local.toml 設定：\n[lateral]\ntheta_loop_s = {summary['median_ms'] / 1000:.3f}")
-    print(f"已存到 {out}")
+    print(f"\nmedian {summary['median_ms']:.0f} ms, p90 {summary['p90_ms']:.0f} ms, max {summary['max_ms']:.0f} ms (n={a.size})")
+    print(f"suggested setting in configs/local.toml:\n[lateral]\ntheta_loop_s = {summary['median_ms'] / 1000:.3f}")
+    print(f"saved to {out}")
 
 
 if __name__ == "__main__":

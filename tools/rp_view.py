@@ -1,11 +1,11 @@
-"""Remote Play 即時畫面（只看、不送任何指令、不收遙測）。
+"""Remote Play live view (view only: sends no commands, receives no telemetry).
 
-  uv run python tools/rp_view.py                 # Mac 上開視窗 + 網頁 http://<mac 的 IP>:8080
-  uv run python tools/rp_view.py --no-window     # 只開網頁（用手機、平板、其他電腦看）
+  uv run python tools/rp_view.py                 # window on the Mac + web page at http://<mac IP>:8080
+  uv run python tools/rp_view.py --no-window     # web page only (watch from a phone, tablet or another computer)
 
-視窗按鍵：q / Esc 關閉、f 全螢幕切換。
-只讀共享記憶體，跟 latency_test、sysid 等工具同時跑也沒關係；
-要跑 drive.py（它自己也有網頁）時先關掉這個，或用 --web-port 換一個埠。
+Window keys: q / Esc close, f toggle full screen.
+Only reads shared memory, so it can run alongside latency_test, sysid and similar tools;
+close it before running drive.py (which has its own web page), or pick another port with --web-port.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ WIN = "openpilot-gta6 - PS5 Remote Play"
 
 
 def lan_ip() -> str:
-    """區網 IP（給手機連）。代理／VPN 的 TUN 介面（198.18.x.x 等）會搶預設路由，所以先看實體網卡。"""
+    """LAN IP (for phones to connect). Proxy/VPN TUN interfaces (198.18.x.x etc.) take over the default route, so check the physical interfaces first."""
     import ipaddress
     import subprocess
 
@@ -48,7 +48,7 @@ def lan_ip() -> str:
                 pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(("10.255.255.255", 1))  # 不會真的送封包，只是讓系統選出對外介面
+        s.connect(("10.255.255.255", 1))  # sends no packet; just makes the system pick the outbound interface
         return s.getsockname()[0]
     except OSError:
         return "127.0.0.1"
@@ -61,21 +61,21 @@ def main() -> None:
     ap.add_argument("--shm", default=SHM_DEFAULT_NAME)
     ap.add_argument("--web-port", type=int, default=8080)
     ap.add_argument("--web-fps", type=float, default=30.0)
-    ap.add_argument("--width", type=int, default=1280, help="顯示寬度（網頁與視窗）")
+    ap.add_argument("--width", type=int, default=1280, help="display width (web page and window)")
     ap.add_argument("--no-window", action="store_true")
     args = ap.parse_args()
 
     src = ShmSource(args.shm)
     src.start()
     try:
-        hud_rx = op_hud.HudReceiver()  # opbridge/run.py 在跑時：把 openpilot 的視野與狀態畫上去
-        view_rx = op_hud.ViewReceiver()  # 以及 openpilot 實際看到的畫面（右下角半透明）
-        adv_rx = op_hud.HudReceiver(op_hud.ADVICE_PORT, stale_s=1e9)  # 外接顧問的建議（上方橫幅；選用）
+        hud_rx = op_hud.HudReceiver()  # while opbridge/run.py is running: draw openpilot's view and state on top
+        view_rx = op_hud.ViewReceiver()  # and the image openpilot actually sees (bottom right, semi-transparent)
+        adv_rx = op_hud.HudReceiver(op_hud.ADVICE_PORT, stale_s=1e9)  # advice from an external advisor (top banner; optional)
     except OSError as e:
         hud_rx = view_rx = adv_rx = None
         print(f"openpilot HUD off ({e})", flush=True)
     web = MjpegServer(args.web_port, fps=args.web_fps).start()
-    print(f"網頁：http://{lan_ip()}:{args.web_port}（這台 Mac：http://localhost:{args.web_port}）", flush=True)
+    print(f"web page: http://{lan_ip()}:{args.web_port} (this Mac: http://localhost:{args.web_port})", flush=True)
     if not args.no_window:
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WIN, args.width, args.width * 9 // 16)
@@ -111,7 +111,7 @@ def main() -> None:
                 web.publish(img, {"fps": round(fps, 1), "width": f.width, "height": f.height, "age_ms": round(age_ms, 1)})
                 last_img, last_ok = img, now
             elif now - last_ok > 1.0:
-                # 沒有影格：顯示等待畫面（bridge 沒在跑、PS5 待機或串流中斷）
+                # no frames: show a waiting screen (bridge not running, PS5 in standby or stream interrupted)
                 img = np.zeros((args.width * 9 // 16, args.width, 3), np.uint8)
                 if last_img is not None:
                     img = (last_img * 0.3).astype(np.uint8)

@@ -1,7 +1,7 @@
-"""模擬器渲染：1280×720 渲染時間（中位數 < 33 ms）、HUD 小地圖幾何、鏡頭幾何，並輸出範例影格。
+"""Simulator rendering: 1280×720 render time (median < 33 ms), HUD minimap geometry, camera geometry, and sample frame output.
 
-範例影格存到 logs/sim_samples/（追尾＋引擎蓋鏡頭、直線／左右彎／S 彎／市區、NV12 往返版），
-meta.json 附相機內參、小地圖幾何與每張的真值，給感知開發用。
+Sample frames go to logs/sim_samples/ (chase + hood cameras; straight / left and right bends / S-bend / city; NV12 round-trip versions),
+with meta.json holding camera intrinsics, minimap geometry and per-frame ground truth for perception development.
 """
 
 import json
@@ -24,7 +24,7 @@ from opgta6.protocol import FMT_NV12
 OUT = Path(__file__).resolve().parents[1] / "logs" / "sim_samples"
 DT = 1.0 / 120.0
 
-# (名稱, 拍攝點 s（m）, 進場速度 m/s)
+# (name, capture point s (m), approach speed m/s)
 SCENES = [
     ("straight", 700.0, 18.0),
     ("left_sweeper_r300", 1100.0, 18.0),
@@ -41,7 +41,7 @@ def course():
 
 
 def _drive_to(world: SimWorld, drv: GtDriver, s_target: float, v0: float, approach: float = 120.0) -> None:
-    """從 s_target − approach 起步，用真值駕駛（無延遲）開到 s_target：鏡頭延遲與方向盤都是自然狀態。"""
+    """Start at s_target - approach and drive to s_target with the ground-truth driver (no delay), so camera lag and steering are in a natural state."""
     world.reset_ego(s_target - approach, 0, v0)
     drv.target_speed = v0
     for _ in range(int(60 / DT)):
@@ -52,7 +52,7 @@ def _drive_to(world: SimWorld, drv: GtDriver, s_target: float, v0: float, approa
 
 
 def _place_npcs(world: SimWorld) -> None:
-    """把 NPC 擺在自車前方：同車道前車 32 m、左車道 60 m、對向 95 m。"""
+    """Place NPCs ahead of the ego car: lead car in the same lane at 32 m, left lane at 60 m, oncoming at 95 m."""
     tr = world.traffic
     lay = world.course.layout
     spots = [(32.0, 0, 1), (60.0, 1, 1), (95.0, 0, -1), (140.0, 0, 1)]
@@ -60,7 +60,7 @@ def _place_npcs(world: SimWorld) -> None:
         npc.s = (world.s + ds) % world.course.length
         npc.direction, npc.lane = direction, lane
         npc.d = lay.lane_center(lane, direction)
-        npc.accel = -2.0 if (lane == 0 and direction > 0 and ds < 40) else 0.0  # 前車亮煞車燈
+        npc.accel = -2.0 if (lane == 0 and direction > 0 and ds < 40) else 0.0  # lead car shows brake lights
         tr._update_pose(npc)
 
 
@@ -72,7 +72,7 @@ def test_render_time_1280x720(course):
     for cam in ("chase", "hood"):
         r = Renderer(course, 1280, 720, cam)
         rounds_r, rounds_rn = [], []
-        for _ in range(3):  # 機器上同時有別人的建置在跑：重複三輪取中位數
+        for _ in range(3):  # other people's builds may be running on the machine: repeat three rounds and take the median
             t_r, t_rn = [], []
             for k in range(90):
                 for _ in range(4):
@@ -90,16 +90,16 @@ def test_render_time_1280x720(course):
             rounds_rn.append(float(np.median(t_rn[5:])))
         medians[cam] = (float(np.median(rounds_r)), float(np.median(rounds_rn)))
         print(
-            f"\n[{cam}] 1280x720 渲染中位數 {medians[cam][0]:.2f} ms（三輪 {', '.join(f'{x:.2f}' for x in rounds_r)}）；"
-            f"渲染＋NV12 {medians[cam][1]:.2f} ms → 約 {1000 / medians[cam][1]:.0f} fps"
+            f"\n[{cam}] 1280x720 render median {medians[cam][0]:.2f} ms (three rounds {', '.join(f'{x:.2f}' for x in rounds_r)}); "
+            f"render + NV12 {medians[cam][1]:.2f} ms -> about {1000 / medians[cam][1]:.0f} fps"
         )
     for cam, (m_r, m_rn) in medians.items():
-        assert m_rn < 33.0, f"{cam} 渲染＋NV12 中位數 {m_rn:.1f} ms ≥ 33 ms"
+        assert m_rn < 33.0, f"{cam} render + NV12 median {m_rn:.1f} ms >= 33 ms"
 
 
 def test_minimap_hud_geometry(course):
     world = SimWorld(course, config=WorldConfig(npc_count=0))
-    world.reset_ego(700.0, 0, 0.0)  # 主直線：路線在小地圖上是一條直線往上
+    world.reset_ego(700.0, 0, 0.0)  # main straight: the route is a straight line pointing up on the minimap
     r = Renderer(course, 1280, 720, "chase")
     img = r.render(world.render_view()).copy()
     g = minimap_geometry(1280, 720)
@@ -110,35 +110,35 @@ def test_minimap_hud_geometry(course):
     inside = np.zeros_like(exact)
     inside[g.y0 : g.y1, g.x0 : g.x1] = True
     assert exact[inside].sum() > 500 and exact[~inside].sum() == 0
-    # 線寬 = 畫面高度 1.2%（8.64 px）：箭頭上方 40 px 那一列，以「粉紅覆蓋率」積分（反鋸齒邊算部分）
+    # line width = 1.2% of frame height (8.64 px): integrate "pink coverage" along the row 40 px above the arrow (anti-aliased edges count partially)
     row = int(g.arrow_v) - 40
     seg = img[row, g.x0 : g.x1].astype(float)
-    road = np.array([186, 182, 178], float)  # 路線兩側都是灰色道路
+    road = np.array([186, 182, 178], float)  # grey road on both sides of the route
     pink = np.array([200, 64, 255], float)
     frac = np.clip(((seg - road) @ (pink - road)) / ((pink - road) @ (pink - road)), 0, 1)
     resid = np.linalg.norm(seg - road - frac[:, None] * (pink - road), axis=1)
-    frac[resid > 25.0] = 0.0  # 只算「灰色道路↔粉紅」混色線上的像素（深色背景不算）
+    frac[resid > 25.0] = 0.0  # only count pixels on the grey-road-to-pink blend line (dark background excluded)
     width = frac.sum()
-    print(f"路線寬 {width:.2f} px（目標 {0.012 * 720:.2f}）")
+    print(f"route width {width:.2f} px (target {0.012 * 720:.2f})")
     assert width == pytest.approx(0.012 * 720, abs=0.6)
-    # 路線沿我方兩車道中心（中心線右側 3.5 m）；箭頭（車在右車道中心 -5.25 m）比路線中心再右 1.75 m = 1.17 px
+    # the route follows the center of our two lanes (3.5 m right of the center line); the arrow (car at right-lane center, -5.25 m) is 1.75 m = 1.17 px further right
     center = (frac * np.arange(len(frac))).sum() / width + g.x0 + 0.5
     assert center == pytest.approx(g.arrow_u - 1.75 / 1.5, abs=0.5)
-    # 玩家箭頭（白色）在 (0.5, 0.62)
+    # player arrow (white) at (0.5, 0.62)
     ay, ax = int(round(g.arrow_v)), int(round(g.arrow_u))
     patch = img[ay - 3 : ay + 4, ax - 3 : ax + 4].astype(int)
     assert (patch.min(axis=2) > 200).sum() >= 10
 
 
 def test_camera_geometry_hood(course):
-    """引擎蓋鏡頭在直線上：前方 15 m 的右側白線、雙黃線要投影在算得出來的像素上。"""
+    """Hood camera on a straight: the right white line and double yellow line 15 m ahead must project onto computable pixels."""
     world = SimWorld(course, config=WorldConfig(npc_count=0, camera="hood"))
     world.reset_ego(700.0, 0, 0.0)
     r = Renderer(course, 1280, 720, "hood")
     img = r.render(world.render_view())
     f = 640.0 / math.tan(math.radians(30.0))
     z = 15.0
-    # 相機在車頭（車身中心前 2.3 m），自車在 -5.25 m；右白線 -7.0 m → 右邊 1.75 m；內側黃線 -0.15 m → 左邊 5.1 m
+    # camera at the front of the car (2.3 m ahead of body center), ego at -5.25 m; right white line -7.0 m -> 1.75 m to the right; inner yellow line -0.15 m -> 5.1 m to the left
     v = int(round(360 + f * 1.2 / z))
     u_white = int(round(640 + f * 1.75 / z))
     u_yellow = int(round(640 - f * 5.10 / z))
@@ -146,7 +146,7 @@ def test_camera_geometry_hood(course):
     y = img[v, u_yellow].astype(int)
     assert w.min() > 170, w
     assert y[2] > 170 and y[1] > 140 and y[0] < 110, y
-    # 地平線：hood 鏡頭俯角 0 → 地平線在畫面中央
+    # horizon: hood camera pitch 0 -> horizon at the vertical center of the frame
     assert r.cam.horizon_v == pytest.approx(360.0)
 
 
@@ -156,7 +156,7 @@ def test_save_sample_frames(course):
     drv = GtDriver(course)
     renderers = {cam: Renderer(course, 1280, 720, cam) for cam in ("chase", "hood")}
     meta = {
-        "note": "opgta6.sim 範例影格；gt 欄位與符號見 opgta6/sim/world.py 的 SimWorld.ground_truth()",
+        "note": "opgta6.sim sample frames; gt fields and sign conventions are in SimWorld.ground_truth() in opgta6/sim/world.py",
         "resolution": [1280, 720],
         "cameras": {cam: r.cam.describe() for cam, r in renderers.items()},
         "minimap": minimap_geometry(1280, 720).__dict__,
@@ -174,10 +174,10 @@ def test_save_sample_frames(course):
             meta["samples"].append({"file": fn, "camera": cam, "scene": name, "gt": gt})
             assert img.shape == (720, 1280, 3)
             if name == "straight":
-                # 感知實際拿到的是 NV12：存一張往返後的版本
+                # perception actually receives NV12: save a round-tripped version
                 fr = Frame(1, 0, 1280, 720, FMT_NV12, bgr_to_nv12(img))
                 cv2.imwrite(str(OUT / f"{cam}_{name}_nv12.png"), fr.bgr())
     (OUT / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1, default=float))
     files = sorted(p.name for p in OUT.glob("*.png"))
-    print("\n範例影格：" + ", ".join(files))
+    print("\nSample frames: " + ", ".join(files))
     assert len(files) >= 2 * len(SCENES) + 2

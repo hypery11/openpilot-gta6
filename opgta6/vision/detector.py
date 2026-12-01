@@ -1,11 +1,11 @@
-"""物件偵測（YOLO Core ML）與前車追蹤（IoU 追蹤、框高成長率 TTC、緊急煞車判斷）。
+"""Object detection (YOLO Core ML) and lead-car tracking (IoU tracking, TTC from box-height growth rate, emergency braking decisions).
 
-執行期只用 coremltools（不需要 torch/ultralytics/Pillow）：模型由 tools/export_yolo_coreml.py 匯出，
-輸入是 float16 (1, 3, H, W)、BGR、0..255。支援兩種輸出：
-- end-to-end（YOLO26 one-to-one 頭，模型內 top-k，不需 NMS）：(1, K, 6) = [x1, y1, x2, y2, conf, cls]
-- 原始（YOLO11 或 --raw）：(1, 4+nc, N) = [cx, cy, w, h, 分數…]，這裡用 cv2 做 NMS
+At runtime only coremltools is needed (no torch/ultralytics/Pillow): the model is exported by tools/export_yolo_coreml.py,
+input is float16 (1, 3, H, W), BGR, 0..255. Two output formats are supported:
+- end-to-end (YOLO26 one-to-one head, top-k inside the model, no NMS needed): (1, K, 6) = [x1, y1, x2, y2, conf, cls]
+- raw (YOLO11 or --raw): (1, 4+nc, N) = [cx, cy, w, h, scores...], NMS done here with cv2
 
-追尾鏡頭下，自車本身會被偵測成一台大車；LeadTracker 會依相機模型投影出的自車框把它排除。
+With the chase camera the ego car itself is detected as a big vehicle; LeadTracker excludes it using the ego box projected from the camera model.
 """
 
 from __future__ import annotations
@@ -40,13 +40,13 @@ VEHICLE_NAMES = frozenset({"car", "truck", "bus", "motorcycle", "bicycle"})
 ROAD_USER_NAMES = VEHICLE_NAMES | {"person"}
 
 
-# ====================================================================== 偵測
+# ====================================================================== detection
 @dataclass
 class Detection:
     cls_id: int
     name: str
     conf: float
-    xyxy: np.ndarray  # (4,) float32，原始影格像素
+    xyxy: np.ndarray  # (4,) float32, original frame pixels
 
     @property
     def w(self) -> float:
@@ -67,17 +67,17 @@ class Detection:
 
 @dataclass
 class DetectorConfig:
-    model_path: str = ""  # 空字串 = 自動在 models/yolo 找
+    model_path: str = ""  # empty string = search models/yolo automatically
     compute_units: str = "CPU_AND_NE"  # CPU_ONLY / CPU_AND_GPU / CPU_AND_NE / ALL
     conf: float = 0.30
     class_conf: dict[str, float] = field(default_factory=lambda: {"traffic light": 0.25, "stop sign": 0.30})
-    iou: float = 0.50  # 原始輸出時的 NMS 門檻；end-to-end 時用於跨車種去重
+    iou: float = 0.50  # NMS threshold for raw output; for end-to-end, used to dedupe across vehicle classes
     classes: tuple[str, ...] = ("person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light", "stop sign")
-    roi_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)  # 只在這個區域偵測（正規化）
+    roi_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)  # detect only within this region (normalized)
     min_box_px: float = 3.0
     pad_value: int = 114
-    # 夜裡整張畫面很暗（平均亮度 < night_mean）：送進 YOLO 前先 gamma 提亮。2026-11-21 夜裡實測：
-    # 倒車時正後方的拖車 0.42 → 0.82、原本完全沒抓到的車和人抓到了（後方 AEB、搶車、下車偵測都靠它）
+    # At night the whole picture is dark (mean brightness < night_mean): brighten with gamma before YOLO. Night test on 2026-11-21:
+    # a trailer directly behind while reversing went 0.42 -> 0.82, and cars and people missed entirely before were detected (rear AEB, carjacking and exit-vehicle detection all rely on it)
     night_gamma: float = 0.6
     night_mean: float = 35.0
 
@@ -101,7 +101,7 @@ class DetectorResult:
 
 
 def find_model(model_dir: Path = MODEL_DIR) -> Path | None:
-    """預設模型搜尋順序：yolo26n_384x640 → yolo11n_384x640 → 資料夾內任一 .mlpackage。"""
+    """Default model search order: yolo26n_384x640 -> yolo11n_384x640 -> any .mlpackage in the folder."""
     for stem in ("yolo26n_384x640", "yolo11n_384x640", "yolo26n_384x640_raw", "yolo11n_384x640_raw"):
         p = model_dir / f"{stem}.mlpackage"
         if p.exists():
@@ -111,7 +111,7 @@ def find_model(model_dir: Path = MODEL_DIR) -> Path | None:
 
 
 def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """(N,4) × (M,4) xyxy → (N,M) IoU。"""
+    """(N,4) × (M,4) xyxy → (N,M) IoU."""
     if len(a) == 0 or len(b) == 0:
         return np.zeros((len(a), len(b)), np.float32)
     x1 = np.maximum(a[:, None, 0], b[None, :, 0])
@@ -128,7 +128,7 @@ _NIGHT_LUTS: dict[float, np.ndarray] = {}
 
 
 def night_boost(img: np.ndarray, gamma: float, mean_thr: float) -> tuple[np.ndarray, bool]:
-    """平均亮度 < mean_thr 的（夜間）畫面做 gamma 提亮（gamma < 1 = 變亮）；回傳（影像, 有沒有提亮）。"""
+    """Gamma-brighten (night) pictures with mean brightness < mean_thr (gamma < 1 = brighter); returns (image, whether brightened)."""
     if not gamma or gamma == 1.0 or float(img.mean()) >= mean_thr:
         return img, False
     lut = _NIGHT_LUTS.get(gamma)
@@ -139,22 +139,22 @@ def night_boost(img: np.ndarray, gamma: float, mean_thr: float) -> tuple[np.ndar
 
 
 class ObjectDetector:
-    """YOLO（Core ML，CPU_AND_NE）偵測駕駛相關的 COCO 類別。"""
+    """YOLO (Core ML, CPU_AND_NE) detection of driving-relevant COCO classes."""
 
     def __init__(self, cfg: DetectorConfig | str | Path | None = None, **overrides: Any) -> None:
-        """cfg 可以是 DetectorConfig，或直接給模型路徑（字串／Path）；其餘設定用關鍵字覆寫。"""
+        """cfg can be a DetectorConfig or a model path (str / Path); other settings are overridden by keyword."""
         import coremltools as ct
 
         if isinstance(cfg, (str, Path)):
             cfg = DetectorConfig(model_path=str(cfg))
         self.cfg = cfg or DetectorConfig()
-        self.night = False  # 最近一張有沒有做夜間提亮
+        self.night = False  # whether night brightening was applied to the latest frame
         for k, v in overrides.items():
             setattr(self.cfg, k, v)
         path = Path(self.cfg.model_path) if self.cfg.model_path else find_model()
         if path is None or not path.exists():
             raise FileNotFoundError(
-                "找不到 YOLO Core ML 模型；請先執行 uv run --with ultralytics python tools/export_yolo_coreml.py"
+                "YOLO Core ML model not found; run uv run --with ultralytics python tools/export_yolo_coreml.py first"
             )
         self.model_path = path
         cu = getattr(ct.ComputeUnit, self.cfg.compute_units)
@@ -168,7 +168,7 @@ class ObjectDetector:
         self.input_name = inp.name
         shp = list(inp.type.multiArrayType.shape)
         if len(shp) != 4:
-            raise ValueError(f"模型輸入必須是 (1,3,H,W) 張量，實際 {shp}；請用 tools/export_yolo_coreml.py 重新匯出")
+            raise ValueError(f"model input must be a (1,3,H,W) tensor, got {shp}; re-export with tools/export_yolo_coreml.py")
         self.in_h, self.in_w = int(shp[2]), int(shp[3])
         dt = inp.type.multiArrayType.dataType
         self.in_dtype = np.float16 if dt == inp.type.multiArrayType.FLOAT16 else np.float32
@@ -187,7 +187,7 @@ class ObjectDetector:
         self._x = np.zeros((1, 3, self.in_h, self.in_w), self.in_dtype)
         self._canvas = np.full((self.in_h, self.in_w, 3), self.cfg.pad_value, np.uint8)
 
-    # ------------------------------------------------------------ 設定
+    # ------------------------------------------------------------ config
     def _set_classes(self) -> None:
         name_to_id = {v: k for k, v in self.names.items()}
         self.class_ids = np.array(sorted(name_to_id[n] for n in self.cfg.classes if n in name_to_id), np.int64)
@@ -197,7 +197,7 @@ class ObjectDetector:
         self._thr = thr
         self._min_thr = float(thr[self.class_ids].min()) if len(self.class_ids) else 1.0
 
-    # ------------------------------------------------------------ 前處理
+    # ------------------------------------------------------------ preprocessing
     def _geometry(self, w: int, h: int) -> tuple:
         rx0, ry0, rx1, ry1 = self.cfg.roi_norm
         x0, y0 = int(round(rx0 * w)), int(round(ry0 * h))
@@ -222,7 +222,7 @@ class ObjectDetector:
         np.copyto(self._x[0], self._canvas.transpose(2, 0, 1), casting="unsafe")
         return self._x
 
-    # ------------------------------------------------------------ 推論
+    # ------------------------------------------------------------ inference
     def infer(self, x: np.ndarray) -> np.ndarray:
         return np.asarray(self.model.predict({self.input_name: x})[self.output_name])
 
@@ -257,7 +257,7 @@ class ObjectDetector:
             conf, cls = conf[idx], cls[idx]
         if len(boxes) == 0:
             return []
-        # 由 letterbox 座標換回原始影格
+        # Map letterbox coordinates back to the original frame
         b = boxes.copy()
         b[:, [0, 2]] = (b[:, [0, 2]] - px) / r + x0
         b[:, [1, 3]] = (b[:, [1, 3]] - py) / r + y0
@@ -271,7 +271,7 @@ class ObjectDetector:
         return dets
 
     def _dedup_vehicles(self, boxes: np.ndarray, conf: np.ndarray, cls: np.ndarray) -> np.ndarray:
-        """end-to-end 輸出偶爾同一台車同時給 car 與 truck：同屬車輛且 IoU 高的只留分數高者。"""
+        """End-to-end output occasionally reports the same car as both car and truck: among vehicles with high IoU keep only the highest score."""
         order = np.argsort(-conf)
         veh = np.array([self.names.get(int(c), "") in VEHICLE_NAMES for c in cls])
         iou = _iou_matrix(boxes, boxes)
@@ -300,7 +300,7 @@ class ObjectDetector:
         for _ in range(n):
             self.infer(self._x)
 
-    # ------------------------------------------------------------ 疊圖
+    # ------------------------------------------------------------ overlay
     @staticmethod
     def draw(img: np.ndarray, result: DetectorResult, thickness: int = 2) -> np.ndarray:
         colors = {"person": (0, 200, 255), "traffic light": (0, 255, 0), "stop sign": (0, 0, 255)}
@@ -313,43 +313,43 @@ class ObjectDetector:
         return img
 
 
-# ====================================================================== 前車追蹤
+# ====================================================================== lead-car tracking
 @dataclass
 class LeadTrackerConfig:
-    # 影像空間走廊：正規化 (u, v) 多邊形；None = 依相機模型把 |y| ≤ corridor_half_width_m 的帶狀區投影出來
+    # Image-space corridor: normalized (u, v) polygon; None = project the band |y| <= corridor_half_width_m with the camera model
     corridor_norm: list[tuple[float, float]] | None = None
     corridor_half_width_m: float = 1.7
     corridor_x_range_m: tuple[float, float] = (2.0, 90.0)
-    min_overlap_frac: float = 0.3  # 框與走廊在框底那一列的水平重疊比例（取兩者較窄者為分母）
-    # 自車排除：正規化 xyxy；None = 依相機模型與 EgoCarBox 投影
+    min_overlap_frac: float = 0.3  # horizontal overlap of box and corridor on the box's bottom row (denominator = the narrower of the two)
+    # Ego exclusion: normalized xyxy; None = project from the camera model and EgoCarBox
     ego_box_norm: tuple[float, float, float, float] | None = None
     ego_iou_thresh: float = 0.35
-    ego_inside_frac: float = 0.85  # 框有這麼多面積落在自車框內、且框底接近自車框底 → 視為自車
-    # IoU 追蹤
+    ego_inside_frac: float = 0.85  # this much of the box area inside the ego box, with its bottom near the ego box bottom -> treated as the ego car
+    # IoU tracking
     iou_match: float = 0.25
     max_misses: int = 6
     min_hits: int = 2
-    # TTC（框高成長率；框底被自車或畫面邊緣遮住時改用框寬）
+    # TTC (box-height growth rate; box width when the box bottom is hidden by the ego car or the picture edge)
     ttc_window_s: float = 0.6
     ttc_min_samples: int = 4
-    inv_ttc_alpha: float = 0.35  # 成長率「預測＋修正」濾波的修正係數
+    inv_ttc_alpha: float = 0.35  # correction gain of the growth-rate "predict + correct" filter
     ttc_max_s: float = 30.0
-    # 距離估計
+    # Distance estimation
     obj_height_m: dict[str, float] = field(
         default_factory=lambda: {"car": 1.5, "truck": 3.0, "bus": 3.2, "motorcycle": 1.4, "bicycle": 1.6, "person": 1.75}
     )
-    # 框底被自車擋住時框高不可靠 → 用車寬估距離
+    # Box height is unreliable when the box bottom is hidden by the ego car -> estimate distance from car width
     obj_width_m: dict[str, float] = field(
         default_factory=lambda: {"car": 1.85, "truck": 2.5, "bus": 2.55, "motorcycle": 0.8, "bicycle": 0.6, "person": 0.55}
     )
-    ego_front_m: float = 2.3  # 自車中心到前保險桿（模擬器車長 4.6 m）
-    # 緊急煞車
+    ego_front_m: float = 2.3  # ego center to front bumper (simulator car length 4.6 m)
+    # Emergency braking
     aeb_classes: tuple[str, ...] = ("person", "car", "truck", "bus", "motorcycle", "bicycle")
     aeb_ttc_s: float = 1.4
-    aeb_max_gap_m: float = 40.0  # TTC 規則只在這個距離內生效（遠處框太小、雜訊大）
-    aeb_min_gap_m: float = 4.0  # 極近：不管 TTC 直接煞
-    side_gap_m: float = -0.3  # 車尾在我方車頭後面超過這個距離（gap 為負）→ 在旁邊並行，不是前車、不觸發 AEB
-    aeb_person_gap_m: float = 10.0  # 行人在走廊內且在這個距離內
+    aeb_max_gap_m: float = 40.0  # the TTC rule applies only within this distance (far boxes are too small and noisy)
+    aeb_min_gap_m: float = 4.0  # very close: brake regardless of TTC
+    side_gap_m: float = -0.3  # rear of the car more than this far behind our front (negative gap) -> alongside us, not a lead car, no AEB
+    aeb_person_gap_m: float = 10.0  # pedestrian in the corridor and within this distance
     aeb_min_conf: float = 0.35
     aeb_hold_s: float = 0.5
 
@@ -368,10 +368,10 @@ class Track:
     in_path: bool = False
     is_ego: bool = False
     bottom_visible: bool = True
-    dist_m: float | None = None  # 前車車尾在自車座標的 x
-    gap_m: float | None = None  # 自車前保險桿到前車車尾
-    range_cam_m: float | None = None  # 相機到前車的距離（TTC 換算用）
-    growth: float | None = None  # 平滑後的 d ln(size)/dt（1/s）
+    dist_m: float | None = None  # lead car's rear x in ego coordinates
+    gap_m: float | None = None  # ego front bumper to lead car's rear
+    range_cam_m: float | None = None  # camera-to-lead distance (for TTC conversion)
+    growth: float | None = None  # smoothed d ln(size)/dt (1/s)
     t_growth: float | None = None
     ttc_s: float | None = None
     closing_mps: float | None = None
@@ -401,7 +401,7 @@ class LeadResult:
     def lead_ttc_s(self) -> float | None:
         return None if self.lead is None else self.lead.ttc_s
 
-    # 別名（與 Plan 欄位、整合層的取值習慣一致）：dist_m = 自車前保險桿到前車車尾的間距
+    # Aliases (matching Plan fields and the integration layer's conventions): dist_m = gap from ego front bumper to lead car's rear
     @property
     def dist_m(self) -> float | None:
         return self.lead_dist_m
@@ -411,12 +411,12 @@ class LeadResult:
         return self.lead_ttc_s
 
     def plan_fields(self) -> dict[str, Any]:
-        """對應 opgta6.plan.Plan 的欄位。"""
+        """Maps to the fields of opgta6.plan.Plan."""
         return {"lead_dist_m": self.lead_dist_m, "lead_ttc_s": self.lead_ttc_s, "emergency_brake": self.emergency_brake}
 
 
 def default_corridor(cam: CameraModel, half_width_m: float, x_range_m: tuple[float, float], n: int = 24) -> np.ndarray:
-    """把自車前方 |y| ≤ half_width 的地面帶投影成影像多邊形（像素）。"""
+    """Project the ground band |y| <= half_width ahead of the ego car into an image polygon (pixels)."""
     xs = np.geomspace(max(0.5, x_range_m[0] - cam.x_m), x_range_m[1] - cam.x_m, n) + cam.x_m
     left = np.stack([xs, np.full_like(xs, half_width_m)], axis=1)
     right = np.stack([xs[::-1], np.full_like(xs, -half_width_m)], axis=1)
@@ -427,8 +427,8 @@ def default_corridor(cam: CameraModel, half_width_m: float, x_range_m: tuple[flo
 def path_corridor(
     cam: CameraModel, path_xy: np.ndarray, half_width_m: float, x_range_m: tuple[float, float], n: int = 24
 ) -> np.ndarray | None:
-    """沿預測路徑（自車座標折線，例如車道中心或小地圖路線）左右各 half_width 的帶狀區 → 影像多邊形。
-    彎道上前車不在正前方，直的走廊會漏掉它。"""
+    """Band of half_width to each side along a predicted path (ego-coordinate polyline, e.g. lane center or minimap route) -> image polygon.
+    In curves the lead car isn't straight ahead, and a straight corridor would miss it."""
     p = np.asarray(path_xy, dtype=np.float64).reshape(-1, 2)
     if len(p) < 2:
         return None
@@ -436,12 +436,12 @@ def path_corridor(
     s = np.concatenate([[0.0], np.cumsum(seg)])
     if s[-1] < 1.0:
         return None
-    # 以弧長取樣（近處密、遠處疏），只取 x 在範圍內的部分
+    # Sample by arc length (dense near, sparse far), keeping only the part with x in range
     q = np.geomspace(1.0, max(2.0, s[-1]), n) - 1.0
     px, py = np.interp(q, s, p[:, 0]), np.interp(q, s, p[:, 1])
     tx, ty = np.gradient(px), np.gradient(py)
     nrm = np.hypot(tx, ty) + 1e-9
-    nx, ny = -ty / nrm, tx / nrm  # 左法線
+    nx, ny = -ty / nrm, tx / nrm  # left normal
     keep = (px >= x_range_m[0]) & (px <= x_range_m[1])
     if np.count_nonzero(keep) < 2:
         return None
@@ -452,7 +452,7 @@ def path_corridor(
 
 
 def _row_extent(poly: np.ndarray, v: float) -> tuple[float, float] | None:
-    """多邊形與水平線 v 的交集 [u_min, u_max]（凸多邊形）。v 超出範圍時取最近的端點列。"""
+    """Intersection [u_min, u_max] of a polygon with the horizontal line v (convex polygon). If v is out of range, use the nearest end row."""
     vmin, vmax = float(poly[:, 1].min()), float(poly[:, 1].max())
     v = min(max(v, vmin + 1e-3), vmax - 1e-3)
     us = []
@@ -467,7 +467,7 @@ def _row_extent(poly: np.ndarray, v: float) -> tuple[float, float] | None:
 
 
 class LeadTracker:
-    """在影像空間走廊內挑前車、IoU 追蹤、框尺寸成長率算 TTC，並做緊急煞車判斷。"""
+    """Pick the lead car within the image-space corridor, track by IoU, compute TTC from box-size growth rate, and decide on emergency braking."""
 
     def __init__(
         self,
@@ -484,7 +484,7 @@ class LeadTracker:
         self._aeb_reason = ""
         self._geom_wh: tuple[int, int] | None = None
 
-    # ------------------------------------------------------------ 幾何（依影格大小快取）
+    # ------------------------------------------------------------ geometry (cached per frame size)
     def _geometry(self, w: int, h: int) -> None:
         if self._geom_wh == (w, h):
             return
@@ -524,7 +524,7 @@ class LeadTracker:
         near_bottom = box[3] > e[3] - 0.15 * (e[3] - e[1])
         if ix * iy / area > self.cfg.ego_inside_frac and near_bottom:
             return True
-        # 自車的一部分（例如追尾鏡頭下皮卡的駕駛艙）被另外框成一台車：框中心落在自車框內、且比自車框小
+        # Part of the ego car (e.g. the pickup's cab under the chase camera) boxed separately as a car: box center inside the ego box and smaller than it
         cx, cy = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
         e_area = max(1e-6, (e[2] - e[0]) * (e[3] - e[1]))
         return bool(self.cfg.ego_box_norm is not None and e[0] <= cx <= e[2] and e[1] <= cy <= e[3] and area < e_area)
@@ -562,7 +562,7 @@ class LeadTracker:
             hm = self.cfg.obj_height_m.get(tr.name)
             wp, hp = float(b[2] - b[0]), float(b[3] - b[1])
             if not tr.bottom_visible and not side_cut and wm and wp > 2:
-                rng = cam.fx * wm / wp  # 框底被擋：用寬度
+                rng = cam.fx * wm / wp  # box bottom hidden: use width
             elif hm and hp > 2 and b[3] < h_img - 2:
                 rng = cam.fy * hm / hp
             elif wm and wp > 2:
@@ -574,21 +574,21 @@ class LeadTracker:
         tr.gap_m = None if x_rear is None else x_rear - self.cfg.ego_front_m
 
     def _ttc(self, tr: Track) -> None:
-        """尺寸成長率 g = d ln(size)/dt（相機距離 Z 的倒數 TTC：g = −Ż/Z）→ 接近速度 = g·Z → 自車 TTC = 間距 / 接近速度。
+        """Size growth rate g = d ln(size)/dt (inverse TTC of camera distance Z: g = −Ż/Z) → closing speed = g·Z → ego TTC = gap / closing speed.
 
-        - 尺寸用框高；這一張框底被自車或畫面下緣擋住時改用框寬（整個視窗都用同一種量，避免切換時的假成長）。
-        - 視窗內的線性迴歸估到的是視窗「中點」的成長率；等速接近時 g 會隨時間變大，
-          用 g_now = g / (1 − g·τ)（τ = 最新樣本與時間中點的差）補回這段延遲。
-        - 平滑：對 g 做「預測＋修正」（等速接近的預測 g' = g / (1 − g·dt)），不會因平滑而延遲。
+        - Size uses box height; when this frame's box bottom is hidden by the ego car or the bottom edge, use box width (the whole window uses the same measure, avoiding fake growth when switching).
+        - Linear regression over the window estimates the growth rate at the window's "midpoint"; when closing at constant speed g grows over time,
+          so g_now = g / (1 − g·τ) (τ = time from the midpoint to the newest sample) compensates for that lag.
+        - Smoothing: "predict + correct" on g (constant-speed closing predicts g' = g / (1 − g·dt)), so smoothing adds no lag.
         """
         c = self.cfg
         hist = [hh for hh in tr.hist if tr.t_last - hh[0] <= c.ttc_window_s]
         if not hist:
             return
         cur = hist[-1]
-        if cur[3]:  # 框底看得到 → 用框高（只取框底也看得到的樣本）
+        if cur[3]:  # box bottom visible -> use box height (only samples whose box bottom is also visible)
             vals = [(hh[0], hh[1]) for hh in hist if hh[3]]
-        elif not cur[4]:  # 框底被擋 → 用框寬（左右沒被畫面切掉的樣本）
+        elif not cur[4]:  # box bottom hidden -> use box width (samples not cut off at the left/right edges)
             vals = [(hh[0], hh[2]) for hh in hist if not hh[4]]
         else:
             vals = []
@@ -612,14 +612,14 @@ class LeadTracker:
         if tr.growth is None or tr.range_cam_m is None or tr.gap_m is None:
             tr.ttc_s, tr.closing_mps = None, None
             return
-        closing = tr.growth * tr.range_cam_m  # 尺寸成長率 × 相機距離 = 接近速度
+        closing = tr.growth * tr.range_cam_m  # size growth rate x camera distance = closing speed
         tr.closing_mps = closing
         if closing <= 0.05:
             tr.ttc_s = None
         else:
             tr.ttc_s = min(c.ttc_max_s, max(0.0, tr.gap_m) / closing)
 
-    # ------------------------------------------------------------ 主流程
+    # ------------------------------------------------------------ main flow
     def update(
         self,
         detections: list[Detection] | DetectorResult,
@@ -628,9 +628,9 @@ class LeadTracker:
         path_xy: np.ndarray | None = None,
         curvature: float | None = None,
     ) -> LeadResult:
-        """detections：本影格偵測（list 或 DetectorResult）；t_s：影格擷取時間（秒，單調時鐘；
-        None 時取 DetectorResult.t_capture_ns，再不行用現在時間）；frame_wh：(寬, 高)，可由 DetectorResult 推得。
-        path_xy／curvature（可選）：預測路徑（自車座標）或曲率，走廊會沿著它彎；都沒給就用正前方的直走廊。"""
+        """detections: this frame's detections (list or DetectorResult); t_s: frame capture time (seconds, monotonic clock;
+        if None, DetectorResult.t_capture_ns, else the current time); frame_wh: (width, height), can be inferred from DetectorResult.
+        path_xy / curvature (optional): predicted path (ego coordinates) or curvature for the corridor to bend along; with neither, a straight corridor ahead is used."""
         if isinstance(detections, DetectorResult):
             frame_wh = frame_wh or detections.frame_wh
             if t_s is None and detections.t_capture_ns:
@@ -655,7 +655,7 @@ class LeadTracker:
         boxes = np.array([d.xyxy for d in dets], np.float32).reshape(-1, 4)
         tboxes = np.array([t.box for t in self.tracks], np.float32).reshape(-1, 4)
         iou = _iou_matrix(tboxes, boxes)
-        # 同一大類才配對（車種之間可互換，行人/號誌/標誌各自一類）
+        # Pair only within the same broad class (vehicle types are interchangeable; pedestrians / traffic lights / signs are each their own class)
         def grp(name: str) -> str:
             return "veh" if name in VEHICLE_NAMES else name
 
@@ -707,13 +707,13 @@ class LeadTracker:
                 if lead is None or tr.gap_m < (lead.gap_m if lead.gap_m is not None else 1e9):
                     lead = tr
 
-        # 緊急煞車
+        # Emergency braking
         reason = ""
         for tr in self.tracks:
             if tr.misses or not tr.in_path or tr.hits < c.min_hits or tr.name not in c.aeb_classes:
                 continue
             if tr.conf < c.aeb_min_conf or tr.gap_m is None or tr.gap_m < c.side_gap_m:
-                continue  # 沒有距離、或在旁邊並行（車尾在我方車頭後面）
+                continue  # no distance, or alongside us (its rear is behind our front)
             if tr.gap_m < c.aeb_min_gap_m:
                 reason = f"{tr.name}#{tr.id} very close {tr.gap_m:.1f} m"
             elif tr.name == "person" and tr.gap_m < c.aeb_person_gap_m:
@@ -744,7 +744,7 @@ class LeadTracker:
         self.tracks.clear()
         self._aeb_until = -1.0
 
-    # ------------------------------------------------------------ 疊圖
+    # ------------------------------------------------------------ overlay
     @staticmethod
     def draw(img: np.ndarray, result: LeadResult) -> np.ndarray:
         if result.corridor_px is not None and len(result.corridor_px) >= 3:

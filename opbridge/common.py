@@ -1,4 +1,4 @@
-"""opbridge 共用的小東西：專案根目錄、單位、鏡頭幾何常數、框的 IoU。"""
+"""Small shared opbridge helpers: project root, units, camera geometry constants, box IoU."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KPH = 3.6
-EGO_X_M = 9.6  # 追尾鏡頭在車身中心後方的距離（configs/local.toml cam_x_m）
+EGO_X_M = 9.6  # distance of the chase camera behind the car body center (configs/local.toml cam_x_m)
 
 
 def box_iou(a, b) -> float:

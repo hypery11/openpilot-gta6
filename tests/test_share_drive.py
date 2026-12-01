@@ -1,4 +1,4 @@
-"""tools/share_drive.py：一趟的統計數字、成績卡、貼文、設定檔。"""
+"""tools/share_drive.py: per-drive stats, score card, post text, config file."""
 
 import json
 import sys
@@ -22,7 +22,7 @@ def _run(tmp_path, rows):
 def test_stats_count_distance_engagement_and_the_longest_stretch(tmp_path):
     rows = []
     t = 0.0
-    # 60 s 由 openpilot 開 10 m/s、解除 10 s（自己開 10 m/s）、再 30 s 由 openpilot 開；中間脫困兩次
+    # 60 s driven by openpilot at 10 m/s, disengaged 10 s (driving yourself at 10 m/s), then 30 s by openpilot again; two recoveries in between
     for k in range(1000):
         active = k < 600 or k >= 700
         rows.append({"t": t, "v_ego": 10.0, "active": active, "rec_count": 2 if k > 800 else 0})

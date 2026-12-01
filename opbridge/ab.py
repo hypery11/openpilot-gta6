@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""比較多次重播（同一段錄影、不同設定）的模型輸出：自車誤判前車、e2e 縱向、車道線信心。
+"""Compare model outputs across several replays (same recording, different
+settings): ego car mistaken for a lead car, e2e longitudinal, lane line confidence.
 
-用法：python3 opbridge/ab.py logs/opbridge_A logs/opbridge_B ...（每個是一次 run.py --replay 的紀錄）
-只看車速 > 3 m/s 的影格（停著時模型說「停」是對的）。
+Usage: python3 opbridge/ab.py logs/opbridge_A logs/opbridge_B ... (each one is the log of one run.py --replay)
+Only frames with speed > 3 m/s count (when stopped, the model saying "stop" is correct).
 """
 
 from __future__ import annotations
@@ -30,7 +31,8 @@ def summarize(d: Path) -> dict:
     still_ego = sum(1 for r in st if r.get("lead_m") and r["lead_m"][3] > 0.5 and r["lead_m"][0] < LEAD_MIN_X)
     return {
         "run": d.name, "replay": Path(args.get("replay") or "").name, "mask": args.get("mask"), "n": len(mv),
-        # 虛擬相機的自車遮擋：boxes／auto（行駛中有多少比例的影格已換成 YOLO 量到的框）／固定框
+        # virtual camera ego-car mask: boxes / auto (share of moving
+        # frames already switched to the YOLO-measured box) / fixed box
         "ego": ("rect" if args.get("ego_rect") else args.get("ego_mask") or "-")
         + (f" {round(100 * sum(1 for r in mv if r.get('ego_rect')) / n)}%" if args.get("ego_mask") == "auto" else ""),
         "ego_lead_%": round(100 * ego / n, 1), "e2e_ok_%": round(100 * acc_ok / n, 1), "stop_%": round(100 * stop / n, 1),

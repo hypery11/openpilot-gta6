@@ -1,4 +1,4 @@
-"""NPC 車流：沿固定車道行駛的盒子車，IDM 跟車＋彎道限速（給前車距離／TTC 測試用）。"""
+"""NPC traffic: box cars driving in fixed lanes, IDM car following + curve speed limits (for lead distance / TTC tests)."""
 
 from __future__ import annotations
 
@@ -9,17 +9,17 @@ import numpy as np
 
 from .course import Course
 
-# GTA 風格的車色（BGR）
+# GTA-style car colors (BGR)
 NPC_COLORS: list[tuple[int, int, int]] = [
-    (222, 222, 222),  # 白
-    (42, 42, 44),  # 黑
-    (170, 170, 166),  # 銀
-    (150, 82, 32),  # 藍
-    (40, 44, 176),  # 紅
-    (32, 188, 232),  # 計程車黃
-    (60, 108, 46),  # 綠
-    (84, 84, 86),  # 深灰
-    (120, 60, 110),  # 紫
+    (222, 222, 222),  # white
+    (42, 42, 44),  # black
+    (170, 170, 166),  # silver
+    (150, 82, 32),  # blue
+    (40, 44, 176),  # red
+    (32, 188, 232),  # taxi yellow
+    (60, 108, 46),  # green
+    (84, 84, 86),  # dark gray
+    (120, 60, 110),  # purple
 ]
 
 
@@ -28,27 +28,27 @@ class NpcParams:
     length: float = 4.5
     width: float = 1.85
     height: float = 1.45
-    v_min: float = 11.0  # 期望速度範圍（m/s）
+    v_min: float = 11.0  # desired speed range (m/s)
     v_max: float = 20.0
     accel_max: float = 1.6  # IDM a
     decel_comf: float = 2.5  # IDM b
     time_headway: float = 1.5  # IDM T
     min_gap: float = 4.0  # IDM s0
     decel_max: float = 9.0
-    lat_accel_max: float = 2.5  # 彎道限速 v = sqrt(a/|κ|)
+    lat_accel_max: float = 2.5  # curve speed limit v = sqrt(a/|kappa|)
     curve_lookahead: float = 60.0
-    same_dir_frac: float = 0.67  # 同向車比例（其餘為對向車）
-    spawn_clear_ahead: float = 80.0  # 自車前後的淨空區（同向車道）
+    same_dir_frac: float = 0.67  # fraction of same-direction cars (the rest are oncoming)
+    spawn_clear_ahead: float = 80.0  # clear zone ahead of and behind the ego car (same-direction lanes)
     spawn_clear_behind: float = 40.0
-    min_spacing: float = 40.0  # 同車道 NPC 最小間距
+    min_spacing: float = 40.0  # minimum spacing between NPCs in the same lane
 
 
 @dataclass
 class Npc:
     id: int
-    s: float  # 沿賽道（中心線）位置
-    d: float  # 車道中心橫向位置
-    direction: int  # +1 同向、-1 對向
+    s: float  # position along the course (center line)
+    d: float  # lane center lateral position
+    direction: int  # +1 same direction, -1 oncoming
     lane: int
     v: float
     v_des: float
@@ -70,7 +70,7 @@ class NpcTraffic:
         self.npcs: list[Npc] = []
         L = course.length
         lay = course.layout
-        # 彎道限速表（2 m 格點，前視窗內取最小）
+        # Curve speed limit table (2 m grid, minimum within the look-ahead window)
         cs = course.samples(2.0)
         self._ds = L / len(cs.s)
         with np.errstate(divide="ignore"):
@@ -113,10 +113,10 @@ class NpcTraffic:
         npc.psi = psi if npc.direction > 0 else (psi + math.pi) % (2 * math.pi) - math.pi
 
     def step(self, dt: float, ego_s: float, ego_d: float, ego_v_along: float, ego_len: float) -> None:
-        """IDM 跟車。ego_v_along：自車沿賽道方向的速度（倒車／逆向為負）。"""
+        """IDM car following. ego_v_along: ego speed along the course direction (negative when reversing / wrong way)."""
         p, L = self.p, self.course.length
         lay = self.course.layout
-        # 依（方向, 車道）分組，沿行進方向排序；自車若壓到該車道也算一台
+        # Group by (direction, lane), sort along the direction of travel; the ego car counts as one if it straddles that lane
         groups: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
         for npc in self.npcs:
             pos = npc.s if npc.direction > 0 else L - npc.s
@@ -150,7 +150,7 @@ class NpcTraffic:
             self._update_pose(npc)
 
     def lead_for(self, ego_s: float, ego_d: float, ego_v: float, ego_len: float, corridor: float = 1.9, max_dist: float = 200.0) -> dict | None:
-        """自車正前方（橫向重疊）的同向 NPC：回傳距離（車尾到車頭）、速度、TTC。"""
+        """Same-direction NPC directly ahead of the ego car (lateral overlap): returns distance (rear to front), speed, TTC."""
         L = self.course.length
         best = None
         for npc in self.npcs:

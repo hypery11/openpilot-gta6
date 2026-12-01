@@ -1,22 +1,22 @@
-# GTA6「大路模式」：只靠 openpilot 沿著車道開，前車用 YOLO（已排除自車）保持距離。
-# 不看小地圖、不導航，路口就直走。疊在 local.toml 後面用：
+# GTA6 "highway mode": openpilot alone follows the lane; YOLO (ego car excluded) keeps the gap to the lead car.
+# No minimap, no navigation; goes straight through intersections. Layer it on top of local.toml:
 #   uv run python -m opgta6.app.drive --config configs/local.toml --config configs/gta6_highway.toml --auto-engage --web-port 8080
-# 適用：有清楚車道線的大路（高速公路、跨海大橋、多線道幹道）。住宅區、沒有標線的路請用導航版。
+# For major roads with clear lane lines (highways, sea bridges, multi-lane arterials). For residential or unmarked roads use the navigation config.
 
 [perception]
-lateral_source = "openpilot"  # 只用 openpilot 的路徑；看不到車道線 → 軟性解除、平緩停車
-minimap = false               # 不需要導航線（也關掉小地圖的彎道限速與起步模式）
-openpilot_lane_on = 0.2       # 自車道兩線機率 > 0.2 才用 openpilot 的路徑（路口沒標線時它的無車道線路徑會亂轉，例如轉進加油站）
+lateral_source = "openpilot"  # openpilot path only; no lane lines -> soft disengage and gentle stop
+minimap = false               # no route line needed (also turns off minimap curve speed limits and launch mode)
+openpilot_lane_on = 0.2       # use openpilot's path only when ego-lane two-line probability > 0.2 (at unmarked intersections its laneless path wanders, e.g. into a gas station)
 openpilot_lane_off = 0.1
-openpilot_hold_fallback = true   # 看不到車道線 → 維持車頭方向直走（路口直走）、限速 5 m/s、最多 40 m
+openpilot_hold_fallback = true   # no lane lines -> hold heading straight (straight through intersections), 5 m/s limit, at most 40 m
 openpilot_hold_speed = 5.0
 openpilot_hold_max_m = 40.0
 openpilot_hold_max_s = 20.0
-openpilot_lowconf_lane = 0.2   # 自車道兩線機率 < 0.2（夜裡、沒標線）→ 車速上限 6 m/s，不要用 50 km/h 跟著亂飄的路徑衝
+openpilot_lowconf_lane = 0.2   # ego-lane two-line probability < 0.2 (night, no markings) -> 6 m/s speed cap instead of chasing a drifting path at 50 km/h
 openpilot_lowconf_speed = 6.0
 
 [safety]
-min_confidence = 0.0          # openpilot 路徑的信心用車道線機率表示 → 大路模式不以此擋啟用（仍要求模型輸出有效）
+min_confidence = 0.0          # openpilot path confidence is expressed as lane-line probability -> highway mode does not gate engagement on it (still requires valid model output)
 
 [longitudinal]
-v_cruise = 13.9               # 50 km/h；穩定後再往上調
+v_cruise = 13.9               # 50 km/h; raise once stable

@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""虛擬相機 A/B：同一段錄影用不同的視角設定 → openpilot 大模型（離線、和 modeld 同一個 pkl）→ 指標。
+"""Virtual camera A/B: the same recording with different view settings → the big openpilot model (offline, same pkl as modeld) → metrics.
 
-openpilot 唯一的視覺輸入就是虛擬相機，所以每個視角改動都先在錄影上量過再上線。
+openpilot's only visual input is the virtual camera, so every view change is measured on recordings before going live.
 
   uv run python tools/vcam_ab.py logs/opbridge_20261120_174225 --start 0 --frames 1200 --cond base x=3 x=5 bb
 
-條件（用 + 組合，例如 x=5+bb）：
-  base      現行設定：x_m 1.0、偏航補償（箭頭角從畫面重讀）
-  x=<m>     虛擬相機放在車身中心前 <m> 公尺
-  noyaw     不做偏航補償
-  bb        車輛直立平面（YOLO 框 → 豎在接地距離的平面，不再被地面投影壓扁）
-指標：
-  lane_p     兩條自車車道線機率平均（高 = 好）
-  lane_w     20 m 處車道寬中位數（m；GTA 一般 3.3–3.8）
-  jitter     2 s 處路徑橫向位置的逐張變化中位數（m；小 = 穩）
-  phantom    前方 25 m、±2.5 m 內 YOLO 完全沒看到車，模型卻報正前方（|y| < 1.5 m）5–25 m 有前車（prob > 0.5）的比例
-  recall     YOLO 看到本車道（|橫向| < 1 m）3–30 m 有車時，模型前車距離吻合（±max(5 m, 50%)）的比例
-  head_bias  車道角度對箭頭角的斜率（0 = 沒被鏡頭落後帶偏）
-  lead_scale 模型前車距離 ÷ YOLO 估的距離（中位數；1 = 尺度一致）
-  h_est      模型自己估的相機離地高度中位數（m；和虛擬相機高度一致 = 幾何自洽）
-條件 h=<m>：虛擬相機離地高度（現行 1.5 m）
-GPU：模型每張約 30–40 ms；openpilot 接合中（最新 run.jsonl active）就暫停（--no-guard 略過）。
+Conditions (combine with +, e.g. x=5+bb):
+  base      current settings: x_m 1.0, yaw compensation (arrow angle re-read from the image)
+  x=<m>     virtual camera <m> meters ahead of the body center
+  noyaw     no yaw compensation
+  bb        upright vehicle planes (YOLO box → a plane standing at the ground-contact distance, no longer squashed by the ground projection)
+Metrics:
+  lane_p     mean probability of the two ego lane lines (high = good)
+  lane_w     median lane width at 20 m (m; GTA is usually 3.3–3.8)
+  jitter     median frame-to-frame change of the path's lateral position at 2 s (m; small = stable)
+  phantom    fraction of frames where YOLO sees no car within 25 m ahead and ±2.5 m, yet the model reports a lead car (prob > 0.5) straight ahead (|y| < 1.5 m) at 5–25 m
+  recall     when YOLO sees a car in the ego lane (|lateral| < 1 m) at 3–30 m, fraction where the model's lead distance matches (±max(5 m, 50%))
+  head_bias  slope of lane angle against arrow angle (0 = not biased by camera lag)
+  lead_scale model lead distance ÷ YOLO-estimated distance (median; 1 = consistent scale)
+  h_est      median camera height above ground estimated by the model itself (m; equal to the virtual camera height = geometrically consistent)
+Condition h=<m>: virtual camera height above ground (currently 1.5 m)
+GPU: the model takes about 30–40 ms per frame; pauses while openpilot is engaged (latest run.jsonl active) (--no-guard skips this).
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def parse_cond(c: str) -> dict:
 
 
 def first_pass(drive: Path, start: int, n: int, rows, tms, meta, nearest, profile) -> list[dict]:
-    """錄影的每一張：YOLO（原始追尾畫面）→ 路徑上最近的車（AEB 的同一套）＋全部車輛框（billboard 用）、箭頭角。"""
+    """Every frame of the recording: YOLO (raw chase-camera image) → nearest car on the path (same code as AEB) + all vehicle boxes (for billboards), arrow angle."""
     import cv2
 
     from opgta6.vision.detector import ObjectDetector
@@ -101,9 +101,9 @@ def first_pass(drive: Path, start: int, n: int, rows, tms, meta, nearest, profil
         ego = ego or (0.40, 0.52, 0.60, 0.84)
         pitch = float(r.get("src_pitch") or 6.5)
         cam = AebCam(focal=chase.focal * w / chase.width, width=w, height=h, height_m=chase.height_m, pitch_deg=pitch)
-        # 參考答案：全部車輛的 (間距, 橫向)（AEB 的距離估計，走廊放寬到 ±10 m 才不會先被濾掉）
+        # reference answer: (gap, lateral) of every vehicle (AEB distance estimate; corridor widened to ±10 m so they are not filtered out first)
         allv = [(o.gap_m, o.lat_m) for o in obstacles(dets, ego, cam, wide) if o.name in ("car", "truck", "bus")]
-        near_any = any(g < 25.0 and abs(lat) < 2.5 for g, lat in allv)  # 前方 25 m、±2.5 m 內有任何車
+        near_any = any(g < 25.0 and abs(lat) < 2.5 for g, lat in allv)  # any car within 25 m ahead and ±2.5 m
         inlane = [g for g, lat in allv if abs(lat) < 1.0 and 3.0 <= g <= 30.0]
         out.append({"i": i, "t": meta[i]["t"], "v": float(r["v"]), "yaw": float(r["yaw"]), "row": r,
                     "gap": min(inlane) if inlane else None, "free": not near_any,
@@ -125,7 +125,7 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
     vspec = VCamSpec(x_m=cond["x_m"], height_m=cond["h_m"] or profile.vcam.height_m, pitch_deg=profile.vcam.pitch_deg)
     vc = VirtualCamera(chase, vspec, ego_boxes=profile.ego_boxes, temporal=True,
                        ego_rect=tuple(r0["ego_rect"]) if r0.get("ego_rect") else None)
-    front_m = 1.65 + 1.0  # OPGTA6_RADAR_TO_CAMERA（x_m = 1 時）＝ 車頭在車身中心前 2.65 m
+    front_m = 1.65 + 1.0  # OPGTA6_RADAR_TO_CAMERA (at x_m = 1) = the nose is 2.65 m ahead of the body center
     cap = cv2.VideoCapture(str(drive / "frames.mp4"))
     i0 = seg[0]["i"]
     for _ in range(i0):
@@ -145,7 +145,7 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
             vc.set_ego_rect(tuple(r["ego_rect"]), background=False)
         dt = 0.0 if last_t is None else min(0.2, max(0.0, s["t"] - last_t))
         last_t = s["t"]
-        if cond["yaw"]:  # 同 run.py _vcam_yaw：指數平滑、讀不到或 > 25° 就回到 0
+        if cond["yaw"]:  # same as run.py _vcam_yaw: exponential smoothing, back to 0 when unreadable or > 25°
             a = s["arrow"]
             vyaw = vyaw * 0.7 if a is None or abs(a) > 25.0 else vyaw + 0.5 * (a - vyaw)
         boxes = vc.billboard_boxes(s["dets"], s["ego"], bgr.shape[1], bgr.shape[0]) if cond["bb"] else None
@@ -158,7 +158,7 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
         raw = model.run({"img": fr, "big_img": fr}, {"img": M_main, "big_img": M_extra}, inputs)
         p = parser.parse_outputs({kk: raw[np.newaxis, v] for kk, v in model.output_slices.items()})
         lp = p["lane_lines_prob"][0, 1::2]
-        ll = p["lane_lines"][0]  # (4, 33, 2)：y、z（openpilot 座標：y 右正）
+        ll = p["lane_lines"][0]  # (4, 33, 2): y, z (openpilot coordinates: y right positive)
         y1 = np.interp(20.0, X_IDXS, ll[1, :, 0])
         y2 = np.interp(20.0, X_IDXS, ll[2, :, 0])
         head = math.degrees(math.atan2(0.5 * (np.interp(15.0, X_IDXS, ll[1, :, 0]) + np.interp(15.0, X_IDXS, ll[2, :, 0]))

@@ -36,6 +36,7 @@ PATCH_SET=(
   ".:0005-openpilot-turn-desire.patch"
   ".:0007-openpilot-lead-veto.patch"
   ".:0008-openpilot-stop-latch.patch"
+  ".:0009-openpilot-actuation-limits.patch"
 )
 BIG_URL="https://huggingface.co/commaai/openpilot_driving_models/resolve/main/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx"
 BIG_SHA256="404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4"
@@ -91,6 +92,10 @@ if [ "$SKIP_DEPS" = 0 ]; then
     say "openpilot dependencies (tools/setup_dependencies.sh)"
     (cd "$DIR" && ./tools/setup_dependencies.sh)
   fi
+  # opbridge runs inside openpilot's venv (it needs cereal/msgq) and also imports OpenCV and Core ML, which
+  # openpilot's own lock does not include. Same versions as this repository's uv.lock.
+  say "opbridge packages in openpilot's venv (OpenCV, Core ML)"
+  uv pip install --python "$DIR/.venv/bin/python" "opencv-contrib-python==5.1.0.95" "coremltools==9.0"
 fi
 
 # ---------------- 3. LFS ----------------

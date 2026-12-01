@@ -1,4 +1,4 @@
-"""卡住脫困狀態機：判定、各階段輸出、倒車方向、放棄條件。"""
+"""Stuck-recovery state machine: detection, per-stage outputs, reverse direction, give-up conditions."""
 
 from opgta6.control.recovery import RecoveryConfig, StuckRecovery
 from opgta6.protocol import BTN_R3
@@ -15,15 +15,15 @@ def run(rec: StuckRecovery, t0: float, t1: float, dt: float = 0.05, **kw):
 
 def test_detects_stuck_and_runs_phases_with_r3_and_counter_steer():
     rec = StuckRecovery(RecoveryConfig())
-    kw = dict(engaged=True, throttle_cmd=0.4, v_est=0.1, k_target=+0.02)  # 路徑在左
-    # 1.5 s 內還不算卡住
+    kw = dict(engaged=True, throttle_cmd=0.4, v_est=0.1, k_target=+0.02)  # path to the left
+    # not stuck yet within 1.5 s
     assert all(o is None for _, o in run(rec, 0.0, 1.45, **kw))
     seq = run(rec, 1.5, 7.5, **kw)
     phases = [o.phase if o else "idle" for _, o in seq]
     assert phases[0] == "stop"
     rev = [o for _, o in seq if o and o.phase == "reverse"]
     assert rev and all(o.buttons == BTN_R3 and o.brake > 0 and o.throttle == 0 for o in rev)
-    assert all(o.steer > 0 for o in rev)  # 路徑在左 → 倒車往右打（車頭往左轉）
+    assert all(o.steer > 0 for o in rev)  # path to the left -> steer right while reversing (nose turns left)
     assert "coast" in phases and "forward" in phases
     fwd = [o for _, o in seq if o and o.phase == "forward"]
     assert all(o.throttle > 0 and o.brake == 0 and o.buttons == 0 for o in fwd)
@@ -39,7 +39,7 @@ def test_moving_or_not_engaged_never_triggers():
 
 
 def _reverses(outs):
-    """每一次倒車：(開始時間, 方向盤, 倒了多久, 接著往前的方向盤, 往前多久)。"""
+    """Each reverse: (start time, steering, how long it reversed, the following forward steering, how long forward)."""
     res, prev, cur = [], None, None
     for t, o in outs:
         ph = o.phase if o else "idle"
@@ -56,28 +56,28 @@ def _reverses(outs):
 
 
 def test_repeated_attempts_escalate_on_the_same_side_then_switch_and_give_up():
-    # 同一起卡住（window_s 內）：第二次同一側、打更多、倒更久；第三次換邊打滿；第四次放棄
+    # same stuck event (within window_s): second try same side, more steering, longer reverse; third switches sides at full lock; fourth gives up
     cfg = RecoveryConfig(window_s=60.0, reverse_blocked_s=99.0)
     rec = StuckRecovery(cfg)
-    kw = dict(engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.0005)  # 路徑筆直
+    kw = dict(engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.0005)  # straight path
     outs = run(rec, 0, 60, **kw)
     r = _reverses(outs)
     assert len(r) >= 3
     (_, s1, d1, f1, fd1), (_, s2, d2, f2, fd2), (_, s3, d3, f3, fd3) = r[:3]
-    assert s1 > 0 and f1 < 0  # 第一次：倒車往右打（車頭往左）→ 往前往左繞
-    assert s2 > 0 and abs(s2) > abs(s1) and d2 > d1 + 1.0  # 第二次：同一側、更大、更久
+    assert s1 > 0 and f1 < 0  # first try: steer right while reversing (nose left) -> go around to the left going forward
+    assert s2 > 0 and abs(s2) > abs(s1) and d2 > d1 + 1.0  # second try: same side, larger, longer
     assert abs(f2) > abs(f1) and fd2 > fd1
-    assert s3 < 0 and abs(s3) >= 0.9  # 第三次：換另一側、接近打滿
+    assert s3 < 0 and abs(s3) >= 0.9  # third try: the other side, near full lock
     assert any(o and o.give_up for _, o in outs)
 
 
 def test_separate_incidents_on_a_straight_path_still_alternate_sides():
-    # 兩起卡住相隔超過 window_s：各自是第一次（不加大），筆直時左右交替
+    # two stuck events more than window_s apart: each is a first try (no escalation), alternating sides when straight
     cfg = RecoveryConfig(window_s=10.0, reverse_blocked_s=99.0)
     rec = StuckRecovery(cfg)
     stuck = dict(engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.0005)
     a = _reverses(run(rec, 0, 9, **stuck))
-    run(rec, 9, 25, engaged=True, throttle_cmd=0.3, v_est=8.0, k_target=0.0)  # 開走了
+    run(rec, 9, 25, engaged=True, throttle_cmd=0.3, v_est=8.0, k_target=0.0)  # drove off
     b = _reverses(run(rec, 25, 34, **stuck))
     assert a and b
     assert a[0][1] > 0 and b[0][1] < 0
@@ -87,7 +87,7 @@ def test_separate_incidents_on_a_straight_path_still_alternate_sides():
 def test_curved_path_keeps_the_route_side_for_two_attempts():
     cfg = RecoveryConfig(window_s=60.0, reverse_blocked_s=99.0)
     rec = StuckRecovery(cfg)
-    r = _reverses(run(rec, 0, 45, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=-0.02))  # 路徑在右
+    r = _reverses(run(rec, 0, 45, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=-0.02))  # path to the right
     assert len(r) >= 3
     assert r[0][1] < 0 and r[1][1] < 0 and r[2][1] > 0
 
@@ -97,23 +97,23 @@ def test_reverse_ends_early_when_blocked_behind():
     rec = StuckRecovery(cfg)
     outs = run(rec, 0, 5.0, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.0)
     n_rev = sum(1 for _, o in outs if o and o.phase == "reverse")
-    assert 0 < n_rev * 0.05 < 1.3  # 倒車約 1 s 就因為後面也擋住而結束（不是 3 s）
+    assert 0 < n_rev * 0.05 < 1.3  # reversing ends after about 1 s because it is blocked behind too (not 3 s)
 
 
 def test_turnaround_reverses_toward_route_side_without_counting_as_stuck():
     rec = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0))
-    assert rec.trigger_turnaround(0.0, k_target=+0.05)  # 路線在左後方
+    assert rec.trigger_turnaround(0.0, k_target=+0.05)  # route behind on the left
     outs = run(rec, 0.0, 6.0, engaged=True, throttle_cmd=0.0, v_est=0.5, k_target=0.0)
     rev = [o for _, o in outs if o and o.phase == "reverse"]
     fwd = [o for _, o in outs if o and o.phase == "forward"]
-    assert rev and all(o.steer > 0 and o.buttons == BTN_R3 for o in rev)  # 倒車往右打 → 車頭往左轉
-    assert fwd and all(o.steer < 0 for o in fwd)  # 往前往左打，繼續轉向路線
-    assert rec.turnarounds == 1 and rec.count == 0  # 不算卡住
+    assert rev and all(o.steer > 0 and o.buttons == BTN_R3 for o in rev)  # steer right while reversing -> nose turns left
+    assert fwd and all(o.steer < 0 for o in fwd)  # steer left going forward, continuing to turn toward the route
+    assert rec.turnarounds == 1 and rec.count == 0  # not counted as stuck
     assert not rec.trigger_turnaround(0.1, k_target=-0.05) or rec.phase != "idle"
 
 
 def _run_rear(rec: StuckRecovery, t0: float, t1: float, rear_fn, dt: float = 0.05, **kw):
-    """rear_fn(t) → 後方最近障礙物的距離（m，inf = 沒有）；偵測時間 = t（每個 tick 都有新的偵測）。"""
+    """rear_fn(t) -> distance to the nearest obstacle behind (m, inf = none); detection time = t (a new detection every tick)."""
     out = []
     t = t0
     while t < t1:
@@ -123,17 +123,17 @@ def _run_rear(rec: StuckRecovery, t0: float, t1: float, rear_fn, dt: float = 0.0
 
 
 def test_rear_obstacle_blocks_reversing_until_it_leaves():
-    """2026-11-21：掉頭倒車撞到工人 → 倒車前先往後看，後面有人就不倒，等他走開。"""
+    """2026-11-21: hit a worker while reversing in a turnaround -> look back before reversing; if someone is behind, don't reverse, wait for them to walk away."""
     rec = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0))
     assert rec.trigger_turnaround(0.0, k_target=+0.05)
-    # 後面 1.5 m 有人，2.5 s 後走開
+    # a person 1.5 m behind walks away after 2.5 s
     outs = _run_rear(rec, 0.0, 6.0, lambda t: 1.5 if t < 2.5 else float("inf"),
                      engaged=True, throttle_cmd=0.0, v_est=0.0, k_target=0.0)
     phases = [(t, o.phase if o else "idle") for t, o in outs]
     first_rev = next(t for t, ph in phases if ph == "reverse")
-    assert first_rev >= 2.5  # 人走開之前沒有倒車
+    assert first_rev >= 2.5  # no reversing before the person walks away
     assert any(ph == "rear_wait" for _, ph in phases)
-    # 煞停、等待、倒車全程按住 R3（往後看）；停住時不踩 L2（停住踩 L2 = 倒車）
+    # R3 (look back) held through braking, waiting and reversing; no L2 while stopped (L2 while stopped = reverse)
     early = [o for t, o in outs if o and o.phase in ("stop", "rear_wait")]
     assert early and all(o.buttons == BTN_R3 and o.brake == 0.0 and o.throttle == 0.0 for o in early)
     assert rec.rear_aborts == 1
@@ -150,25 +150,25 @@ def test_rear_obstacle_that_stays_cancels_the_reverse():
 def test_obstacle_appearing_behind_while_reversing_stops_the_car():
     rec = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0, reverse_s=3.0))
     assert rec.trigger_turnaround(0.0, k_target=+0.05)
-    # 後面一開始是空的，倒車 1 s 後有人走進倒車路徑（2 m）
+    # clear behind at first; 1 s into reversing a person walks into the reversing path (2 m)
     outs = _run_rear(rec, 0.0, 6.0, lambda t: float("inf") if t < 1.6 else 2.0,
                      engaged=True, throttle_cmd=0.0, v_est=1.5, k_target=0.0)
     phases = [o.phase if o else "idle" for _, o in outs]
     i_stop = phases.index("rear_stop")
     assert "reverse" in phases[:i_stop] and "reverse" not in phases[i_stop:]
     stop = [o for _, o in outs if o and o.phase == "rear_stop"]
-    assert stop and all(o.throttle > 0 and o.brake == 0 for o in stop)  # 倒退中踩 R2 = 煞車
+    assert stop and all(o.throttle > 0 and o.brake == 0 for o in stop)  # R2 while rolling backward = brake
     assert rec.rear_aborts == 1
 
 
 def test_frames_from_before_the_camera_turned_are_ignored():
-    """卡住時前面就是障礙物：按下 R3 之前（鏡頭還朝前）的偵測不能當成後方的。"""
+    """The obstacle is right in front when stuck: detections from before R3 is pressed (camera still facing forward) must not count as rear ones."""
     rec = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0))
     assert rec.trigger_turnaround(1.0, k_target=+0.05)
     outs = []
     t = 1.0
     while t < 4.0:
-        # 偵測結果固定是按 R3 之前（t=0.9）看到的前方 0.5 m 障礙物；之後的畫面才是後方（空的）
+        # the detection is fixed to the 0.5 m obstacle ahead seen before R3 was pressed (t=0.9); only later frames are the rear view (empty)
         rear = (0.9, 0.5) if t < 1.5 else (t, float("inf"))
         outs.append(rec.update(t, rear=rear, engaged=True, throttle_cmd=0.0, v_est=0.0, k_target=0.0))
         t += 0.05
@@ -177,23 +177,23 @@ def test_frames_from_before_the_camera_turned_are_ignored():
 
 
 def test_rear_view_confirmed_by_the_camera_turn():
-    """呼叫端給了「鏡頭確認朝後」的時間（小地圖箭頭轉過 120°）：那之後的偵測就算後方，不必等滿 look_settle_s；
-    鏡頭還沒轉過去之前，即使過了煞停時間也不倒車（最多等 rear_obs_wait_s）。"""
+    """The caller gives the time the camera was confirmed facing back (minimap arrow turned 120°): detections after that count as rear, no need to wait the full look_settle_s;
+    before the camera has turned, it doesn't reverse even after the braking time (waits at most rear_obs_wait_s)."""
     rec = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0, look_settle_s=5.0, rear_obs_wait_s=0.5))
     assert rec.trigger_turnaround(0.0, k_target=+0.05)
     outs = []
     t = 0.0
     while t < 3.0:
-        t_back = 0.8 if t >= 0.8 else None  # 按下 R3 後 0.8 s 鏡頭轉到車後
+        t_back = 0.8 if t >= 0.8 else None  # camera turns to the rear 0.8 s after R3 is pressed
         outs.append((t, rec.update(t, rear=(t, float("inf"), t_back), engaged=True, throttle_cmd=0.0, v_est=0.0,
                                    k_target=0.0)))
         t += 0.05
     first_rev = next(tt for tt, o in outs if o and o.phase == "reverse")
-    assert 0.8 <= first_rev < 1.0, first_rev  # 轉過去之後的第一張偵測就開始倒（不是 look_settle_s 的 5 s）
+    assert 0.8 <= first_rev < 1.0, first_rev  # starts reversing on the first detection after the turn (not after look_settle_s's 5 s)
 
 
 def test_turnaround_is_a_full_lock_k_turn():
-    """主動掉頭（路線在車後）：倒車、往前都打滿（K 字迴轉），往前那段比脫困長；卡住脫困維持原本的方向量。"""
+    """Deliberate turnaround (route behind the car): full lock both reversing and forward (K-turn), with a longer forward leg than recovery; stuck recovery keeps its original steering amounts."""
     cfg = RecoveryConfig(reverse_blocked_s=99.0)
     rec = StuckRecovery(cfg)
     assert rec.trigger_turnaround(0.0, k_target=+0.05)
@@ -203,7 +203,7 @@ def test_turnaround_is_a_full_lock_k_turn():
     assert rev and all(abs(o.steer) >= 0.9 and o.steer > 0 for o in rev)
     assert fwd and all(o.steer <= -0.9 for o in fwd)
     assert len(fwd) * 0.05 >= cfg.turnaround_forward_s - 0.1
-    # 一般卡住脫困：方向量不變
+    # normal stuck recovery: steering amounts unchanged
     rec2 = StuckRecovery(RecoveryConfig(reverse_blocked_s=99.0))
     outs2 = run(rec2, 0.0, 8.0, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.02)
     rev2 = [o for _, o in outs2 if o and o.phase == "reverse"]
@@ -211,7 +211,7 @@ def test_turnaround_is_a_full_lock_k_turn():
 
 
 def test_slow_heavy_start_is_not_stuck_while_the_speed_is_still_rising():
-    """重車以小油門起步：1.5 s 只到 0.4 m/s 但一直在加速 → 不是卡住（2026-11-21 第六十六輪：廂型貨車被誤判倒車）。"""
+    """A heavy vehicle launching with light throttle: only 0.4 m/s after 1.5 s but steadily accelerating -> not stuck (2026-11-21 run 66: a box van was wrongly sent into reverse)."""
     rec = StuckRecovery()
     t, outs = 0.0, []
     while t < 3.5:
@@ -221,7 +221,7 @@ def test_slow_heavy_start_is_not_stuck_while_the_speed_is_still_rising():
 
 
 def test_creeping_at_a_constant_low_speed_is_still_stuck():
-    """推著障礙物慢慢磨（車速固定 0.3 m/s、沒在加速）→ 1.5 s 照常判定卡住。"""
+    """Slowly grinding against an obstacle (speed fixed at 0.3 m/s, not accelerating) -> stuck after 1.5 s as usual."""
     rec = StuckRecovery()
     outs = run(rec, 0.0, 2.0, engaged=True, throttle_cmd=0.4, v_est=0.3, k_target=0.0)
     first = next(t for t, o in outs if o is not None)
@@ -229,7 +229,7 @@ def test_creeping_at_a_constant_low_speed_is_still_stuck():
 
 
 def test_very_slow_acceleration_is_stuck_after_the_cap():
-    """一直很慢地加速、4 s 了還沒到 0.6 m/s（爬不上路緣之類）→ 還是判定卡住。"""
+    """Accelerating very slowly and still under 0.6 m/s after 4 s (e.g. can't climb a curb) -> still stuck."""
     rec = StuckRecovery()
     t, first = 0.0, None
     while t < 5.0 and first is None:
@@ -240,7 +240,7 @@ def test_very_slow_acceleration_is_stuck_after_the_cap():
 
 
 def test_a_backward_flow_blip_at_the_start_does_not_hide_the_acceleration():
-    """第六十七輪實測：起步時光流量到 −0.7 m/s 的倒退（|v| 濾波到 0.4），之後才真的往前加速到 0.5 m/s。"""
+    """Measured in run 67: at launch optical flow read −0.7 m/s of backward motion (|v| filtered to 0.4), and only then did it really accelerate forward to 0.5 m/s."""
     rec = StuckRecovery()
     prof = [(10.3, 0.0), (10.6, 0.13), (10.7, 0.3), (10.8, 0.41), (10.9, 0.37), (11.0, 0.2), (11.1, 0.12),
             (11.3, 0.2), (11.4, 0.28), (11.5, 0.43), (11.7, 0.5), (11.85, 0.44), (12.0, 0.4), (12.3, 0.55)]
@@ -253,25 +253,25 @@ def test_a_backward_flow_blip_at_the_start_does_not_hide_the_acceleration():
 
 
 def test_coast_releases_r3_then_taps_it_to_bring_the_camera_back():
-    """倒車時按住 R3；滑停時先放開、再點一下（GTA 鏡頭停著不會自己從往後看轉回來）。往前推時不按。"""
+    """Hold R3 while reversing; while coasting, release it first and then tap it again (GTA's camera won't turn back from looking backward on its own while stopped). Not pressed during the forward push."""
     rec = StuckRecovery()
     outs = run(rec, 0.0, 9.0, engaged=True, throttle_cmd=0.4, v_est=0.0, k_target=0.02)
     i0 = next(i for i, (_, o) in enumerate(outs) if o is not None and o.phase == "coast")
     coast = []
-    for t, o in outs[i0:]:  # 只看第一次脫困的那段滑停
+    for t, o in outs[i0:]:  # only the coast stage of the first recovery
         if o is None or o.phase != "coast":
             break
         coast.append((t, o))
     t_c = coast[0][0]
     pressed = [t - t_c for t, o in coast if o.buttons == BTN_R3]
-    assert coast[0][1].buttons == 0  # 先放開
+    assert coast[0][1].buttons == 0  # released first
     assert pressed and 0.1 <= pressed[0] <= 0.25 and 0.3 <= pressed[-1] - pressed[0] <= 0.45
-    assert coast[-1][1].buttons == 0  # 進往前推之前已經放開
+    assert coast[-1][1].buttons == 0  # already released before entering the forward push
 
 
 def test_intermittent_pushing_without_moving_is_stuck():
-    """openpilot 的計畫每秒在加速／減速之間跳：推 1 s、放 1.5 s、推 1 s…（每次放開都超過 stuck_gap_s）。
-    車子一直沒動 → 累計推了 3 s 就判定卡住（第七十二輪：以前要 33 s）。"""
+    """openpilot's plan flips between accelerating and decelerating every second: push 1 s, release 1.5 s, push 1 s… (each release longer than stuck_gap_s).
+    The car never moves -> stuck once 3 s of pushing accumulate (run 72: it used to take 33 s)."""
     rec = StuckRecovery()
     t, first = 0.0, None
     while t < 20.0 and first is None:
@@ -283,7 +283,7 @@ def test_intermittent_pushing_without_moving_is_stuck():
 
 
 def test_intermittent_pushing_that_moves_the_car_is_not_stuck():
-    """一推就動（停走停走的車陣）：每次推完車速都超過 0.6 m/s → 累計歸零，不會誤判。"""
+    """Moves as soon as it pushes (stop-and-go traffic): speed exceeds 0.6 m/s after each push -> the accumulator resets, no false detection."""
     rec = StuckRecovery()
     t = 0.0
     while t < 30.0:
@@ -295,7 +295,7 @@ def test_intermittent_pushing_that_moves_the_car_is_not_stuck():
 
 
 def test_obstacle_side_picks_the_first_attempt_on_a_straight_path():
-    # 擋住的東西在右邊（side_hint > 0 = 往左繞）：倒車往右打（車頭往左），第二次同一側加大，第三次換邊
+    # the blocking object is on the right (side_hint > 0 = go around to the left): steer right while reversing (nose left), second try same side larger, third switches sides
     cfg = RecoveryConfig(window_s=60.0, reverse_blocked_s=99.0)
     for hint, first in ((1.0, 1.0), (-1.0, -1.0)):
         rec = StuckRecovery(cfg)
@@ -303,7 +303,7 @@ def test_obstacle_side_picks_the_first_attempt_on_a_straight_path():
         assert len(r) >= 3
         assert r[0][1] * first > 0 and r[1][1] * first > 0 and r[2][1] * first < 0
         assert abs(r[1][1]) > abs(r[0][1])
-    # 沒有提示：照舊左右交替的第一側（+1），不受上一個實例影響
+    # no hint: the usual first side of the alternation (+1), unaffected by the previous instance
     rec = StuckRecovery(cfg)
     r = _reverses(run(rec, 0, 9, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=0.0, side_hint=None))
     assert r and r[0][1] > 0
@@ -313,4 +313,4 @@ def test_obstacle_side_does_not_override_a_curved_route():
     cfg = RecoveryConfig(window_s=60.0, reverse_blocked_s=99.0)
     rec = StuckRecovery(cfg)
     r = _reverses(run(rec, 0, 9, engaged=True, throttle_cmd=0.5, v_est=0.0, k_target=-0.02, side_hint=1.0))
-    assert r and r[0][1] < 0  # 路徑在右 → 照路徑那一側，不聽障礙物的提示
+    assert r and r[0][1] < 0  # path to the right -> follow the path's side, ignore the obstacle hint

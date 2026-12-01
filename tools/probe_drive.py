@@ -1,16 +1,16 @@
-"""校準用探測：方向盤擺正、輕踩油門直線開一小段再煞停，錄下每張「新內容」原始影格＋送出的指令。
+"""Calibration probe: steering centered, light throttle in a straight line for a short distance, then brake to a stop, recording every raw frame with "new content" plus the commands sent.
 
   uv run python tools/probe_drive.py --throttle 0.3 --drive-s 4
-前提：rpbridge 在跑、車停在筆直的路上、前方約 50 m 淨空。
-接在 Mac 上的手把一動（bridge 回報人類接管）就立刻中止、交還控制。
-開始前會先輕推右搖桿，把閒置時的電影視角叫回來（自動駕駛不按任何按鈕）。
+Assumes: rpbridge is running, the car is parked on a straight road with about 50 m clear ahead.
+Any input on a controller connected to the Mac (the bridge reports a human override) aborts immediately and hands back control.
+Before starting it nudges the right stick to bring the camera back from the idle cinematic view (self-driving presses no buttons).
 
-輸出 logs/probe_YYYYmmdd_HHMMSS/：
-  frames.nv12   新內容影格（NV12、緊密排列、依序串接）
-  frames.jsonl  每張：idx、seq、t_capture_ns、t_source_ns
-  cmds.jsonl    每個控制 tick：t_ns、phase、steer、throttle、brake、override
-  meta.json     解析度、參數、各階段時間
-離線分析：uv run python tools/probe_analyze.py logs/probe_…
+Output in logs/probe_YYYYmmdd_HHMMSS/:
+  frames.nv12   new-content frames (NV12, tightly packed, concatenated in order)
+  frames.jsonl  per frame: idx, seq, t_capture_ns, t_source_ns
+  cmds.jsonl    per control tick: t_ns, phase, steer, throttle, brake, override
+  meta.json     resolution, parameters, phase timings
+Offline analysis: uv run python tools/probe_analyze.py logs/probe_…
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FrameDump(threading.Thread):
-    """背景執行緒：把每張新內容影格附加寫進 frames.nv12。"""
+    """Background thread: appends every new-content frame to frames.nv12."""
 
     def __init__(self, reader: FrameRingReader, out: Path) -> None:
         super().__init__(name="probe-dump", daemon=True)
@@ -51,12 +51,12 @@ class FrameDump(threading.Thread):
                     continue
                 src = f.t_source_ns or f.t_capture_ns
                 if src == self.last_src:
-                    continue  # 重複內容（30 fps 遊戲以 60 fps 串流）
+                    continue  # duplicate content (a 30 fps game streamed at 60 fps)
                 self.last_src = src
                 if self.wh is None:
                     self.wh = (f.width, f.height)
                 elif self.wh != (f.width, f.height):
-                    continue  # 串流中途換解析度：只保留第一種
+                    continue  # resolution changed mid-stream: keep only the first one
                 fb.write(f.data.tobytes())
                 fj.write(json.dumps({"idx": self.n, "seq": f.seq, "t_capture_ns": f.t_capture_ns, "t_source_ns": src}) + "\n")
                 self.n += 1
@@ -70,15 +70,15 @@ def main() -> None:
     ap.add_argument("--coast-s", type=float, default=1.0)
     ap.add_argument("--brake", type=float, default=0.5)
     ap.add_argument("--brake-s", type=float, default=1.5)
-    ap.add_argument("--steer", type=float, default=0.0, help="固定方向盤（-1 左 … +1 右）；預設擺正")
-    ap.add_argument("--no-wake", action="store_true", help="不先推右搖桿叫回鏡頭")
+    ap.add_argument("--steer", type=float, default=0.0, help="fixed steering (-1 left … +1 right); centered by default")
+    ap.add_argument("--no-wake", action="store_true", help="do not nudge the right stick first to wake the camera")
     args = ap.parse_args()
 
     out = ROOT / "logs" / time.strftime("probe_%Y%m%d_%H%M%S")
     out.mkdir(parents=True, exist_ok=False)
     rd = FrameRingReader(args.shm)
     if not rd.open(wait_s=3.0):
-        sys.exit("沒有影格：rpbridge 有在跑嗎？")
+        sys.exit("no frames: is rpbridge running?")
     tx = CommandSender(claim="probe_drive")
     tr = TelemetryReceiver(takeover=True).start()
 
@@ -104,7 +104,7 @@ def main() -> None:
     phases: dict[str, float] = {}
     with open(out / "cmds.jsonl", "w") as log:
         if not args.no_wake:
-            # 電影視角 → 任何輸入都會回到一般鏡頭；右搖桿來回推一下，鏡頭方向大致不變
+            # cinematic view → any input returns to the normal camera; push the right stick back and forth so the camera direction stays about the same
             hold(Pad(rx=stick_from_float(0.5)), 0.15, "wake", log, abort)
             hold(Pad(rx=stick_from_float(-0.5)), 0.15, "wake", log, abort)
             hold(Pad(), 1.0, "settle", log, abort)
@@ -121,9 +121,9 @@ def main() -> None:
         for name, pad, sec in plan:
             phases[name] = time.monotonic_ns()
             if not hold(pad, sec, name, log, abort):
-                print(f"人類接管（{abort[0]} 階段）→ 中止，交還控制")
+                print(f"human takeover (in {abort[0]} phase) → abort, handing back control")
                 break
-    # 停止送指令：bridge 100 ms 後 watchdog 回到人類／中立
+    # stop sending commands: after 100 ms the bridge watchdog returns to human/neutral
     time.sleep(0.3)
     dump.stop_evt.set()
     dump.join(timeout=3.0)
@@ -134,7 +134,7 @@ def main() -> None:
     (out / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False))
     tr.stop()
     rd.close()
-    print(f"錄了 {dump.n} 張新內容影格 → {out}")
+    print(f"recorded {dump.n} new-content frames → {out}")
 
 
 if __name__ == "__main__":

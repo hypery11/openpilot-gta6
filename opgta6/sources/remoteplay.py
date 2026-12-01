@@ -1,4 +1,4 @@
-"""Remote Play 影像來源：讀 rpbridge（或模擬器）寫入的共享記憶體影格環。"""
+"""Remote Play video source: reads the shared-memory frame ring written by rpbridge (or the simulator)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from ..types import Frame
 
 
 class ShmSource:
-    """FrameSource：/rpb_frames（NV12）。bridge 重啟時會自動重新附掛。"""
+    """FrameSource: /rpb_frames (NV12). Re-attaches automatically when the bridge restarts."""
 
     def __init__(self, shm_name: str = SHM_DEFAULT_NAME, name: str = "remoteplay") -> None:
         self.shm_name = shm_name
@@ -26,7 +26,7 @@ class ShmSource:
             self._writer_pid = self.reader.writer_pid
         f = self.reader.wait(timeout_s)
         if f is None and not self.reader.writer_alive(max_age_s=1.0):
-            # writer 可能重啟（新的共享記憶體區段）：關掉，下次重新附掛
+            # the writer may have restarted (new shared-memory segment): close it and re-attach next time
             self.reader.close()
             self.reader = FrameRingReader(self.shm_name)
         return f

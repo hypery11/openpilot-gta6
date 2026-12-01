@@ -1,4 +1,4 @@
-"""uv run python -m opgta6.sim [--res 1280x720] [--camera chase|hood] [--show] …（完整參數見 --help）"""
+"""uv run python -m opgta6.sim [--res 1280x720] [--camera chase|hood] [--show] ... (see --help for all options)"""
 
 import sys
 

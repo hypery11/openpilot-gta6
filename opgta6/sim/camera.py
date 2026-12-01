@@ -1,7 +1,7 @@
-"""針孔相機：追尾鏡頭／引擎蓋鏡頭的內外參、投影、近平面裁切與地面單應性矩陣。
+"""Pinhole camera: intrinsics/extrinsics, projection, near-plane clipping and ground homography for the chase / hood cameras.
 
-世界座標：x 東、y 北、z 上（公尺）；相機座標：X 右、Y 下、Z 前（OpenCV 慣例）。
-預設值依 docs/ARCHITECTURE.md「模擬器 HUD 與鏡頭預設」。
+World coordinates: x east, y north, z up (meters); camera coordinates: X right, Y down, Z forward (OpenCV convention).
+Defaults follow docs/ARCHITECTURE.md, "Simulator HUD and camera defaults".
 """
 
 from __future__ import annotations
@@ -14,28 +14,28 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CameraSpec:
-    """相機擺位。forward：相機相對車身中心的前後位置（+ 前），追尾鏡頭為負值。"""
+    """Camera placement. forward: camera position fore/aft relative to the body center (+ forward); negative for the chase camera."""
 
     mode: str
     hfov_deg: float
     height: float
-    pitch_deg: float  # 俯角（向下為正）
+    pitch_deg: float  # pitch (positive down)
     forward: float
-    yaw_tau_s: float  # 偏航跟隨延遲（GTA 追尾鏡頭的「慢半拍」；0 = 剛性固定）
+    yaw_tau_s: float  # yaw follow lag (the GTA chase camera's "half-beat delay"; 0 = rigidly fixed)
 
     @staticmethod
     def chase() -> "CameraSpec":
-        """追尾鏡頭：車後 6.0 m、離地 2.2 m、俯角 8°、HFOV 70°，偏航有一點延遲。"""
+        """Chase camera: 6.0 m behind the car, 2.2 m above ground, 8 deg pitch down, 70 deg HFOV, slight yaw lag."""
         return CameraSpec("chase", 70.0, 2.2, 8.0, -6.0, 0.25)
 
     @staticmethod
     def hood(car_length: float = 4.6) -> "CameraSpec":
-        """引擎蓋鏡頭：車頭位置、離地 1.2 m、俯角 0°、HFOV 60°，與車身剛性固定。"""
+        """Hood camera: at the front of the car, 1.2 m above ground, 0 deg pitch, 60 deg HFOV, rigidly fixed to the body."""
         return CameraSpec("hood", 60.0, 1.2, 0.0, 0.5 * car_length, 0.0)
 
     @staticmethod
     def by_name(name: str, car_length: float = 4.6) -> "CameraSpec":
-        """chase | hood，可加覆寫：chase:h=3.1,back=9.6,pitch=9.3,hfov=70,tau=0.25（GTA6 追尾鏡頭幾何）。"""
+        """chase | hood, with optional overrides: chase:h=3.1,back=9.6,pitch=9.3,hfov=70,tau=0.25 (GTA6 chase camera geometry)."""
         import dataclasses
 
         base, _, opts = name.partition(":")
@@ -44,20 +44,20 @@ class CameraSpec:
         elif base == "hood":
             spec = CameraSpec.hood(car_length)
         else:
-            raise ValueError(f"未知鏡頭模式：{name}（chase|hood[:h=,back=,pitch=,hfov=,tau=]）")
+            raise ValueError(f"unknown camera mode: {name} (chase|hood[:h=,back=,pitch=,hfov=,tau=])")
         keys = {"h": "height", "back": "forward", "pitch": "pitch_deg", "hfov": "hfov_deg", "tau": "yaw_tau_s"}
         kw = {}
         for item in filter(None, opts.split(",")):
             k, _, v = item.partition("=")
             if k.strip() not in keys:
-                raise ValueError(f"鏡頭參數 {k} 不認得（可用 {', '.join(keys)}）")
+                raise ValueError(f"unknown camera parameter {k} (available: {', '.join(keys)})")
             val = float(v)
             kw[keys[k.strip()]] = -val if k.strip() == "back" else val
         return dataclasses.replace(spec, **kw) if kw else spec
 
 
 class Camera:
-    """內參固定、外參每張影格更新的針孔相機。"""
+    """Pinhole camera with fixed intrinsics and extrinsics updated every frame."""
 
     def __init__(self, spec: CameraSpec, width: int, height: int) -> None:
         self.spec = spec
@@ -69,55 +69,55 @@ class Camera:
         self.sin_t, self.cos_t = math.sin(th), math.cos(th)
         self.set_pose(0.0, 0.0, 0.0)
 
-    # ---------------- 內參 ----------------
+    # ---------------- intrinsics ----------------
     @property
     def K(self) -> np.ndarray:
         return np.array([[self.f, 0, self.cx], [0, self.f, self.cy], [0, 0, 1.0]])
 
     @property
     def horizon_v(self) -> float:
-        """地平線所在的影像列（無滾轉 → 水平線）。"""
+        """Image row of the horizon (no roll -> horizontal line)."""
         return self.cy - self.f * self.sin_t / self.cos_t
 
     def row_ground_distance(self, v: np.ndarray | float) -> np.ndarray:
-        """影像列 v 對應的地面「前方距離」（相機偏航方向；地平線以上為 inf）。"""
+        """Ground "distance ahead" for image row v (along the camera yaw; inf above the horizon)."""
         v = np.asarray(v, dtype=np.float64)
-        ang = np.arctan((v - self.cy) / self.f) + math.atan2(self.sin_t, self.cos_t)  # 低於水平的角度
+        ang = np.arctan((v - self.cy) / self.f) + math.atan2(self.sin_t, self.cos_t)  # angle below horizontal
         with np.errstate(divide="ignore"):
             return np.where(ang > 1e-6, self.h / np.tan(np.maximum(ang, 1e-6)), np.inf)
 
     def row_for_distance(self, dist: float) -> float:
-        """地面前方距離 dist 對應的影像列。"""
+        """Image row for a ground distance ahead dist."""
         ang = math.atan2(self.h, dist) - math.atan2(self.sin_t, self.cos_t)
         return self.cy + self.f * math.tan(ang)
 
-    # ---------------- 外參 ----------------
+    # ---------------- extrinsics ----------------
     def set_pose(self, x: float, y: float, yaw: float) -> None:
-        """相機位置（地面投影 x, y；高度固定 spec.height）與偏航。"""
+        """Camera position (ground projection x, y; height fixed at spec.height) and yaw."""
         self.px, self.py, self.yaw = x, y, yaw
         self.cos_y, self.sin_y = math.cos(yaw), math.sin(yaw)
 
     def to_cam(self, x, y, z=0.0):
-        """世界點（陣列或純量）→ 相機座標 (X, Y, Z)。"""
+        """World points (array or scalar) -> camera coordinates (X, Y, Z)."""
         dx = x - self.px
         dy = y - self.py
         dz = z - self.h
-        a = dx * self.cos_y + dy * self.sin_y  # 前方
-        b = -dx * self.sin_y + dy * self.cos_y  # 左方
+        a = dx * self.cos_y + dy * self.sin_y  # forward
+        b = -dx * self.sin_y + dy * self.cos_y  # left
         return -b, -a * self.sin_t - dz * self.cos_t, a * self.cos_t - dz * self.sin_t
 
     def dir_to_cam(self, dx, dy, dz=0.0):
-        """世界方向向量（不含平移）→ 相機座標。"""
+        """World direction vectors (no translation) -> camera coordinates."""
         a = dx * self.cos_y + dy * self.sin_y
         b = -dx * self.sin_y + dy * self.cos_y
         return -b, -a * self.sin_t - dz * self.cos_t, a * self.cos_t - dz * self.sin_t
 
     def forward_dist(self, x, y):
-        """世界點在相機偏航方向上的前方距離（地面）。"""
+        """Ground distance ahead of world points along the camera yaw."""
         return (x - self.px) * self.cos_y + (y - self.py) * self.sin_y
 
     def project(self, X, Y, Z):
-        """相機座標 → 像素（呼叫者需保證 Z > 0）。"""
+        """Camera coordinates -> pixels (caller must ensure Z > 0)."""
         return self.cx + self.f * X / Z, self.cy + self.f * Y / Z
 
     def project_world(self, x, y, z=0.0):
@@ -126,9 +126,9 @@ class Camera:
         return u, v, Z
 
     def ground_homography(self) -> np.ndarray:
-        """3×3 G：齊次地面座標 (x, y, 1) → 齊次像素。影像→地面用 inv(G)。"""
+        """3x3 G: homogeneous ground coordinates (x, y, 1) -> homogeneous pixels. Use inv(G) for image -> ground."""
         c, s = self.cos_y, self.sin_y
-        # a = c·x + s·y + a0；X = s·x − c·y + x0
+        # a = c·x + s·y + a0; X = s·x − c·y + x0
         a_row = np.array([c, s, -(c * self.px + s * self.py)])
         x_row = np.array([s, -c, -s * self.px + c * self.py])
         y_row = -self.sin_t * a_row + np.array([0.0, 0.0, self.h * self.cos_t])
@@ -154,10 +154,10 @@ class Camera:
 
 
 def clip_polygon(P: np.ndarray, coef: tuple[float, float, float, float]) -> np.ndarray | None:
-    """Sutherland–Hodgman：以單一平面 a·X + b·Y + c·Z + d ≥ 0 裁切多邊形。
+    """Sutherland-Hodgman: clip a polygon against a single plane a*X + b*Y + c*Z + d >= 0.
 
-    P 形狀 (3, N)（相機座標）。全在內側回傳原陣列；全在外側回傳 None。
-    非凸多邊形裁切後可能出現沿裁切線的退化邊，偶奇填色下不影響結果。
+    P has shape (3, N) (camera coordinates). Returns the original array if fully inside; None if fully outside.
+    Clipping a non-convex polygon may leave degenerate edges along the clip line; with even-odd fill this doesn't affect the result.
     """
     a, b, c, d = coef
     g = a * P[0] + b * P[1] + c * P[2] + d
@@ -179,7 +179,7 @@ def clip_polygon(P: np.ndarray, coef: tuple[float, float, float, float]) -> np.n
 
 
 def clip_planes(near: float, guard_tan: float) -> list[tuple[float, float, float, float]]:
-    """近平面 Z ≥ near，加上左右防護平面 |X| ≤ guard_tan·Z（避免像素座標過大）。"""
+    """Near plane Z >= near, plus left/right guard planes |X| <= guard_tan*Z (keeps pixel coordinates from growing too large)."""
     return [(0.0, 0.0, 1.0, -near), (-1.0, 0.0, guard_tan, 0.0), (1.0, 0.0, guard_tan, 0.0)]
 
 

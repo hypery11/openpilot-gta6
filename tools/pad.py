@@ -1,13 +1,13 @@
-"""手動送手把輸入（經 rpbridge，AUTOPILOT 旗標）：上下車、開地圖、設導航點、慢慢挪車都用這個。
+"""Send controller input by hand (through rpbridge, AUTOPILOT flag): for getting in/out of cars, opening the map, setting waypoints, nudging the car.
 
-  uv run python tools/pad.py press triangle            # 按三角形 0.15 s（上下車）
-  uv run python tools/pad.py press cross --hold 0.5    # 按住 ×
-  uv run python tools/pad.py stick lx=-0.6 r2=0.25 --hold 1.5   # 左打方向、輕踩油門 1.5 秒
+  uv run python tools/pad.py press triangle            # press triangle for 0.15 s (get in/out)
+  uv run python tools/pad.py press cross --hold 0.5    # hold ×
+  uv run python tools/pad.py stick lx=-0.6 r2=0.25 --hold 1.5   # steer left with light throttle for 1.5 s
   uv run python tools/pad.py seq "press touchpad; wait 1.5; stick ly=0.8 --hold 0.6; press cross; press circle"
-  加 --snap out.png：最後存一張畫面
+  add --snap out.png: save one frame at the end
 
-按鈕要在 rpbridge 的 --allow-buttons 白名單裡才會真的送出（Options、PS 鍵預設不開放）。
-接在 Mac 上的手把一動就中止。
+Buttons are only sent if they are in rpbridge's --allow-buttons whitelist (Options and PS are not allowed by default).
+Any input on a controller connected to the Mac aborts.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ BUTTONS = {
 
 class Pad:
     def __init__(self, claim: str = "pad") -> None:
-        """claim：鎖檔裡記錄的控制程式名字（tools/road_operator.py 用 "operator"）。"""
+        """claim: the controller name recorded in the lock file (tools/road_operator.py uses "operator")."""
         self.tx = CommandSender(claim=claim)
         self.tr = TelemetryReceiver(takeover=True).start()
 
@@ -43,7 +43,7 @@ class Pad:
         while time.monotonic() < t_end:
             tel, _ = self.tr.latest()
             if tel is not None and tel.override:
-                print("人類接管 → 中止")
+                print("human takeover → abort")
                 return False
             self.tx.send(pad, P.CMD_AUTOPILOT)
             time.sleep(1 / 60)
@@ -68,18 +68,18 @@ def parse_stick(items: list[str]) -> P.Pad:
         elif k in BUTTONS:
             pad.buttons |= BUTTONS[k] if x else 0
         else:
-            raise SystemExit(f"不認得 {k}")
+            raise SystemExit(f"unknown {k}")
     return pad
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="pad", epilog='seq "<step>; <step>"：依序執行多個步驟；--snap out.png：最後存一張畫面')
+    ap = argparse.ArgumentParser(prog="pad", epilog='seq "<step>; <step>": run several steps in order; --snap out.png: save one frame at the end')
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("press")
     b.add_argument("button", choices=sorted(BUTTONS))
     b.add_argument("--hold", type=float, default=0.15)
     s = sub.add_parser("stick")
-    s.add_argument("axes", nargs="+", help="lx=-0.5 ly=0 rx=… r2=0.3 l2=… 或按鈕名=1")
+    s.add_argument("axes", nargs="+", help="lx=-0.5 ly=0 rx=… r2=0.3 l2=… or button_name=1")
     s.add_argument("--hold", type=float, default=0.5)
     w = sub.add_parser("wait")
     w.add_argument("seconds", type=float)
@@ -93,7 +93,7 @@ def run(pad: Pad, a: argparse.Namespace) -> bool:
     if a.cmd == "stick":
         ok = pad.hold(parse_stick(a.axes), a.hold)
         return ok and pad.release()
-    pad.release(a.seconds)  # 等待時持續送中立（避免 watchdog 來回切換）
+    pad.release(a.seconds)  # keep sending neutral while waiting (avoids the watchdog toggling back and forth)
     return True
 
 
@@ -104,7 +104,7 @@ def snap(path: str) -> None:
 
     rd = FrameRingReader()
     if not rd.open(wait_s=2.0):
-        print("沒有影格")
+        print("no frames")
         return
     f = None
     t_end = time.monotonic() + 0.4
@@ -114,7 +114,7 @@ def snap(path: str) -> None:
             f = g
     if f is not None:
         cv2.imwrite(path, f.bgr())
-        print(f"畫面 → {path}")
+        print(f"frame → {path}")
     rd.close()
 
 
@@ -125,8 +125,8 @@ def main() -> None:
         i = argv.index("--snap")
         snap_path = argv[i + 1]
         argv = argv[:i] + argv[i + 2:]
-    # 先把所有步驟解析完（--help、打錯參數在這裡就結束），確定要送手把了才搶控制權：
-    # 搶控制權會關掉正在跑的控制程式（例如輔助駕駛待命的 opbridge）
+    # parse every step first (--help and bad arguments exit here); only take control once we are sure to send input:
+    # taking control stops the running controller (e.g. an opbridge waiting in assist mode)
     ap = parser()
     if argv and argv[0] == "seq":
         if len(argv) < 2:

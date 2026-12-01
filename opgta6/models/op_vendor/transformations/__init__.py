@@ -1,1 +1,1 @@
-"""openpilot common/transformations 的複本（見上層 op_vendor/__init__.py）。"""
+"""Copy of openpilot common/transformations (see op_vendor/__init__.py one level up)."""

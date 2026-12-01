@@ -1,13 +1,13 @@
-"""傳統車道線偵測：逆透視（鳥瞰）→ 白／黃色＋局部對比（邊緣對）遮罩 → 滑動視窗 → 二次擬合。
+"""Classic lane line detection: inverse perspective (bird's-eye) -> white/yellow + local contrast (edge pair) mask -> sliding windows -> quadratic fit.
 
-輸出（自車座標，x 向前、y 向左）：
-- lateral_offset_m：車道中心相對自車（自車中心 x = 0 處）的橫向位置，左正（車道中心在車子左邊 → 正）
-- heading_rad：車道方向相對車頭，左正
-- curvature：車道曲率 1/m，左正
-與 opgta6/control/lateral.py 的 lane_to_path 慣例一致：y(x) = offset + tan(heading)·x + ½·curvature·x²。
+Outputs (ego coordinates, x forward, y left):
+- lateral_offset_m: lateral position of the lane center relative to the ego car (at ego center x = 0), left positive (lane center left of the car -> positive)
+- heading_rad: lane direction relative to the car heading, left positive
+- curvature: lane curvature 1/m, left positive
+Consistent with the lane_to_path convention in opgta6/control/lateral.py: y(x) = offset + tan(heading)·x + ½·curvature·x².
 
-追尾鏡頭下自車會擋住畫面下方中央：依 CameraModel 投影出自車外形，鳥瞰圖中被擋住的格點不採用；
-車子正前方約 3–15 m 被車身擋住，滑動視窗會沿斜率外插跨過這段空白。
+With the chase camera the ego car blocks the bottom center of the picture: the ego shape is projected with CameraModel and blocked grid points in the bird's-eye view are ignored;
+about 3-15 m directly ahead of the car is hidden by the body, and the sliding windows extrapolate along the slope across that gap.
 """
 
 from __future__ import annotations
@@ -25,59 +25,59 @@ from .camera_model import BEVGrid, CameraModel, EgoCarBox, exclusion_mask
 
 @dataclass
 class LaneConfig:
-    # 鳥瞰範圍與解析度（自車座標）
+    # Bird's-eye extent and resolution (ego coordinates)
     x_range_m: tuple[float, float] = (-2.0, 50.0)
     y_half_m: float = 8.0
     res_x_m: float = 0.25
     res_y_m: float = 0.05
-    # 局部對比（標線比兩側路面亮）：與左右各 side_dist_m 外、寬 side_width_m 的帶狀平均比較
+    # Local contrast (markings brighter than the road on both sides): compare with band means side_dist_m out to each side, side_width_m wide
     side_dist_m: float = 0.5
     side_width_m: float = 0.2
     contrast_min: float = 18.0
-    # 顏色（OpenCV HSV）
+    # Colors (OpenCV HSV)
     white_s_max: int = 70
     white_v_min: int = 120
     yellow_h: tuple[int, int] = (12, 40)
     yellow_s_min: int = 60
     yellow_v_min: int = 90
     use_yellow: bool = True
-    # 垂直物體造成的放射狀條紋
+    # Radial streaks caused by vertical objects
     remove_radial: bool = True
     radial_tol_deg: float = 6.0
     radial_min_angle_deg: float = 8.0
     radial_min_len_m: float = 2.0
-    # 滑動視窗
+    # Sliding windows
     n_windows: int = 15
     window_half_m: float = 0.55
     min_pix_window: int = 4
-    refine_half_m: float = 0.35  # 第二階段：沿擬合曲線的搜尋帶半寬
+    refine_half_m: float = 0.35  # second stage: half-width of the search band along the fitted curve
     refine_iters: int = 2
-    # 車道模型
+    # Lane model
     lane_width_m: float = 3.5
     lane_width_range: tuple[float, float] = (2.6, 4.8)
-    base_search_m: float = 3.2  # 初始搜尋時，左右線距自車中心最多幾公尺
-    # 擬合
+    base_search_m: float = 3.2  # initial search: max distance of the left/right lines from the ego center (m)
+    # Fitting
     min_line_pix: int = 25
-    min_support_m: float = 6.0  # 支撐點 x 範圍下限
-    quad_min_support_m: float = 18.0  # 支撐範圍小於此值只做一次擬合
-    c2_reg: float = 2e3  # 二次項的脊迴歸懲罰（短支撐時避免亂彎）
-    x_eval_m: float = 0.0  # 在哪個 x 評估偏移與航向（自車中心）
-    # 近處權重：x 超過第一個可見距離後，權重 1 / (1 + ((x − x_vis) / fit_decay_m)²)。
-    # 道路常是「直線接圓弧」，單一個二次式擬合不了整段；控制需要的是近處，遠處只當形狀參考。
+    min_support_m: float = 6.0  # minimum x extent of support points
+    quad_min_support_m: float = 18.0  # support extent below this -> linear fit only
+    c2_reg: float = 2e3  # ridge penalty on the quadratic term (avoids wild bending with short support)
+    x_eval_m: float = 0.0  # x at which offset and heading are evaluated (ego center)
+    # Near-field weight: beyond the first visible distance, weight 1 / (1 + ((x − x_vis) / fit_decay_m)²).
+    # Roads are often "straight into arc", which one quadratic can't fit end to end; control needs the near part, the far part is only a shape reference.
     fit_decay_m: float = 20.0
-    width_update_tol_m: float = 0.6  # 量到的車道寬與設定值差太多就不更新（避免錯配時漂移）
+    width_update_tol_m: float = 0.6  # don't update if the measured lane width differs too much from the setting (avoids drift on mismatches)
     width_update_min_support_m: float = 15.0
-    # 排除區
+    # Exclusion zones
     hud_rects_norm: list[tuple[float, float, float, float]] = field(default_factory=lambda: [(0.0, 0.70, 0.19, 1.0)])
     extra_polys_norm: list[list[tuple[float, float]]] = field(default_factory=list)
-    # 時間
-    width_alpha: float = 0.05  # 車道寬 EMA
-    max_lost_frames: int = 10  # 連續失敗幾張後丟掉先驗
+    # Timing
+    width_alpha: float = 0.05  # lane width EMA
+    max_lost_frames: int = 10  # drop the prior after this many consecutive failed frames
 
 
 @dataclass
 class LaneLine:
-    coef: np.ndarray  # (c0, c1, c2)：y = c0 + c1·x + c2·x²
+    coef: np.ndarray  # (c0, c1, c2): y = c0 + c1·x + c2·x²
     n_pix: int
     x_min: float
     x_max: float
@@ -101,7 +101,7 @@ class LaneResult:
     center_coef: np.ndarray | None = None
     reason: str = ""
     ms: float = 0.0
-    bev_mask: np.ndarray | None = None  # 鳥瞰特徵遮罩（除錯用）
+    bev_mask: np.ndarray | None = None  # bird's-eye feature mask (debugging)
 
     @property
     def offset_m(self) -> float | None:
@@ -121,7 +121,7 @@ class LaneResult:
 
 
 class LaneDetector:
-    """process(bgr) → LaneResult；draw(img, result) 疊圖。相機參數由 CameraModel 提供（預設模擬器追尾鏡頭）。"""
+    """process(bgr) -> LaneResult; draw(img, result) overlays it. Camera parameters come from CameraModel (default: simulator chase camera)."""
 
     def __init__(self, cam: CameraModel | None = None, cfg: LaneConfig | None = None, car: EgoCarBox | None = None) -> None:
         self.cfg = cfg or LaneConfig()
@@ -132,7 +132,7 @@ class LaneDetector:
         self.lane_w = self.cfg.lane_width_m
         self.lost = 0
 
-    # ------------------------------------------------------------ 幾何快取
+    # ------------------------------------------------------------ geometry cache
     def _setup(self, w: int, h: int) -> None:
         if self._key == (w, h):
             return
@@ -142,13 +142,13 @@ class LaneDetector:
         self.bev: BEVGrid = cam.bev(c.x_range_m, (-c.y_half_m, c.y_half_m), c.res_x_m, c.res_y_m)
         img_valid = exclusion_mask(cam, self.car, c.hud_rects_norm, c.extra_polys_norm)
         bv = self.bev.valid_mask(img_valid)
-        # 外擴一點，避開自車邊緣與畫面邊緣的假邊
+        # Expand slightly to avoid false edges at the ego car and picture edges
         self.bev_valid = cv2.erode(bv, np.ones((3, 5), np.uint8))
         self.xs = self.bev.x_of_row(np.arange(self.bev.rows))
         self.ys = self.bev.y_of_col(np.arange(self.bev.cols))
         self.side_px = max(1, int(round(c.side_dist_m / c.res_y_m)))
         self.side_w = max(1, int(round(c.side_width_m / c.res_y_m)))
-        # 自車車道兩側（|y| ≤ 2.5 m）第一個大致可見的 x：追尾鏡頭下約 20 m（更近的被車身擋住）
+        # First roughly visible x on both sides of the ego lane (|y| <= 2.5 m): about 20 m with the chase camera (closer is hidden by the body)
         center_cols = np.abs(self.ys) <= 2.5
         vis = (self.bev_valid[:, center_cols] > 0).mean(axis=1)
         ok_rows = np.flatnonzero(vis > 0.5)
@@ -157,9 +157,9 @@ class LaneDetector:
         self.win_mids = 0.5 * (self.win_edges[:-1] + self.win_edges[1:])
         self._key = (w, h)
 
-    # ------------------------------------------------------------ 特徵
+    # ------------------------------------------------------------ features
     def features(self, bgr: np.ndarray, boxes: list[np.ndarray] | None = None) -> np.ndarray:
-        """鳥瞰特徵遮罩（uint8 0/255）：白或黃，且比左右兩側的路面亮（成對邊緣）。"""
+        """Bird's-eye feature mask (uint8 0/255): white or yellow, and brighter than the road on both sides (paired edges)."""
         c = self.cfg
         bev = self.bev.warp(bgr)
         hsv = cv2.cvtColor(bev, cv2.COLOR_BGR2HSV)
@@ -185,7 +185,7 @@ class LaneDetector:
         if c.remove_radial:
             out = self._remove_radial_streaks(out)
         if boxes:
-            # 其他車輛（YOLO 框）在鳥瞰圖中會被拉長成假線 → 遮掉
+            # Other vehicles (YOLO boxes) get stretched into false lines in the bird's-eye view -> mask them out
             h, w = bgr.shape[:2]
             bm = np.zeros((h, w), np.uint8)
             for b in boxes:
@@ -195,9 +195,9 @@ class LaneDetector:
         return out
 
     def _remove_radial_streaks(self, mask: np.ndarray) -> np.ndarray:
-        """垂直的物體（路邊反光柱、路燈、行人）在鳥瞰圖裡會被拉成「從相機地面點放射出去」的長條。
-        連通元件的主軸與「相機 → 元件中心」的射線方向幾乎一致、又明顯偏離正前方 → 視為垂直物體，移除。
-        自車車道的標線在正前方附近（射線偏角小），不會被這條規則誤刪。"""
+        """Vertical objects (roadside reflector posts, street lights, pedestrians) are stretched in the bird's-eye view into streaks "radiating from the camera's ground point".
+        A connected component whose principal axis nearly matches the ray "camera -> component center" and clearly deviates from straight ahead -> treated as a vertical object and removed.
+        Ego-lane markings are near straight ahead (small ray angle), so this rule doesn't remove them by mistake."""
         c = self.cfg
         n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         if n <= 1:
@@ -216,8 +216,8 @@ class LaneDetector:
         det = sxx * syy - sxy * sxy
         disc = np.sqrt(np.maximum(tr * tr / 4 - det, 0.0))
         l1, l2 = tr / 2 + disc, np.maximum(tr / 2 - disc, 1e-6)
-        th_c = 0.5 * np.arctan2(2 * sxy, sxx - syy)  # 主軸方向（相對 x 軸）
-        th_r = np.arctan2(my, mx - self.cam.C[0])  # 相機 → 元件中心的射線
+        th_c = 0.5 * np.arctan2(2 * sxy, sxx - syy)  # principal axis direction (relative to the x axis)
+        th_r = np.arctan2(my, mx - self.cam.C[0])  # ray from camera -> component center
         length = 4.0 * np.sqrt(np.maximum(l1, 0.0))
         bad = (
             (np.abs(np.sin(th_c - th_r)) < math.sin(math.radians(c.radial_tol_deg)))
@@ -232,7 +232,7 @@ class LaneDetector:
         out[bad[lab]] = 0
         return out
 
-    # ------------------------------------------------------------ 擬合
+    # ------------------------------------------------------------ fitting
     def _fit(self, x: np.ndarray, y: np.ndarray) -> LaneLine | None:
         c = self.cfg
         if len(x) < c.min_line_pix:
@@ -244,7 +244,7 @@ class LaneDetector:
         A = np.stack([np.ones_like(x), x, x * x], axis=1)
         if not quad:
             A = A[:, :2]
-        # 二次項脊迴歸：在法方程式加上懲罰（以 x 的尺度正規化）
+        # Ridge regression on the quadratic term: add a penalty to the normal equations (normalized by the x scale)
         wx = self._wx(x)
         Aw = A * wx[:, None]
         AtA = Aw.T @ A
@@ -258,13 +258,13 @@ class LaneDetector:
         return LaneLine(coef, int(len(x)), x_min, x_max, rms)
 
     def _wx(self, x: np.ndarray) -> np.ndarray:
-        """近處權重（第一個可見距離以內為 1）。"""
+        """Near-field weight (1 within the first visible distance)."""
         d = np.maximum(np.asarray(x, dtype=np.float64) - self.x_vis, 0.0) / self.cfg.fit_decay_m
         return 1.0 / (1.0 + d * d)
 
     def _joint(self, px: np.ndarray, py: np.ndarray, L: LaneLine, R: LaneLine) -> tuple[LaneLine | None, LaneLine | None]:
-        """左右線平行的車道模型：各自的截距、共用的斜率與二次項。虛線那一側借實線的形狀。
-        某一側的殘差明顯過大 → 只回傳另一側。"""
+        """Lane model with parallel left/right lines: separate intercepts, shared slope and quadratic term. The dashed side borrows the solid line's shape.
+        If one side's residual is clearly too large -> return only the other side."""
         c = self.cfg
         curL, curR = L, R
         for half in (0.5, c.refine_half_m):
@@ -278,7 +278,7 @@ class LaneDetector:
             x = np.concatenate([px[sl], px[sr]])
             y = np.concatenate([py[sl], py[sr]])
             isl = np.concatenate([np.ones(nl), np.zeros(nr)])
-            # 每條線總權重相當（像素多的實線不會完全主導，但仍提供形狀）
+            # Each line gets comparable total weight (a solid line with more pixels doesn't fully dominate, but still provides the shape)
             wts = np.concatenate([np.full(nl, 1.0 / math.sqrt(nl)), np.full(nr, 1.0 / math.sqrt(nr))]) * np.sqrt(self._wx(x))
             quad = float(x.max() - x.min()) >= c.quad_min_support_m
             cols = [isl, 1.0 - isl, x] + ([x * x] if quad else [])
@@ -302,8 +302,8 @@ class LaneDetector:
         return curL, curR
 
     def _sibling(self, px: np.ndarray, py: np.ndarray, ln: LaneLine, delta: float) -> LaneLine | None:
-        """平行車道假設：沿用 ln 的形狀（斜率、二次項），在 ln + delta 附近找另一條線，只估截距。
-        虛線像素少、滑動視窗容易走偏，借實線的形狀就穩定得多。"""
+        """Parallel-lane assumption: reuse ln's shape (slope, quadratic term) and look for another line near ln + delta, estimating only the intercept.
+        Dashed lines have few pixels and sliding windows drift easily; borrowing the solid line's shape is much more stable."""
         c = self.cfg
         shape = ln.coef[1] * px + ln.coef[2] * px * px
         sel = np.abs(py - (ln.coef[0] + delta + shape)) <= 0.6
@@ -330,7 +330,7 @@ class LaneDetector:
             ln = self._refine(px, py, ln) if ln is not None else None
             if ln is not None:
                 cands.append(ln)
-        # 最可信的兩條線各往左右平移一個車道寬，找平行的另一條（虛線）
+        # Shift the two most trustworthy lines one lane width left and right to find the parallel other line (dashed)
         ranked = sorted(cands, key=lambda ln: -(ln.n_pix * (ln.x_max - ln.x_min)) / (1.0 + 10.0 * ln.rms_m))
         for ln in ranked[:2]:
             for delta in (self.lane_w, -self.lane_w):
@@ -340,7 +340,7 @@ class LaneDetector:
         return self._select_pair(cands)
 
     def _plausible(self, left: LaneLine | None, right: LaneLine | None) -> tuple[LaneLine | None, LaneLine | None]:
-        """自車車道的左右線：位置（左線在 0.15..base_search_m、右線對稱）、寬度、平行度都要合理。"""
+        """Left and right lines of the ego lane: position (left line within 0.15..base_search_m, right line symmetric), width and parallelism must all be reasonable."""
         c = self.cfg
         x0 = c.x_eval_m
         if left is not None and not (0.15 < float(left.y_at(x0)) < c.base_search_m):
@@ -363,7 +363,7 @@ class LaneDetector:
 
     def _walk(self, py: np.ndarray, order: range, yc: float, slope: float, last_x: float | None,
               keep: list[np.ndarray]) -> tuple[float, float, float | None]:
-        """沿 order 的視窗逐一找像素；找不到就沿斜率外插。回傳最後的（y, 斜率, x）。"""
+        """Find pixels window by window along order; extrapolate along the slope if none are found. Returns the final (y, slope, x)."""
         c = self.cfg
         mids = self.win_mids
         for i in order:
@@ -385,8 +385,8 @@ class LaneDetector:
         return yc, slope, last_x
 
     def _sliding(self, py: np.ndarray, y0: float, x0: float) -> np.ndarray:
-        """滑動視窗：從 x0 所在的視窗（y≈y0）先往前走到最遠，再從起點往後走到最近
-        （往後走沿用往前學到的斜率）。沒有像素的視窗沿斜率外插（車身遮擋、虛線間隔）。回傳像素索引。"""
+        """Sliding windows: from the window containing x0 (y≈y0), walk forward to the farthest, then from the start backward to the nearest
+        (the backward walk reuses the slope learned going forward). Windows without pixels extrapolate along the slope (body occlusion, dash gaps). Returns pixel indices."""
         n = self.cfg.n_windows
         i0 = int(np.clip(np.searchsorted(self.win_edges, x0) - 1, 0, n - 1))
         keep: list[np.ndarray] = []
@@ -406,7 +406,7 @@ class LaneDetector:
         return cur
 
     def _base_candidates(self, px: np.ndarray, py: np.ndarray) -> tuple[list[float], float]:
-        """第一個可見帶（x_vis 起 15 m）的橫向直方圖峰值 → 候選線的起始 y；回傳（候選, 帶的中心 x）。"""
+        """Horizontal histogram peaks of the first visible band (15 m from x_vis) -> candidate line start y; returns (candidates, band center x)."""
         c = self.cfg
         xa = self.x_vis
         band = (px >= xa) & (px <= xa + 15.0)
@@ -429,7 +429,7 @@ class LaneDetector:
         return out[:6], xa + 7.5
 
     def _select_pair(self, cands: list[LaneLine]) -> tuple[LaneLine | None, LaneLine | None]:
-        """從所有候選線（各自外插到 x_eval）挑出自車所在車道的左右線。"""
+        """From all candidate lines (each extrapolated to x_eval), pick the left and right lines of the ego lane."""
         c = self.cfg
         x0 = c.x_eval_m
         lefts = [ln for ln in cands if 0.15 < ln.y_at(x0) < c.base_search_m]
@@ -450,7 +450,7 @@ class LaneDetector:
             return best
         L = min(lefts, key=lambda ln: float(ln.y_at(x0)), default=None)
         R = max(rights, key=lambda ln: float(ln.y_at(x0)), default=None)
-        # 只留比較可信的一條（另一條由車道寬推出）
+        # Keep only the more trustworthy line (the other is derived from the lane width)
         if L is not None and R is not None:
             if L.n_pix / (1 + 10 * L.rms_m) >= R.n_pix / (1 + 10 * R.rms_m):
                 R = None
@@ -458,7 +458,7 @@ class LaneDetector:
                 L = None
         return L, R
 
-    # ------------------------------------------------------------ 主流程
+    # ------------------------------------------------------------ main flow
     def reset(self) -> None:
         self.prior = (None, None)
         self.lane_w = self.cfg.lane_width_m
@@ -473,7 +473,7 @@ class LaneDetector:
         px, py = self._pixels(mask)
         res = LaneResult(False, bev_mask=mask)
 
-        # 像素依視窗分箱（滑動視窗只看自己那一箱）
+        # Bin pixels by window (each sliding window looks only at its own bin)
         bins = np.clip(np.searchsorted(self.win_edges, px) - 1, 0, c.n_windows - 1)
         order = np.argsort(bins, kind="stable")
         counts = np.bincount(bins, minlength=c.n_windows)
@@ -484,15 +484,15 @@ class LaneDetector:
         left: LaneLine | None = None
         right: LaneLine | None = None
         if pl is not None or pr is not None:
-            # 追蹤模式：沿上一張的曲線搜尋
+            # Tracking mode: search along the previous frame's curve
             left = self._refine(px, py, pl) if pl is not None else None
             right = self._refine(px, py, pr) if pr is not None else None
             if left is not None and right is not None:
                 left, right = self._joint(px, py, left, right)
             left, right = self._plausible(left, right)
         if left is None or right is None:
-            # 初始化（或追蹤只剩一條線時重找）：第一個可見帶的每個峰值各跑一次滑動視窗，
-            # 擬合後外插到自車位置再挑左右線
+            # Initialization (or re-search when tracking has only one line left): run a sliding window from each peak of the first visible band,
+            # fit, extrapolate to the ego position, then pick the left and right lines
             il, ir = self._initialize(px, py)
             if il is not None and ir is not None:
                 il, ir = self._joint(px, py, il, ir)
@@ -531,7 +531,7 @@ class LaneDetector:
         res.left, res.right, res.center_coef = left, right, center
         res.confidence = self._confidence(left, right)
         res.valid = res.confidence > 0.05
-        # 下一張的先驗：只沿用找到的線；只找到一條時另一條由車道寬推出
+        # Prior for the next frame: reuse only lines that were found; if only one was found, derive the other from the lane width
         if left is not None and right is None:
             right_p = LaneLine(left.coef - np.array([self.lane_w, 0, 0]), 0, left.x_min, left.x_max, 1.0)
             self.prior = (left, right_p)
@@ -561,7 +561,7 @@ class LaneDetector:
             return float(0.5 * (ql + qr) * (0.6 + 0.4 * par))
         return float(0.6 * max(ql, qr))
 
-    # ------------------------------------------------------------ 疊圖
+    # ------------------------------------------------------------ overlay
     def draw(self, img: np.ndarray, res: LaneResult) -> np.ndarray:
         if self._key is None:
             return img
@@ -588,7 +588,7 @@ class LaneDetector:
             )
         else:
             txt = f"lane -- {res.reason}"
-        org = (int(0.2 * w), h - 34)  # 小地圖（左下）右邊
+        org = (int(0.2 * w), h - 34)  # right of the minimap (bottom left)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
         return img

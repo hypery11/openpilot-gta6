@@ -1,6 +1,6 @@
-"""模擬器命令列：python -m opgta6.sim 跑完印摘要、Ctrl-C 正常結束、參數檢查、結束後清掉共享記憶體。
+"""Simulator CLI: python -m opgta6.sim prints a summary when done, exits cleanly on Ctrl-C, checks arguments, and removes shared memory on exit.
 
-使用 shm "opgta6_sim_test" 與埠 47201/47202/47203（不用預設值）。
+Uses shm "opgta6_sim_test" and ports 47201/47202/47203 (not the defaults).
 """
 
 import signal
@@ -20,7 +20,7 @@ ARGS = ["--shm", "opgta6_sim_test", "--cmd-port", "47201", "--telem-port", "4720
 
 @pytest.fixture(scope="module", autouse=True)
 def _serialize():
-    # 同一台機器上可能有別人也在跑整套測試：用檔案鎖排隊（共用 opgta6_sim_test 與 47201–47203）
+    # someone else may be running the full suite on the same machine: queue on a file lock (opgta6_sim_test and 47201-47203 are shared)
     with exclusive_resource("opgta6_sim_test"):
         yield
 
@@ -34,9 +34,9 @@ def test_cli_duration_prints_summary_and_cleans_up():
     assert r.returncode == 0, r.stderr
     out = r.stdout
     print(out)
-    for key in ("結束摘要", "行駛距離", "平均速度", "橫向誤差", "路外", "渲染"):
+    for key in ("opgta6.sim summary", "distance", "avg speed", "lateral error", "off road", "render"):
         assert key in out
-    assert not FrameRingReader("opgta6_sim_test").open()  # 結束時已 unlink
+    assert not FrameRingReader("opgta6_sim_test").open()  # unlinked on exit
 
 
 def test_cli_sigint_exits_cleanly():
@@ -49,7 +49,7 @@ def test_cli_sigint_exits_cleanly():
         if p.poll() is None:
             p.kill()
     assert p.returncode == 0, err
-    assert "opgta6.sim：1280x720 chase" in out and "結束摘要" in out
+    assert "opgta6.sim: 1280x720 chase" in out and "opgta6.sim summary" in out
 
 
 def test_cli_rejects_bad_args():

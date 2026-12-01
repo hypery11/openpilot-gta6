@@ -1,4 +1,4 @@
-"""openpilot 整合的周邊：ONNX metadata 解析、output_slices 安全反序列化、疊圖、LFS 指標、20 Hz 重新取樣。"""
+"""openpilot integration helpers: ONNX metadata parsing, safe deserialization of output_slices, overlay drawing, LFS pointer check, 20 Hz resampling."""
 
 from __future__ import annotations
 
@@ -79,10 +79,10 @@ def test_draw_overlay_any_resolution(size: tuple[int, int]) -> None:
     img = np.full((h, w, 3), 60, np.uint8)
     out = drv.draw(img, res, show_views=True, show_horizon=True, hud_extra=["test"])
     assert out is img and out.shape == (h, w, 3) and out.dtype == np.uint8
-    # 路徑在畫面下半部中央附近（路面）
+    # the path is near the bottom-center of the frame (road surface)
     lower = img[h // 2 :, w // 4 : 3 * w // 4].astype(int)
     assert np.abs(lower - 60).sum() > 0
-    # stock 樣式也能畫
+    # the stock style can be drawn too
     draw_overlay(np.full((h, w, 3), 60, np.uint8), res, drv.cam, path_style="stock")
 
 

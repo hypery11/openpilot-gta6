@@ -1,13 +1,13 @@
-"""comma 風格的 openpilot 模型疊圖（OpenCV）。
+"""comma-style openpilot model overlay (OpenCV).
 
-照 openpilot UI（selfdrive/ui/onroad/model_renderer.py）的畫法：
-- 路徑：沿 plan 左右各 0.9 m 的多邊形，畫在路面（相機軌跡往下 height_m）；
-  "stock" 樣式是綠色漸層（STOCK_PATH_GRADIENT），"accel" 樣式依 plan 加速度上色
-  （openpilot 縱向控制時的樣式：綠 = 加速、黃 = 定速、紅 = 減速）。
-- 車道線：白色，透明度 = clip(prob, 0, 0.7)；路緣：紅色，透明度 = clip(1 - std, 0, 1)。
-- 最遠畫到 clip(路徑長度, 10, 100) m；有前車時路徑停在前車前面。
-- 前車：黃框紅底的 V 形標記，越近 / 接近越快越不透明。
-另外加上：文字 HUD、曲率條（左轉往左長）、模型兩個視角的取景框與地平線（調 FOV / pitch 用）。
+Follows how the openpilot UI (selfdrive/ui/onroad/model_renderer.py) draws:
+- Path: polygon 0.9 m to each side of the plan, drawn on the road surface (camera trajectory lowered by height_m);
+  the "stock" style is a green gradient (STOCK_PATH_GRADIENT), the "accel" style is colored by plan acceleration
+  (openpilot's style under longitudinal control: green = accelerating, yellow = constant speed, red = decelerating).
+- Lane lines: white, alpha = clip(prob, 0, 0.7); road edges: red, alpha = clip(1 - std, 0, 1).
+- Drawn out to clip(path length, 10, 100) m; with a lead car the path stops in front of it.
+- Lead car: yellow-outlined red chevron, more opaque the closer it is / the faster it approaches.
+Additions: text HUD, curvature bar (grows left for left turns), the model's two view frames and the horizon (for tuning FOV / pitch).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
 PATH_HALF_WIDTH = 0.9
 
-# STOCK_PATH_GRADIENT（RGBA, stops 0 / 0.5 / 1；t = 從畫面底部往上的比例）
+# STOCK_PATH_GRADIENT (RGBA, stops 0 / 0.5 / 1; t = fraction from the bottom of the picture upward)
 _STOCK_STOPS = np.array([0.0, 0.5, 1.0])
 _STOCK_RGBA = np.array([[13, 248, 122, 102], [114, 255, 92, 89], [114, 255, 92, 0]], dtype=np.float32)
 
@@ -41,7 +41,7 @@ def _line_polygon(
     cam: CameraModel, line_calib: np.ndarray, half_width: float, z_off: float, max_idx: int, max_dist: float,
     allow_invert: bool = True, clip: tuple[float, float, float, float] | None = None,
 ) -> np.ndarray:
-    """openpilot ModelRenderer._map_line_to_polygon：3D 線 → 2D 多邊形（左邊往前、右邊往回）。"""
+    """openpilot ModelRenderer._map_line_to_polygon: 3D line -> 2D polygon (left side forward, right side back)."""
     if line_calib.shape[0] == 0:
         return np.empty((0, 2), np.float32)
     pts = line_calib[: max_idx + 1]
@@ -64,7 +64,7 @@ def _line_polygon(
     lp, rp = lp[ok], rp[ok]
     if lp.shape[0] < 2:
         return np.empty((0, 2), np.float32)
-    if not allow_invert:  # 上坡時路徑在畫面上往回折，只留單調往上的部分
+    if not allow_invert:  # uphill the path folds back on screen; keep only the part that rises monotonically
         keep = lp[:, 1] == np.minimum.accumulate(lp[:, 1])
         lp, rp = lp[keep], rp[keep]
         if lp.shape[0] < 2:
@@ -73,7 +73,7 @@ def _line_polygon(
 
 
 def _blend_poly(img: np.ndarray, poly: np.ndarray, rgba_rows: np.ndarray | tuple, shift: int = 4) -> None:
-    """在 img（BGR）上以 alpha 混色填多邊形。rgba_rows：固定 (r,g,b,a) 或每列 (H, 4)。"""
+    """Alpha-blend a filled polygon onto img (BGR). rgba_rows: a fixed (r,g,b,a) or per-row (H, 4)."""
     if poly.shape[0] < 3:
         return
     H, W = img.shape[:2]
@@ -106,7 +106,7 @@ def _stock_gradient(H: int) -> np.ndarray:
 
 
 def _accel_gradient(H: int, path_poly: np.ndarray, n_left: int, accel_x: np.ndarray) -> np.ndarray | None:
-    """openpilot _update_path_gradient：沿路徑依加速度決定色相（HSL），透明度依畫面高度。"""
+    """openpilot _update_path_gradient: hue (HSL) along the path from acceleration, alpha from screen height."""
     ys = path_poly[:n_left, 1]
     n = min(len(ys), len(accel_x))
     if n < 2:
@@ -129,7 +129,7 @@ def _accel_gradient(H: int, path_poly: np.ndarray, n_left: int, accel_x: np.ndar
 
 
 def _chevron(img: np.ndarray, pt: tuple[float, float], d_rel: float, v_rel: float, scale: float) -> None:
-    """openpilot _update_lead_vehicle / _draw_lead_indicator。"""
+    """openpilot _update_lead_vehicle / _draw_lead_indicator."""
     H, W = img.shape[:2]
     fill_alpha = 0.0
     if d_rel < 40.0:
@@ -161,14 +161,14 @@ def _text(img: np.ndarray, lines: list[str], org: tuple[int, int], scale: float)
 
 
 def _curvature_bar(img: np.ndarray, curvature: float, scale: float, full_scale: float = 0.02) -> None:
-    """畫面下方的曲率條：左轉往左長、右轉往右長（滿格 = full_scale 1/m，即半徑 50 m）。"""
+    """Curvature bar at the bottom: grows left for left turns, right for right turns (full = full_scale 1/m, i.e. 50 m radius)."""
     H, W = img.shape[:2]
     cx, y = W // 2, H - int(18 * scale)
     half = int(W * 0.18)
     hh = max(3, int(5 * scale))
     cv2.rectangle(img, (cx - half, y - hh), (cx + half, y + hh), (40, 40, 40), -1)
     frac = float(np.clip(curvature / full_scale, -1, 1))
-    end = int(cx - frac * half)  # 左正 → 往左（畫面 u 減少）
+    end = int(cx - frac * half)  # left positive -> grow left (u decreases on screen)
     color = (80, 220, 80) if abs(frac) < 0.99 else (60, 60, 255)
     cv2.rectangle(img, (min(cx, end), y - hh), (max(cx, end), y + hh), color, -1)
     cv2.line(img, (cx, y - 2 * hh), (cx, y + 2 * hh), (255, 255, 255), max(1, int(scale)))
@@ -190,9 +190,9 @@ def draw_overlay(
     hud_extra: list[str] | None = None,
     hud_org: tuple[float, float] = (10.0, 10.0),
 ) -> np.ndarray:
-    """把 OPResult 畫在 img_bgr（來源影格，任何解析度）上，回傳同一個陣列。
+    """Draw an OPResult on img_bgr (source frame, any resolution) and return the same array.
 
-    show_views：畫出模型 narrow（青）/ wide（黃）視角在原圖上的取景框；show_horizon：calib 地平線。
+    show_views: draw the model's narrow (cyan) / wide (yellow) view frames on the source image; show_horizon: calib horizon.
     """
     H, W = img_bgr.shape[:2]
     cam_img = cam.scaled(W, H)
@@ -200,8 +200,8 @@ def draw_overlay(
     h = cam.height_m
     clip = (-500.0 * scale, -500.0 * scale, W + 500.0 * scale, H + 500.0 * scale)
 
-    # ego → calib（openpilot UI 直接用 calib 座標畫）
-    path_c = ego_to_calib(result.plan_xyz, 0.0)  # 路徑：相機軌跡（z_off = height 再往下畫到路面）
+    # ego -> calib (the openpilot UI draws directly in calib coordinates)
+    path_c = ego_to_calib(result.plan_xyz, 0.0)  # path: camera trajectory (z_off = height, drawn further down onto the road)
     lanes_c = ego_to_calib(np.concatenate([result.lane_lines, result.lane_lines_z[..., None]], -1), h)
     edges_c = ego_to_calib(np.concatenate([result.road_edges, result.road_edges_z[..., None]], -1), h)
 
@@ -220,7 +220,7 @@ def draw_overlay(
         if len(hz) >= 2:
             cv2.polylines(img_bgr, [np.round(hz).astype(np.int32)], False, (255, 0, 255), max(1, int(scale)), cv2.LINE_AA)
 
-    # 車道線與路緣
+    # Lane lines and road edges
     for i in range(lanes_c.shape[0]):
         prob = float(result.lane_line_probs[i])
         poly = _line_polygon(cam_img, lanes_c[i], lane_half_width_m * max(prob, 0.2), 0.0, max_idx, max_dist, clip=clip)
@@ -230,7 +230,7 @@ def draw_overlay(
         poly = _line_polygon(cam_img, edges_c[i], lane_half_width_m, 0.0, max_idx, max_dist, clip=clip)
         _blend_poly(img_bgr, poly, (255, 0, 0, 255 * alpha))
 
-    # 路徑（有前車就停在前車前）
+    # Path (stops in front of the lead car if there is one)
     lead = result.lead
     pmax = max_dist
     if lead is not None:
@@ -244,7 +244,7 @@ def draw_overlay(
             grad = _accel_gradient(H, poly, poly.shape[0] // 2, result.plan_a[:, 0])
         _blend_poly(img_bgr, poly, grad if grad is not None else _stock_gradient(H))
 
-    # 前車
+    # Lead car
     if lead is not None:
         d = float(lead.x[0])
         idx = _path_length_idx(path_x, d)
@@ -270,14 +270,14 @@ def draw_overlay(
         lines = [line1, line2, line3, line4]
         if hud_extra:
             lines += hud_extra
-        # hud_org 以 720p 為基準（左上角）；drive.py 的 HUD 左上角有狀態文字 → 由呼叫端往下挪
+        # hud_org is based on 720p (top-left); drive.py's HUD has status text in the top-left -> the caller moves it down
         _text(img_bgr, lines, (int(hud_org[0] * scale), int(hud_org[1] * scale)), scale)
         _curvature_bar(img_bgr, result.desired_curvature, scale)
     return img_bgr
 
 
 def draw_model_inputs(new_img: np.ndarray) -> np.ndarray:
-    """把 new_img (2, 6, 128, 256) 還原成兩張 512×256 BGR 並排（除錯用：看模型實際看到什麼）。"""
+    """Unpack new_img (2, 6, 128, 256) into two side-by-side 512x256 BGR images (debugging: see what the model actually sees)."""
     outs = []
     for v in range(new_img.shape[0]):
         c = new_img[v]
@@ -289,7 +289,7 @@ def draw_model_inputs(new_img: np.ndarray) -> np.ndarray:
 
 
 def summarize(result: "OPResult") -> dict[str, Any]:
-    """單行記錄用的摘要。"""
+    """One-line summary for logging."""
     return {
         "step": result.step,
         "curv": round(result.desired_curvature, 5),

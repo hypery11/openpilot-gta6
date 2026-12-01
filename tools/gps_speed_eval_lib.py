@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""車速真值：OCR 小地圖左上的導航剩餘距離（GTA6「X.XX 公里」／「NNN 公尺」）→ 10 s 窗口回歸出真實車速，
-和 opbridge 錄影裡的車速估計（即時值、只用光流、只用模型里程計、兩者平均）比較。
+"""Ground-truth speed: OCR the remaining navigation distance at the top left of the minimap (GTA6 "X.XX" kilometers / "NNN" meters) → regress the true speed over 10 s windows,
+and compare it with the speed estimates in the opbridge recording (live value, optical flow only, model odometry only, mean of the two).
 
   uv run python tools/gps_speed_eval.py logs/opbridge_XXXX
 
-注意：導航重算路線時剩餘距離會跳（看起來像高速），10 m 解析度 → 10 s 窗口約 ±1 m/s。需要 tesseract。
+Note: the remaining distance jumps when navigation reroutes (looks like high speed); 10 m resolution → about ±1 m/s over a 10 s window. Needs tesseract.
 """
 import re, subprocess, tempfile, os
 import cv2, numpy as np
@@ -17,7 +17,7 @@ def read_label(bgr, thr=215):
     xs = np.where(cols > 0)[0]
     if len(xs) < 5:
         return None
-    # 由左往右找第一個寬度 ≥ 6 px 的空白：數字結束、「公里／公尺」開始
+    # scan left to right for the first gap ≥ 6 px wide: the digits end and the unit (kilometers/meters) begins
     end = None
     run = 0
     for x in range(xs[0], xs[-1] + 1):
