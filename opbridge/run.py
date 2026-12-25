@@ -68,6 +68,7 @@ from opbridge.opready import wait_until_ready  # noqa: E402
 from opbridge.routeodo import RouteSpeedGuard, TrueSpeedRatio, SpeedScaleCalibrator, load_ratio, load_scale  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
 from opbridge.redlight import LIGHT_M, GreenLight  # noqa: E402
+from opbridge.sideroad import SideRoad  # noqa: E402
 from opbridge.supervisor import (  # noqa: E402
     BendAway,
     BlindBesideRoute,
@@ -88,7 +89,7 @@ from opbridge.supervisor import (  # noqa: E402
     route_shift,
     keep_explains,
 )
-from opbridge.mapscale import MapScale  # noqa: E402
+from opbridge.mapscale import SCALE, MapScale  # noqa: E402
 from opbridge.mapstart import MapStart  # noqa: E402
 from opbridge.turnassist import (ForwardEnd, KeepAssist, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
                                  )
@@ -470,6 +471,9 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.stop_wish = StopWish()  # openpilot is braking to a stop before a turn: the turn waits
         self.red_hold = RedHold()  # openpilot has stopped at a red light: no throttle
         self.passing = PassingTraffic()  # vehicles driving past us during a start hold (vision thread)
+        # before the first drive: does a road join ours ahead on the minimap? Without a junction no red spot is our light
+        self.side_road = None if self.nav_minimap is None else SideRoad(self.nav_minimap, SCALE[0])
+        self.no_side_road = False
         self.start_place = StartPlace(S["ego_finder"])  # our car's place before it was measured driving (on-foot check)
         self.want_light = False  # the vision thread looks for a red light
         self.red_light_t = -1e9  # when it last saw one
@@ -890,7 +894,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                     self.turn.phase == "approach" and self.turn.dist is not None and self.turn.dist <= LIGHT_M)))
             lo = self.sm["radarState"].leadOne
             was_red = self.red_hold.holding
-            red_t = -1e9 if self.in_junction else self.red_light_t
+            red_t = self._red_seen_t()
             if now >= self.escape_stop_until and self.red_hold.update(now, v, bool(sd.active) and not self.gas_override and not self.recovery.active, self._model_waits(v),
                                     float(self.sm["modelV2"].action.desiredAcceleration), red_t,
                                     bool(lo.present) and float(lo.dRel) < 40.0 and float(lo.vLead) > 1.5,

@@ -53,6 +53,6 @@ sleep 3
 echo "[simtest] profile $PROFILE, e2e $E2E, ${DUR} s, cruise $CRUISE, sim extra '$SIM_EXTRA', run.py $* (logs $OUT)"
 "$ROOT/opbridge/run.sh" --live --drive --cruise-kph "$CRUISE" --throttle-max 0.8 --engage-gate off --engage-delay-s 1.0 \
   --duration-s "$DUR" "$@" > "$OUT/run.log" 2>&1 || echo "[simtest] run.py exited non-zero (see $OUT/run.log)" >&2
-D="$(ls -td "$ROOT"/logs/opbridge_* | head -1)"
+D="$(ls -td "$ROOT"/logs/opbridge_* | sed -n 1p)"
 echo "[simtest] $D"
 python3 "$ROOT/opbridge/simeval.py" "$D"

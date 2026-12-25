@@ -11,6 +11,13 @@ from opbridge.turnassist import route_bearing_deg
 
 
 class GatesMixin:
+    def _red_seen_t(self) -> float:
+        """When a red light that can be ours was last seen. Not just behind a turn (the next junction's light), and not at a
+        start on a road without a junction in sight (sideroad.py): 26 of 31 false start holds."""
+        if self.in_junction or (self.no_side_road and not self.red_hold.driven):
+            return -1e9
+        return self.red_light_t
+
     def _pitch_block(self, now: float) -> bool:
         """Virtual camera pitch not yet confirmed: when lane lines are visible, at least one 2 s window must measure
         "the road is flat" before engaging. With no lane lines (no

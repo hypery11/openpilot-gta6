@@ -71,6 +71,14 @@ class VisionMixin:
                 self.passing.reset()
             if self.want_light and time.monotonic() - light_t > EVERY_S:  # only while standing: AEB can wait 20 ms there
                 light_t = time.monotonic()
+                if self.side_road is not None and not self.red_hold.driven:
+                    try:
+                        free = self.side_road.none_ahead(bgr)
+                    except Exception:  # noqa: BLE001  unknown: red lights count
+                        free = False
+                    if free and not self.no_side_road:
+                        print("[opbridge] no junction in sight on the minimap: red lamps do not count for this start", flush=True)
+                    self.no_side_road = free
                 try:
                     green_s = self.green_light.update(light_t, bgr)
                     if green_s:

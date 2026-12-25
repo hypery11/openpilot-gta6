@@ -137,7 +137,7 @@ class RecorderMixin:
             "cross": int(self.cross.hold),
             "side_hold": int(self.side_hold.hold),
             "side_guard": int(self.side_hold.guard),
-            "red": int(time.monotonic() - self.red_light_t < 1.5), "red_conf": round(self.red_conf, 2), "red_colour": int(self.red_by_colour), "green": int(time.monotonic() < self.green_until), "red_hold": int(self.red_hold.holding), "passes": self.passing.count(), "red_wait": int(self.stopped_blind.waiting), "crawl_stop": int(self.crawl_stop.holding), "in_junction": int(self.in_junction),
+            "red": int(time.monotonic() - self.red_light_t < 1.5), "red_conf": round(self.red_conf, 2), "red_colour": int(self.red_by_colour), "green": int(time.monotonic() < self.green_until), "red_hold": int(self.red_hold.holding), "passes": self.passing.count(), "side_road": None if self.side_road is None or self.side_road.last is None else round(self.side_road.last, 1), "no_side_road": int(self.no_side_road and not self.red_hold.driven), "red_wait": int(self.stopped_blind.waiting), "crawl_stop": int(self.crawl_stop.holding), "in_junction": int(self.in_junction),
             "yaw_src": self.yaw_src,
             "src_pitch": round(self.packer.src_pitch_deg, 2) if self.profile.vcam is not None else None,
             # virtual camera metres left of the car's centre line: the car sits this much right of openpilot's lane lines

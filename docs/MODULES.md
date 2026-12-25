@@ -37,7 +37,7 @@ version; `opgta6/protocol.py` and `opgta6/ipc/` speak its protocol.
 | Wrong carriageway (oncoming traffic on our right) | `opbridge/oncoming.py` | `[oncoming]` | `tests/test_oncoming.py`, `tests/test_oncoming_same_way.py` | replay of recorded vehicle boxes |
 | Wrong carriageway (GPS line far to our right, no yellow line on our left: `RouteSide`) | `opbridge/supervisor.py` | | `tests/test_route_side.py` | replay of `route_side` and `ww` in `run.jsonl` |
 | Cross traffic while the bridge drives a turn | `opbridge/crossing.py` | `[crossing]` | `tests/test_crossing.py` | replay of recorded vehicle boxes |
-| Red lights: stay stopped, go on green or when other traffic drives on (known weakness: a distant red lamp can cause a false stop at the start) | `opbridge/redlight.py` | | `tests/test_red_light_stop.py`, `tests/test_red_hold_sum.py`, `tests/test_start_hold_passing.py` | replay, look at every hold |
+| Red lights: stay stopped, go on green or when other traffic drives on. At a start, red lamps do not count while the minimap shows no side road within 45 m (`SideRoad`; known weakness: near a junction a distant red lamp can still cause a false stop) | `opbridge/redlight.py`, `opbridge/sideroad.py` | | `tests/test_start_side_road.py`, `tests/test_red_light_stop.py`, `tests/test_red_hold_sum.py`, `tests/test_start_hold_passing.py` | replay, look at every hold |
 | Too few pictures for openpilot (busy computer) | `opbridge/picrate.py` | | `tests/test_picrate.py` | |
 | Low-fuel light, empty tank | `opbridge/fuel.py` | | `tests/test_fuel.py` | |
 | Recording, `run.jsonl`, HUD | `opbridge/loop/recorder.py`, `opbridge/hud.py` | | `tests/test_make_clip.py` | `tools/make_clip.py`, `tools/share_drive.py` |

@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
-  <a href="#status-v01">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+  <a href="#status-v02-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
 </p>
 
 ## What this is
@@ -138,8 +138,8 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   were avoided. It is not a success rate for the whole map.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
-  drivers who decide to pick a fight. It can also mistake a distant red lamp for a traffic light and wait when it should
-  drive. Expect interventions.
+  drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp for a traffic light and
+  wait when it should drive. Expect interventions.
 
 Every number here comes from an unedited recording of the whole run and its telemetry: speed, steering and pedal
 commands, engagement state and every intervention. The overlay is openpilot's own predicted path and lane lines.

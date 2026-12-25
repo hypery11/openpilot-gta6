@@ -13,6 +13,7 @@ def _spawn_controller(name: str) -> subprocess.Popen:
     code = textwrap.dedent(f"""
         import sys, time, signal
         sys.path.insert(0, {str(ROOT)!r})
+        signal.signal(signal.SIGINT, signal.default_int_handler)  # tests started with "&" from a script inherit "ignore SIGINT"
         from opgta6.ipc.udp import CommandSender, TelemetryReceiver
         tx = CommandSender(port={PORT}, claim={name!r})
         rx = TelemetryReceiver(port={PORT + 1}, takeover=True).start()
