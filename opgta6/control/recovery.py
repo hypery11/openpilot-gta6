@@ -23,7 +23,9 @@ class RecoveryConfig:
     enabled: bool = True
     stuck_throttle: float = 0.25  # throttle at least this large
     stuck_speed_mps: float = 0.6  # speed below this value
-    stuck_time_s: float = 1.5  # for this long -> stuck
+    # for this long -> stuck. 681 recorded starts from standstill: 95 % move within 1.6 s of throttle, 99 % within 3.3 s; of the cars
+    # still standing after 1.5 s at least 24 % moved by themselves. D30: reversed at a red light after 1.5 s, off the road, carjacked
+    stuck_time_s: float = 3.0
     # A brief break (throttle released for a moment) does not clear it: when openpilot is stuck it lifts the throttle every 1–2 s (the model sometimes asks for −0.5),
     # and the timer used to restart on every lift -> on 2026-11-20 it pushed 12 s against a rock pile by the river without triggering recovery and finally drove into the river
     stuck_gap_s: float = 1.0
@@ -37,9 +39,21 @@ class RecoveryConfig:
     # and reset only once the car really moves (≥ stuck_speed_mps for stuck_moving_s)
     stuck_accum_s: float = 3.0
     stuck_moving_s: float = 0.5
+    # Pushing something along: never slower than stuck_speed_mps, so not "stuck". 2026-12-19, D20: an equipment cabinet in front of the
+    # bumper, 3.5 km/h at throttle 0.3 and at 0.5 alike, for 70 s. A heavy truck launching looks the same at 0.3, but gets
+    # faster at 0.5; in 30 h of recordings these limits are met 4 times, twice by that cabinet
+    drag_throttle: float = 0.4  # throttle at least this large
+    drag_speed_mps: float = 1.7  # yet slower than this (and faster than stuck_speed_mps)
+    drag_gain_mps: float = 0.5  # and not this much faster than at the slowest moment
+    drag_time_s: float = 4.0  # for this long
+    drag_window_s: float = 60.0  # max_attempts within this: one round takes 10-13 s, so window_s would never be reached
     stop_s: float = 0.6  # 1. brake to a stop
     stop_brake: float = 0.5
     still_v: float = 0.5  # m/s: below this counts as stopped (no L2 during the braking stage)
+    # No speed reading (optical flow has nothing to track): the last value stays, so a moving car looks stopped. Pause the timers this
+    # long at most. 2026-12-19: in all 10 recorded recoveries that began like that the car was turning (9-135 deg); D11 reversed away
+    # from a road it was driving on correctly and ended in the river
+    blind_max_s: float = 6.0
     reverse_s: float = 3.0  # 2. reverse (GTA: L2 once stopped = reverse)
     reverse_l2: float = 0.8
     reverse_steer: float = 0.6  # steering amount while reversing
@@ -102,8 +116,10 @@ class StuckRecovery:
         self.stuck_since: float | None = None
         self.v_hist: list[tuple[float, float]] = []  # recent speeds under normal control (to tell whether it is still accelerating)
         self.push_accum = 0.0  # accumulated time with throttle but no movement (s)
+        self.drag_hist: list[tuple[float, float]] = []  # speeds while crawling with strong throttle
         self.t_prev: float | None = None
         self.moving_since: float | None = None
+        self.blind_since: float | None = None  # since when there is no speed reading
         self.push_t = -1e9  # last time with "throttle applied but speed ≈ 0"
         self.attempts: list[float] = []
         self.rev_steer = 0.0
@@ -132,6 +148,58 @@ class StuckRecovery:
         old = [v for tt, v in self.v_hist if t - tt >= c.stuck_rising_s]
         return bool(old) and v_est - min(old) >= c.stuck_rising_dv
 
+    def _dragging(self, t: float, throttle_cmd: float, v_est: float | None) -> bool:
+        """Strong throttle for drag_time_s and the car only crawls, without getting faster: it is pushing something along."""
+        c, h = self.cfg, self.drag_hist
+        if v_est is None or throttle_cmd < c.drag_throttle or not c.stuck_speed_mps <= v_est < c.drag_speed_mps or (h and t - h[-1][0] > 0.5):
+            h.clear()
+            return False
+        h.append((t, v_est))
+        while t - h[0][0] > c.drag_time_s:
+            h.pop(0)
+        if t - h[0][0] < c.drag_time_s - 0.15:
+            return False
+        last = [v for tt, v in h if t - tt <= 0.5]
+        return sum(last) / len(last) - min(v for _, v in h) < c.drag_gain_mps
+
+    def _start(self, t: float, k_target: float, side_hint: float | None, window_s: float) -> RecoveryOutput | None:
+        """Stuck: begin the sequence (phase "stop"), or give up after max_attempts within window_s."""
+        c = self.cfg
+        self.stuck_since = None
+        self.push_accum = 0.0
+        self.drag_hist.clear()
+        self.attempts = [a for a in self.attempts if t - a < window_s] + [t]
+        if len(self.attempts) > c.max_attempts:
+            self.attempts = []
+            return RecoveryOutput("give_up", brake=c.stop_brake, give_up=True)
+        self.count += 1
+        self.kturn = False
+        lv = self.level = min(len(self.attempts) - 1, len(c.escalate) - 1)
+        mr, ms, mf, mfs = c.escalate[lv]
+        # Reverse direction: path to the left (k > 0) -> steer right so reversing turns the nose left; path nearly straight -> alternate sides per stuck event.
+        # Retries for the same stuck event: second try same side, larger; third and later switch sides
+        if lv == 0 or self.last_sign == 0.0:
+            if abs(k_target) < c.reverse_steer_min_k and side_hint:
+                # The blocking object is visible (illegally parked car, person): go around the other side. Offline simulation (tools/recovery_sim.py):
+                # a wrong blind guess costs 1–2 extra tries
+                sign = math.copysign(1.0, side_hint)
+            elif abs(k_target) < c.reverse_steer_min_k:
+                sign = self.side
+                self.side = -self.side
+            else:
+                sign = math.copysign(1.0, k_target)
+        elif lv == 1:
+            sign = self.last_sign
+        else:
+            sign = -self.last_sign
+        self.last_sign = sign
+        self.rev_steer = sign * min(0.95, c.reverse_steer * ms)
+        self.rev_s = c.reverse_s * mr
+        self.fwd_s = c.forward_s * mf
+        self.fwd_steer = min(0.95, c.forward_steer * mfs)
+        self._enter("stop", t)
+        return None
+
     def _rear(self, rear: tuple | None, v_est: float | None) -> str:
         """Rear status: "clear" / "blocked" / "unknown" (no detection since the camera turned yet) / "off" (no rear perception).
         rear = (detection time, distance from rear bumper to nearest obstacle in m (none = inf)[, time the camera was confirmed facing back (None = not yet)])."""
@@ -147,15 +215,22 @@ class StuckRecovery:
 
     def update(self, t: float, *, engaged: bool, throttle_cmd: float, v_est: float | None,
                k_target: float, rear: tuple[float, float] | None = None,
-               side_hint: float | None = None) -> RecoveryOutput | None:
+               side_hint: float | None = None, v_fresh: bool = True) -> RecoveryOutput | None:
         """Called every control tick. Returns None = normal control; otherwise output the returned value (overrides normal control).
         rear: nearest obstacle on the reversing path in the look-back view (detection time, distance m); None = no rear perception (reverse blind as before).
         side_hint: which side the thing blocking the car is on, i.e. which way to go around (> 0 = go around to the left, same sign as k_target; None = unknown).
-        Used on the first attempt when the path is straight, instead of guessing by alternating sides."""
+        Used on the first attempt when the path is straight, instead of guessing by alternating sides.
+        v_fresh: False = v_est is an old value, there is no speed reading right now (the stuck timers pause)."""
         c = self.cfg
         look = BTN_R3 if c.look_back else 0
         if not c.enabled or not engaged:
             self.phase, self.stuck_since = "idle", None
+            return None
+        self.blind_since = None if v_fresh else (self.blind_since if self.blind_since is not None else t)
+        if self.phase == "idle" and self.blind_since is not None and t - self.blind_since < c.blind_max_s:
+            gone = 0.0 if self.t_prev is None else max(0.0, t - self.t_prev)
+            self.t_prev, self.push_t = t, self.push_t + gone
+            self.stuck_since = None if self.stuck_since is None else self.stuck_since + gone
             return None
         if self.phase == "idle":
             if v_est is not None:
@@ -182,40 +257,15 @@ class StuckRecovery:
                 if pushing and ((t - self.stuck_since >= c.stuck_time_s
                                  and (not rising or t - self.stuck_since >= c.stuck_max_s))
                                 or self.push_accum >= c.stuck_accum_s):
-                    self.stuck_since = None
-                    self.push_accum = 0.0
-                    self.attempts = [a for a in self.attempts if t - a < c.window_s] + [t]
-                    if len(self.attempts) > c.max_attempts:
-                        self.attempts = []
-                        return RecoveryOutput("give_up", brake=c.stop_brake, give_up=True)
-                    self.count += 1
-                    self.kturn = False
-                    lv = self.level = min(len(self.attempts) - 1, len(c.escalate) - 1)
-                    mr, ms, mf, mfs = c.escalate[lv]
-                    # Reverse direction: path to the left (k > 0) -> steer right so reversing turns the nose left; path nearly straight -> alternate sides per stuck event.
-                    # Retries for the same stuck event: second try same side, larger; third and later switch sides
-                    if lv == 0 or self.last_sign == 0.0:
-                        if abs(k_target) < c.reverse_steer_min_k and side_hint:
-                            # The blocking object is visible (illegally parked car, person): go around the other side. Offline simulation (tools/recovery_sim.py):
-                            # a wrong blind guess costs 1–2 extra tries
-                            sign = math.copysign(1.0, side_hint)
-                        elif abs(k_target) < c.reverse_steer_min_k:
-                            sign = self.side
-                            self.side = -self.side
-                        else:
-                            sign = math.copysign(1.0, k_target)
-                    elif lv == 1:
-                        sign = self.last_sign
-                    else:
-                        sign = -self.last_sign
-                    self.last_sign = sign
-                    self.rev_steer = sign * min(0.95, c.reverse_steer * ms)
-                    self.rev_s = c.reverse_s * mr
-                    self.fwd_s = c.forward_s * mf
-                    self.fwd_steer = min(0.95, c.forward_steer * mfs)
-                    self._enter("stop", t)
+                    gave_up = self._start(t, k_target, side_hint, c.window_s)
+                    if gave_up is not None:
+                        return gave_up
             else:
                 self.stuck_since = None
+            if self._dragging(t, throttle_cmd, v_est) and self.phase == "idle":
+                gave_up = self._start(t, k_target, side_hint, c.drag_window_s)
+                if gave_up is not None:
+                    return gave_up
             if self.phase == "idle":
                 return None
         el = t - self.t_phase

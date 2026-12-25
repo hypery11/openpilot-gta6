@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../scripts/opdir.sh
 source "$ROOT/scripts/opdir.sh"
-if [ "$OP" = /Volumes/opdev/openpilot ]; then "$ROOT/scripts/opdev_mount.sh" >/dev/null; fi
+case "$OP" in /Volumes/opdev/*) "$ROOT/scripts/opdev_mount.sh" >/dev/null ;; esac
 # shellcheck disable=SC1091
 source "$OP/.venv/bin/activate"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"

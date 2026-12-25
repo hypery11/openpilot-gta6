@@ -10,7 +10,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="${RPBRIDGE_REPO:-https://github.com/hypery11/rpbridge.git}"
-REF="${RPBRIDGE_REF:-v0.1.0}"
+REF="${RPBRIDGE_REF:-v0.1.1}"
 DIR="$ROOT/third_party/rpbridge"
 
 if [ -d "$DIR/.git" ]; then

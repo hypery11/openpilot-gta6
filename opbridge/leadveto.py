@@ -7,10 +7,14 @@ speed, 8–15 m ahead": in the 2026-11-20 logs such a lead was present 0–19% o
 11.5 m, and YOLO saw nothing. openpilot slows down for it (MPC following,
 and e2e longitudinal brakes too), so the car crawls stop-and-go.
 
-Rule: the model lead (modelV2.leadsV3[0]) is in the seam zone, moving at about our speed, and YOLO detects nothing on the
+Rule: we are moving, the model lead (modelV2.leadsV3[0]) is in the seam zone, moving at about our speed, and YOLO detects nothing on the
 path that close; after 0.4 s it is judged a phantom. We then write the veto file (opbridge/patches/0007): radard drops
 vision leads closer than max_x, and the longitudinal planner skips e2e longitudinal meanwhile. As soon as YOLO sees
 something, or the lead leaves the seam zone, the veto is lifted.
+
+Off by default since 2026-12-20 (--lead-veto on brings it back). Pictures of every lead it would hide while openpilot drives, 11.9 h:
+in the low car 10 of 10 were real (moped, bus, van, tanker, crash barrels), one of them seen by YOLO too, but 9 m farther away than
+by openpilot. Real seams showed up with tall vehicles at 4-6 km/h and were hidden for less than a second, which changes nothing.
 """
 
 from __future__ import annotations
@@ -29,6 +33,11 @@ class LeadVetoConfig:
     max_dv: float = 1.2  # |lead speed − ego speed| (m/s): it moves with us
     max_y: float = 1.5
     min_prob: float = 0.4
+    # Below this speed of ours nothing is hidden: the seam is known by moving with us, at a standstill every waiting car does.
+    # 2026-12-20 (D72): moped 9.6 m ahead at a red light, openpilot 0.99 sure, unknown to YOLO in the dark -> hidden -> drove
+    # off into it. Seen in pictures, 41 hidden leads in 3.2 h: 36 at a standstill; in the small car something stood there 9 of 9
+    # times. A real seam is hidden again as soon as the car creeps
+    min_v_ego: float = 1.0
     confirm_margin_m: float = 6.0  # YOLO sees something on the path within x + this → the lead is real
     on_s: float = 0.4
     yolo_max_age_s: float = 0.5  # YOLO result too old (thread stalled) → no veto
@@ -49,7 +58,7 @@ class LeadVeto:
         Returns max_x (> 0 = vetoing)."""
         c = self.cfg
         cand = False
-        if lead is not None and now - yolo_t <= c.yolo_max_age_s:
+        if lead is not None and now - yolo_t <= c.yolo_max_age_s and v_ego >= c.min_v_ego:
             x, y, v, p = lead
             cand = (p >= c.min_prob and c.x_min <= x <= c.x_max and abs(y) <= c.max_y and abs(v - v_ego) <= c.max_dv
                     and (yolo_gap is None or yolo_gap > x + c.confirm_margin_m))

@@ -111,11 +111,19 @@ class ChaseCam:
 @dataclass(frozen=True)
 class VCamSpec:
     """Virtual camera: x_m = relative to the body centre (forward positive;
-    windshield ≈ +1), height above ground, pitch (= openpilot's rpyCalib pitch)."""
+    windshield ≈ +1), height above ground, pitch (= openpilot's rpyCalib pitch).
+
+    y_m = sideways position relative to the car's centre line (left positive), like a device mounted off-centre.
+    2026-12-25 census (88 drives D178-D342, 33,878 straight steady samples): openpilot keeps the camera 0.17 m LEFT of its
+    own lane-line middle (median; at every lane width, speed and lane position, and while asking for ~0 curvature, so it is
+    openpilot's chosen path, not a steering error; pictures: 0.09 m left). Moving the virtual camera left by y_m moves the
+    car that much to the right of where openpilot puts the camera. Lane lines in modelV2 are then relative to the virtual
+    camera: the car sits y_m to the RIGHT of what they say."""
 
     x_m: float = 1.0
     height_m: float = 2.2
     pitch_deg: float = 0.0
+    y_m: float = 0.0
 
 
 def _cam_axes(pitch: float) -> np.ndarray:
@@ -329,14 +337,16 @@ class VirtualCamera:
         ground = dZ < -1e-3 * np.sqrt(dX * dX + dY * dY)  # ground within 3 km
         with np.errstate(divide="ignore", invalid="ignore"):
             s = np.where(ground, -self.vc.height_m / dZ, 0.0)
-        gu, gv, gq = self._project_src(src, self.T + s * dX, s * dY, np.zeros_like(s))
+        # ground point relative to the chase camera (which sits on the car's centre line): the virtual camera is vc.y_m to the left
+        gY = self.vc.y_m + s * dY
+        gu, gv, gq = self._project_src(src, self.T + s * dX, gY, np.zeros_like(s))
         su, sv, sq = self._project_src(src, dX, dY, dZ, direction=True)
         u = np.where(ground, gu, su)
         v = np.where(ground, gv, sv)
         ok = np.where(ground, gq > 0.1, sq > 1e-6)
         w, h = src.width, src.height
         if rect is None:
-            on_ego = ground & self._occluded(src, self.T + s * dX, s * dY)
+            on_ego = ground & self._occluded(src, self.T + s * dX, gY)
         else:
             x0, y0, x1, y1 = rect
             on_ego = ground & (gu >= x0 * w) & (gu <= x1 * w) & (gv >= y0 * h) & (gv <= y1 * h)
@@ -649,7 +659,7 @@ class VirtualCamera:
 
     def ground_to_src(self, x: float, y: float) -> tuple[float, float]:
         """Pixel of the same ground point (virtual camera coordinates) in the source frame."""
-        u, v, _ = self._project_src(self.src, np.array([x + self.T]), np.array([y]), np.array([0.0]))
+        u, v, _ = self._project_src(self.src, np.array([x + self.T]), np.array([y + self.vc.y_m]), np.array([0.0]))
         return float(u[0]), float(v[0])
 
 

@@ -9,11 +9,20 @@ import time
 from dataclasses import replace
 from opbridge.actuators import anti_deadzone
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad, stick_from_float, trigger_from_float
+from opbridge.supervisor import RED_GAP_S, cam_needs_reset
 from opbridge.turnassist import (route_is_behind, route_side)
 
 
 class DriveMixin:
+    def _model_waits(self, v: float) -> bool:
+        """The driving model wants to stop or stay stopped (red light, stop line): never press the throttle against it."""
+        act = self.sm["modelV2"].action
+        return bool(act.shouldStop) or (v < 1.0 and float(act.desiredAcceleration) < 0.0)
+
     def _drive(self, active: bool, v: float, now: float, fresh: bool) -> None:
+        self.map_scale.update(now, v)
+        self.follower.watch(now, v, self.out[1], self.out[2])  # also while openpilot drives: its pedals are still at work when it hands over
+        self._watch_stand(now, v)
         if self._maybe_on_foot(now):
             # --bike needs 15 s of continuous on-foot looks before declaring we got off (seen from behind, the rider
             # often hides the motorcycle). L2/R2 must not be sent meanwhile: on foot they aim and fire (2026-11-27
@@ -25,6 +34,8 @@ class DriveMixin:
             if self.sender is not None:
                 self.sender.send(Pad(), 0)
             return
+        if self._drive_frozen(now, v, active):
+            return
         if self._carjack_escape(now, v):
             return
         if self.turn is not None and self.turn.manual:
@@ -34,7 +45,9 @@ class DriveMixin:
             # Yaw rate (left positive) for delay compensation: with yaw compensation on, the virtual camera turns with
             # the car's heading → camera odometry measures the car's own yaw rate
             yr = self.vc_vy[1] if self.vc_vy is not None else None
-            st_, thr_, brk_ = self.follower.step(now, self._follow_path(now), v, yaw_rate=yr)
+            st_, thr_, brk_ = self.follower.step(now, self._follow_path(now), v, yaw_rate=yr, pedals=(self.out[1], self.out[2]),
+                                                 fill_m=self._follow_fill(now))
+            thr_wanted = thr_
             # route-follow curvature (left positive → right positive), for the AEB corridor
             self.path_curv = -self.follower.kappa
             if self.follower.info.get("lost"):
@@ -59,6 +72,31 @@ class DriveMixin:
             want_go = thr_ > 0.0
             if aeb_mode:
                 thr_, brk_ = self.aeb.pedals(thr_, brk_, v)
+            # Something is about to cross in front of us: wait for it (no L2 while stopped: that is reverse). Not counted as a
+            # parked obstacle below, it goes away by itself
+            if self.cross.hold:
+                thr_, brk_ = 0.0, (max(brk_, 0.6) if v > 0.6 else 0.0)
+                if not self.cross_said:
+                    print(f"[opbridge] cross traffic ({self.cross.what or 'vehicle'}) -> waiting", flush=True)
+            self.cross_said = self.cross.hold
+            # A vehicle right beside us on the side we turn to while we start or creep (D92: pulled away at full lock into a van
+            # coming up in the lane to our right). No L2 while stopped: that is reverse
+            if self.side_hold.hold:
+                thr_, brk_ = 0.0, (max(brk_, 0.6) if v > 0.6 else 0.0)
+                if not self.side_said:
+                    print(f"[opbridge] {self.side_hold.what or 'vehicle'} beside us on the turn side -> waiting", flush=True)
+            self.side_said = self.side_hold.hold
+            # Steering toward a vehicle right beside us at speed (D94: cut toward the left-turn lane into a car coming up in it)
+            st_, guard = self.side_hold.steer(now, st_, v)
+            if guard:
+                thr_, brk_ = 0.0, (max(brk_, self.side_hold.cfg.guard_brake) if v > 3.0 else brk_)
+                if not self.guard_said:
+                    print(f"[opbridge] {self.side_hold.what} beside us: not steering toward it", flush=True)
+            self.guard_said = guard
+            if self.crawl_stop.holding:  # no L2 while stopped: that is reverse
+                thr_, brk_ = 0.0, (max(brk_, 0.35) if v > 0.6 else 0.0)
+            if thr_ < thr_wanted:
+                self.follower.release_boost()
             # Held in place by AEB while route following (a parked car or van ahead): still there after 15 s → reverse
             # and go around on the route's side (not done when openpilot
             # drives: in a traffic jam the lead car will move)
@@ -66,14 +104,19 @@ class DriveMixin:
                 self.aeb_brake_t = now
             # 2 s memory: detections flicker, so the timer must not reset on the first gap
             if (aeb_mode or now - self.aeb_brake_t < 2.0) and want_go and v < 0.3:
-                self.aeb_block_t = self.aeb_block_t or now
+                if self.aeb_block_t is None:
+                    self.aeb_block_t = now
+                    self.same_ob.start()
+                ob = self.aeb.obs if now - self.aeb.obs_t < 0.6 else None
+                if self.same_ob.changed(now, *((None, None) if ob is None else (ob.gap_m, ob.lat_m))):
+                    self.aeb_block_t = now  # traffic passing by: wait for a gap
             else:
                 self.aeb_block_t = None
             rec = None
             # Route behind us (needs a U-turn) and the car is slow: K-turn (reverse at full lock → forward at full lock)
             # instead of a wide full-lock loop forward that runs off the road (2026-11-21 run 54: a semi truck turning
             # that way on a two-lane road went off the shoulder into a rock pile). At most 5 per minute
-            fp = self._follow_path(now)
+            fp = self._follow_path(now, real=False)
             # Camera must be behind the car, and 1.5 s past an R3 reset so it has swung back: with the camera far off,
             # the minimap rotation and arrow angle disagree → the route looks like it is behind (2026-11-21 run 66:
             # camera 131° off → R3 reset → instant "route behind" K-turn, reversed into a boat rack)
@@ -85,8 +128,13 @@ class DriveMixin:
             # the van next to us → its driver got out and attacked): in traffic (_in_traffic) → no U-turn, drive
             # straight ahead for 12 s (_go_forward); openpilot takes over once it sees lanes and GTA re-routes
             in_traffic = self._in_traffic(now)
-            if behind and in_traffic and not self.recovery.active and now >= self.fwd_until:
+            # 0.5 s: a single reading is not enough for 12 s without steering (2026-12-19, D23)
+            if (behind and in_traffic and not self.recovery.active and now >= self.fwd_until
+                    and now - self.behind_since > 0.5):
                 self._go_forward(now, "GPS route is behind us")
+            if now < self.fwd_until and fp is not None and cam_ok and self.fwd_end.update(self.route_xy[0], fp):
+                self.fwd_until = now
+                print("[opbridge] the GPS route is no longer behind us -> following it", flush=True)
             if now < self.fwd_until and not self.recovery.active:
                 # Drive straight ahead slowly (AEB still in charge): openpilot
                 # takes over once it sees lanes, and GTA re-routes too
@@ -123,7 +171,7 @@ class DriveMixin:
             if fresh:
                 rec = self.recovery.update(now, engaged=True, throttle_cmd=0.0 if aeb_mode else thr_,
                                            v_est=max(v, self.v_abs), k_target=self.follower.kappa, rear=self._rear_obs(),
-                                           side_hint=self._stuck_side(now))
+                                           side_hint=self._stuck_side(now), v_fresh=now - self.v_abs_t < 0.5)
                 self._note_rear_abort()
             if rec is not None:
                 self.rec_phase = rec.phase
@@ -146,14 +194,18 @@ class DriveMixin:
             self.mapper.reset()
             self.mapper.u_prev = st_  # when handing back to openpilot, steering continues from here
             self.speed_tracker.reset()
+            if self.stands.on:
+                brk_ = 0.0
             self.out = (st_, thr_, brk_)
             self.driving = self.sender is not None
-            # Camera swung to the side/back (> 35°) while route following: tap R3 right away to bring it behind the car.
+            # Camera swung to the side/back while route following (cam_needs_reset): tap R3 to bring it behind the car.
             # After holding R3 in reverse recovery, GTA's camera stays looking back and the minimap flips with it → the
             # route ends up behind the arrow, out of view → route following
             # gives up after 4 s (2026-11-21 run 50, over and over).
             # Resetting only when stopped (the not-engaged branch of _drive) is too late
-            if self._cam_misaligned(now, self.sup.cam_reset_deg_driving) and now - self.cam_reset_t > self.sup.cam_reset_every_s:
+            off = self._cam_misaligned(now, self.sup.cam_reset_deg_driving)
+            self.cam_off_t = (self.cam_off_t or now) if off else None
+            if off and cam_needs_reset(self.arrow[1], now - self.cam_off_t, self.sup) and now - self.cam_reset_t > self.sup.cam_reset_every_s:
                 self.cam_reset_t = now
                 print(f"[opbridge] camera is {self.arrow[1]:+.0f} deg off while following the route -> R3 camera reset",
                       flush=True)
@@ -168,10 +220,10 @@ class DriveMixin:
         self.path_curv = curv if active else 0.0
         thr = brk = steer = 0.0
         if active:
-            # The low-speed lateral gate (--lat-min-speed, default 6 m/s) normally suppresses jerky steering from
-            # curvature noise at low speed; but intersection turns happen at 10–20 km/h → lowered to 1.5 m/s during a
-            # navigation turn (measured 2026-11-20: openpilot wanted a right turn of +0.029,
-            # steering was zeroed and the car went straight through the intersection)
+            # The low-speed lateral gate (--lat-min-speed) suppresses steering from curvature noise just after moving off.
+            # It was 6 m/s until 2026-12-19 (1.5 only in navigation turns): below 14 km/h the stick was exactly 0, so in
+            # junctions and queues the car went straight whatever openpilot wanted. The present model is calm there: at
+            # 4-14 km/h it asks for 0.5 deg/s in the median, 13 deg/s in the 99th percentile (19,637 samples)
             turning = self.turn is not None and self.turn.phase == "turn"
             self.mapper.cfg.lat_min_speed = min(self.args.lat_min_speed, 1.5) if turning else self.args.lat_min_speed
             self.mapper.cfg.lat_blend_mps = 1.0 if turning else 2.0
@@ -181,12 +233,22 @@ class DriveMixin:
                     self.gain_adapt_reset = False
                     self.gain_adapt_said = None
                     ga.reset()  # car change
+                    if self.turn_bias is not None:
+                        self.turn_bias.reset()
+                    self.gain_memory.restart()
+                if self.ego_finder is not None and self.gain_memory.see(now, v, self.ego_finder.whole, ga):
+                    print(f"[opbridge] same car as on an earlier drive (shape {self.gain_memory.shape:.2f}) -> steering gain "
+                          f"starts at {[round(x, 2) for x in ga.scales]}", flush=True)
                 self.mapper.gain_scale = ga.scale(v)
-            steer = self.mapper.steer(curv, v, 0.01)
-            if ga is not None and fresh and self.vc_vy is not None and v >= self.mapper.cfg.lat_min_speed \
+            tb = self.turn_bias
+            if tb is not None and fresh and self.vc_vy is not None and not self.human_torque:
+                tb.add(now, curv, self.vc_vy[1], v)
+            steer = self.mapper.steer(curv - (tb.correction(v, curv) if tb is not None else 0.0), v, 0.01)
+            if ga is not None and fresh and self.vc_vy is not None and v >= (self.mapper.cfg.lat_min_speed if turning else max(self.mapper.cfg.lat_min_speed, 6.0)) \
                     and abs(steer) < 0.95 * self.mapper.cfg.stick_max:
                 ga.add(now, curv, self.vc_vy[1], v)
                 if ga.update(now):
+                    self.gain_memory.save(ga)
                     sc = [round(x, 2) for x in ga.scales]
                     if self.gain_adapt_said is None or max(abs(a - b) for a, b in zip(sc, self.gain_adapt_said)) >= 0.05:
                         self.gain_adapt_said = sc
@@ -204,32 +266,61 @@ class DriveMixin:
                 # tracks, parking lots) counts too: the model sees "road edges" on dirt roads → previously treated as
                 # lanes and driven at the 50 km/h cruise (2026-11-20 run 18: navigation
                 # took a farm track and openpilot drove into a vegetable garden at 28 km/h)
-                no_lines = now - self.lane_seen_t > self.sup.no_lines_s
+                no_lines = now - max(self.lane_seen_t, self.lane_one_t) > self.sup.no_lines_s  # one steady line is enough (D156)
                 if self.unmarked or no_lines:
                     a_plan = min(a_plan, max(-1.5, 0.5 * (self.args.unmarked_kph / 3.6 - v)))
+                if self.turn is not None and (most := self.turn.accel_limit(v)) is not None:
+                    a_plan = min(a_plan, most)
+                if self.route_side.wrong:  # wrong carriageway, median in between: slowly on to the next gap
+                    a_plan = min(a_plan, max(-2.0, 0.5 * (self.route_side.crawl_kph / 3.6 - v)))
                 v_trk = self.v_ctl if v > 3.0 else v  # speed compensated for measurement delay (--speed-predict)
                 thr, brk = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v_trk, 0.01, a_meas=self.a_meas,
-                                                   v_goal=float(lp.speeds[-1]))
+                                                   v_goal=float(lp.speeds[-1]),
+                                                   v_sure=self.flow_doubt.sure(time.monotonic()))
                 self.v_tgt = self.speed_tracker.v_ref or 0.0
                 accel = a_plan
             else:
                 thr, brk = self.mapper.pedals(accel, v)
+            slow = self.turn.decel(v) if self.turn is not None and not self.gas_override else 0.0
+            if slow > 0:
+                # navigation turn ahead and openpilot brakes too gently for it (TurnConfig.approach_decel)
+                thr, brk = 0.0, max(brk, self.mapper.pedals(-slow, v)[1])
+                self.speed_tracker.reset()
+            elif self.turn is not None and not self.gas_override and str(lp.longitudinalPlanSource) == "cruise" \
+                    and not lp.shouldStop and not self._model_waits(v) and float(lp.aTarget) < 0.0 \
+                    and (hold := self.turn.hold_accel(v)) is not None:
+                # slow enough for the corner; only openpilot's smoothed cruise speed still asks for less. Braking for a
+                # lead car, a red light or a stop line has another source and is left alone
+                thr, brk = self.mapper.pedals(hold, self.turn.approach_speed(v))
+                self.speed_tracker.reset()
+            if self.red_hold.holding:  # no L2 while stopped: that is reverse
+                thr = 0.0
+                self.speed_tracker.reset()
+            if self.route_floor is not None:
+                # the route shows we are much faster than estimated (RouteSpeedGuard): no throttle until the reported
+                # speed has caught up, whatever the plan computed from the wrong speed asks for
+                if v < self.route_floor - 1.0:
+                    thr = 0.0
         aeb_mode = ""
         if self.aeb is not None:
             lo = self.sm["radarState"].leadOne
             op_lead = float(lo.dRel) if lo.present else None
-            aeb_mode = self.aeb.update(now, v, op_lead) if (active and not self.recovery.active) else ""
+            aeb_mode = self.aeb.update(now, v, op_lead, float(lo.vLead) if lo.present else None,
+                                       float(lo.modelProb) if lo.present else 0.0) if (active and not self.recovery.active) else ""
             if aeb_mode:
                 thr, brk = self.aeb.pedals(thr, brk, v)
         # Stuck detection uses "openpilot wants to accelerate", not
-        # throttle size (feed-forward throttle is deliberately small)
-        intent = max(thr, self.recovery.cfg.stuck_throttle) if (active and accel > 0.5) else (thr if active else 0.0)
+        # throttle size (feed-forward throttle is deliberately small). But it must be pressed: with the throttle held back
+        # nothing can move, and 118 of 265 recorded recoveries began before 1.5 s of real throttle
+        pressed = active and thr >= 0.1
+        intent = max(thr, self.recovery.cfg.stuck_throttle) if (pressed and accel > 0.5) else (thr if active else 0.0)
         if aeb_mode or (active and self.speed_tracker.launching):
             intent = 0.0  # launch throttle still ramping up: the car not moving yet is not stuck
         rec = None
         if fresh and (active or self.recovery.active):
             rec = self.recovery.update(now, engaged=True, throttle_cmd=intent, v_est=max(v, self.v_abs), k_target=-curv,
-                                       rear=self._rear_obs(), side_hint=self._stuck_side(now))
+                                       rear=self._rear_obs(), side_hint=self._stuck_side(now),
+                                       v_fresh=now - self.v_abs_t < 0.5)
             self._note_rear_abort()
         elif self.recovery.active:
             self.recovery.reset()  # no frame / cutscene: abort recovery
@@ -251,9 +342,11 @@ class DriveMixin:
         self.rec_phase = ""
         self.driving = bool(active and self.sender is not None)
         if active:
+            if self.stands.on:
+                brk = 0.0
             self.out = (steer, thr, brk)
             if self.sender is not None:
-                self.sender.send(Pad(lx=self._lx(steer), r2=trigger_from_float(thr), l2=trigger_from_float(brk),
+                self.sender.send(Pad(lx=self._lx_lane(steer), r2=trigger_from_float(thr), l2=trigger_from_float(brk),
                                      rx=self._wake_rx(now)), CMD_AUTOPILOT)
         else:
             self.mapper.reset()
@@ -261,7 +354,7 @@ class DriveMixin:
             self.out = (0.0, 0.0, 0.0)
             ours = (self.sender is not None and self.args.engage and (self.arm_sw is None or self.arm_sw.armed)
                     and now >= self.gave_up_until and not self.on_foot)
-            if ours and now < self.stop_until and v > 0.8:
+            if ours and now < self.stop_until and v > 0.8 and not self.stands.on:
                 # Disengaged while driving because lanes are not visible (or the camera is not behind the car) and there
                 # is no route line to follow: brake to a stop (do not let the car coast). Only for a few seconds after
                 # disengaging: later "speed" may be an optical-flow error, and pressing L2 at standstill = reverse.
@@ -295,9 +388,53 @@ class DriveMixin:
             elif self.sender is not None:
                 self.sender.send(Pad(), 0)  # no output: the player (or rpbridge's neutral) takes over
 
+    def _watch_stand(self, now: float, v: float) -> None:
+        """Braked so long that the car must be standing (StandsUnderBrake)? Not in stuck recovery: there L2 is meant to reverse."""
+        if self.rec_phase:
+            self.stands.reset()
+        elif self.stands.update(now, v, self.out[1], self.out[2], self.v_flow_raw) and now - self.stands._on_t < 0.005:
+            print(f"[opbridge] braked to a standstill, the {3.6 * v:.0f} km/h read are not true -> L2 off (it would reverse)", flush=True)
+
+    def _drive_frozen(self, now: float, v: float, active: bool) -> bool:
+        """The stream has stalled and the picture is old: whatever openpilot, route following or the recovery want is an answer
+        to a scene that no longer exists. Throttle off at once, after frozen_stop_s brake. Returns True when it sent the
+        command."""
+        s, age = self.sup, self._video_age(now)
+        if age <= s.frozen_ease_s:
+            if self.frozen is not None:
+                self.frozen = None
+                print("[opbridge] the picture moves again", flush=True)
+            return False
+        if self.frozen is None:
+            if not (active or self.recovery.active or (self.turn is not None and self.turn.manual)):
+                return False  # not driving: nothing to let go of
+            reversing = self.recovery.active
+            self.recovery.reset()
+            self.rec_phase = ""
+            self.frozen = (0.0, 0.0, 0.0) if reversing else (v, float(self.out[0]), float(self.out[2]))
+            print(f"[opbridge] the picture is frozen ({age:.1f} s old) at {3.6 * v:.0f} km/h -> throttle off", flush=True)
+        v0, steer, brk = self.frozen
+        late = age - s.frozen_stop_s
+        if v0 < 1.0:
+            brk = 0.0  # L2 in a stopped car = reverse
+        elif late >= 0.0:
+            brk = s.frozen_brake if late < v0 / s.frozen_decel else 0.0
+        self.mapper.reset()
+        self.speed_tracker.reset()
+        self.driving = False
+        self.path_curv = 0.0
+        self.out = (steer, 0.0, brk)
+        if self.sender is not None:
+            self.sender.send(Pad(lx=self._lx(steer), l2=trigger_from_float(brk)), CMD_AUTOPILOT)
+        return True
+
     def _lx(self, u: float) -> int:
         """Steering command (deadzone-0 stick units) -> left-stick value, past the game's deadzone (--game-deadzone)."""
         return stick_from_float(anti_deadzone(u, getattr(self.args, "game_deadzone", 0.0)))
+
+    def _lx_lane(self, u: float) -> int:
+        """Like _lx for openpilot's own steering (mapper.steer), whose stick curve must be undone first (lane_stick)."""
+        return stick_from_float(self.mapper.lane_stick(u, getattr(self.args, "game_deadzone", 0.0)))
 
     def _carjack_escape(self, now: float, v: float) -> bool:
         """Stopped (or very slow) with someone at the car door for 0.5 s → drive straight ahead for 1.5 s (do not move
@@ -310,6 +447,13 @@ class DriveMixin:
                 self.sender.send(Pad(r2=trigger_from_float(0.9)), CMD_AUTOPILOT)
             self.out = (0.0, 0.9, 0.0)
             return True
+        if now < self.escape_stop_until:  # it began in front of a red light: stop again, RedHold goes on from there
+            if v >= 0.8:  # no L2 once stopped: that is reverse
+                self.out = (0.0, 0.0, self.sup.frozen_brake)
+                if self.sender is not None:
+                    self.sender.send(Pad(l2=trigger_from_float(self.sup.frozen_brake)), CMD_AUTOPILOT)
+                return True
+            self.escape_stop_until = -1e9
         since = self.door_threat_since
         # Must stay at the door for 1 s: passers-by (workers in a construction zone) do not linger that long; a real
         # carjacker crouches at the door pulling it for 1–2 s (2026-11-28 run 70: stuck in a construction zone, a worker
@@ -329,18 +473,44 @@ class DriveMixin:
                 print("[opbridge] someone at the car door, but police are around -> staying put", flush=True)
             return False
         o = self.aeb.obs if self.aeb is not None else None
-        if o is not None and now - self.aeb.obs_t < 0.5 and o.gap_m < 8.0:
+        # 1.5 s of 0.9 throttle plus stopping again takes about 11 m. People need more room than cars: on 2026-12-19 someone
+        # walked past the door on a pavement, the car lunged at two men 9.3 m ahead and they dragged Jason out
+        room = 16.0 if o is not None and o.name == "person" else 8.0
+        if o is not None and now - self.aeb.obs_t < 0.5 and o.gap_m < room:
             if now - getattr(self, "_escape_block_t", -1e9) > 5.0:
                 self._escape_block_t = now
                 print(f"[opbridge] someone at the car door, but {o.name} {o.gap_m:.1f} m ahead -> not driving off",
                       flush=True)
+            # Boxed in from the front: back away instead of waiting (2026-12-19: nose against a truck at a junction, sat
+            # there for 9 s until the other driver had dragged Jason out and killed him). The reverse recovery looks back
+            # first and stops for anything behind the car; at most once per 10 s
+            if not self.recovery.active and now - getattr(self, "_escape_rev_t", -1e9) > 10.0:
+                box = getattr(o, "box", None)
+                side = 0.01 if box is None or 0.5 * (box[0] + box[2]) > 0.5 else -0.01  # then pass the obstacle's other side
+                if self.recovery.trigger_turnaround(now, side):
+                    self._escape_rev_t = now
+                    print("[opbridge] someone at the car door and the way ahead is blocked -> backing away", flush=True)
             return False
-        self.escape_until = now + 1.5
+        # Waiting for a red light: 2026-12-20, D88 drove off at 0.9 for 1.5 s with RedHold holding, reached 24 km/h, ended up in the
+        # crossing traffic and then stood in the junction for a minute. A few metres are enough to leave him standing: 1.2 s and
+        # the brake make about 3 m. Twice at most, after that the car would be at the line
+        # A red light seen within RED_GAP_S counts too: D208 (2026-12-23) moved up twice at red, then backed away from the
+        # truck ahead; that recovery disengaged openpilot, which let go of RedHold, and the next escape "drove off" for
+        # 1.5 s at 0.9 into the junction at red (the light still in view, red=1) and was dragged out there anyway
+        red = (self.red_hold.holding or self.crawl_stop.holding
+               or now - getattr(self, "red_light_t", -1e9) < RED_GAP_S)
+        if red:
+            self.red_escapes = [t for t in self.red_escapes if now - t < 60.0]
+            if len(self.red_escapes) >= 2:
+                return False
+            self.red_escapes.append(now)
+        self.escape_until = now + (1.2 if red else 1.5)
+        self.escape_stop_until = self.escape_until + 2.5 if red else -1e9
         self.door_threat_since = None
         if self.recovery.active:
             self.recovery.reset()
-        print(f"[opbridge] someone at the car door while stopped ({v * 3.6:.0f} km/h) -> driving off (carjack escape)",
-              flush=True)
+        print(f"[opbridge] someone at the car door while stopped ({v * 3.6:.0f} km/h) -> "
+              + ("moving up a little, the light is red" if red else "driving off") + " (carjack escape)", flush=True)
         return self._carjack_escape(now, v)
 
     def _rec_front_guard(self, rec, now: float, v: float):

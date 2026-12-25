@@ -62,8 +62,10 @@ from opbridge.autopitch import AutoPitchConfig  # noqa: E402
 from opbridge.egocar import EgoFinderConfig  # noqa: E402
 from opbridge.engage import EngageConfig  # noqa: E402
 from opbridge.leadveto import LeadVetoConfig  # noqa: E402
+from opbridge.crossing import CrossConfig, SideConfig  # noqa: E402
+from opbridge.oncoming import OncomingConfig  # noqa: E402
 from opbridge.routeodo import CalibConfig  # noqa: E402
-from opbridge.steerid import GainAdaptConfig, SteerIdConfig  # noqa: E402
+from opbridge.steerid import GainAdaptConfig, SteerIdConfig, TurnBiasConfig  # noqa: E402
 from opbridge.supervisor import SupervisorConfig  # noqa: E402
 from opbridge.turnassist import FollowConfig, KeepConfig, TurnConfig  # noqa: E402
 from opbridge.wrongway import WrongWayConfig  # noqa: E402
@@ -80,8 +82,12 @@ SECTIONS: dict[str, type] = {
     "lead_veto": LeadVetoConfig,  # close leads not confirmed by YOLO → openpilot ignores them
     "autopitch": AutoPitchConfig,  # online chase camera pitch calibration for the virtual camera
     "wrong_way": WrongWayConfig,  # wrong-way detection (yellow line on the right)
+    "oncoming": OncomingConfig,  # wrong carriageway: oncoming vehicles pass on our right
+    "crossing": CrossConfig,  # cross traffic while the bridge drives through a junction
+    "side_hold": SideConfig,  # a vehicle right beside us on the side route following turns to
     "steer_id": SteerIdConfig,  # steering delay / gain identification during route following
     "gain_adapt": GainAdaptConfig,  # steering gain correction while openpilot is engaged
+    "turn_bias": TurnBiasConfig,  # constant steering error to one side while openpilot is engaged
     "engage": EngageConfig,  # double-press Create to take over / hand back
     "ego_finder": EgoFinderConfig,  # YOLO measures our own car's box (virtual camera mask)
     "route_calib": CalibConfig,  # GPS route distance → speed scale calibration

@@ -24,7 +24,7 @@ Decision: yellow line on the right (< −0.5 m) and none on the left for hold_s 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -74,10 +74,35 @@ class WrongWayConfig:
     seg_min_pts: int = 15
     seg_min_extent_m: float = 1.0
     hold_s: float = 1.2
+    # ... and at least this far driven with it in sight: a car that stands cannot have changed sides. 2026-12-20 (D66): at a red light
+    # white lines in yellow lamp light read as a yellow line on the right, the bridge took over from openpilot. In 326 recordings 48 of
+    # 153 alarms came without 3 m driven (petrol stations, car parks, queues), the others are not later (median 0.0 s)
+    min_drive_m: float = 3.0
     clear_s: float = 2.0  # yellow line on the left for this long → cleared
     # No yellow line at all for this long also clears it (in curves and against the light the line often breaks up, so one
     # miss cannot mean we are back on the right)
     clear_none_s: float = 8.0
+    # A yellow line on the right that lies well beyond our own lane, which openpilot sees very clearly, is not the center
+    # line: a white lane line lies between us and it (the left edge of an on-ramp merging from the right, a guardrail at night).
+    # Such pictures are skipped (no count, no reset). 2026-12-23 (D150): on US-35 a ramp's yellow edge 4.2-5.5 m to the right
+    # (our right lane line at 2.1 m, seen at 0.95) disengaged openpilot and braked 56 -> 32 km/h with a car passing on the left.
+    # Replay of 412 recordings: removes 2 latches, both false (D150, 11-20 night bridge), delays none. The two real
+    # wrong-side latches with the line that far out had lane probabilities <= 0.88 (openpilot itself lost the lane there).
+    far_prob: float = 0.9  # both ego lane lines at least this sure
+    far_gap_m: float = 1.2  # yellow line at least this far beyond our right lane line
+    far_min_rl_m: float = 1.0  # our right lane line at least this far right (not on it)
+    op_scale: float = 0.75  # openpilot's lateral distances / ours (D134-D146: 0.72-0.78 for the same yellow line)
+    # "None on the left" is checked with a looser line test: yellow paint on our left that the strict test above drops (the
+    # diagonal hatch of a left-turn pocket, a median edge 7-10 m out on a wide road) still shows we are right of the centre.
+    # 2026-12-23 (D231): low morning sun, our white right lane line read as yellow at 2.1-3.9 m while the real centre line sat
+    # clearly on the left (hatch at 7 m, median edge at 9.5 m) → two false latches, 45 s of route following, partly on the grass.
+    # Replay of all 34 live latches at the live picture rate (scratch/op10/ww_left_sim.py): removes 9 of 15 false ones (D98 x2,
+    # D100 x2, D150, D220, D231 x2, 12-19 09:07 night motorway), delays a 10th by 2.7 s, touches none of the 7 real ones (none
+    # had yellow on the left in any right-only picture). Computed only for pictures whose strict lines are all on the right.
+    left_relaxed: bool = True
+    left_max_angle_deg: float = 45.0
+    left_max_side_m: float = 12.0
+    left_min_extent_m: float = 2.0
 
 
 @dataclass
@@ -237,26 +262,88 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
     return out
 
 
+DIM_ROAD_L = 110.0  # road brightness (median Lab L) by day: darker pictures are brightened to this
+DIM_MAX_GAIN = 3.5
+
+
+def yellow_lines_dim(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, exclude=()) -> list[YellowLine]:
+    """yellow_lines() for dusk, low sun and shade: the picture is brightened first and the colour limits are a little lower.
+
+    The limits are differences in colour, and those shrink with the light. 2026-12-20, D50: after sunset openpilot drove into
+    the oncoming lanes, the yellow line on the right was plain to see and not found once in 8 s. 50 recordings (1.5 h): on
+    dark roads a line is found in 56 % of the pictures instead of 15 %.
+    Only as ONE OF TWO signs (supervisor.YellowAndLine): alone it would also take grass edges, guard rails and white
+    lines under orange lamps for yellow lines (11 of 20 additional wrong-side alarms were false)."""
+    import cv2
+
+    small = cv2.resize(bgr, (480, 270), interpolation=cv2.INTER_AREA)[150:260, 60:420]
+    road = float(np.median(cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[..., 0]))
+    gain = min(DIM_MAX_GAIN, max(1.0, DIM_ROAD_L / max(road, 5.0)))
+    c = cfg or WrongWayConfig()
+    c = replace(c, th_min=min(c.th_min, 8), b_min=min(c.b_min, 141), tint_b=999.0, tint_a=999.0)
+    return yellow_lines(cv2.convertScaleAbs(bgr, alpha=gain) if gain > 1.02 else bgr, *args, c, exclude=exclude)
+
+
+def yellow_left_relaxed(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, exclude=()) -> list[YellowLine]:
+    """Yellow paint on our LEFT by the looser line test (WrongWayConfig.left_*): only to veto "yellow line on the right only".
+    Same arguments as yellow_lines(). The scene tint gate is off here: it already stopped the strict test when it applies."""
+    c = cfg or WrongWayConfig()
+    rc = replace(c, max_angle_deg=c.left_max_angle_deg, max_side_m=c.left_max_side_m, min_extent_m=c.left_min_extent_m,
+                 tint_b=999.0, tint_a=999.0)
+    return [ln for ln in yellow_lines(bgr, *args, rc, exclude=exclude) if ln.y_m > c.side_m]
+
+
 @dataclass
 class WrongWay:
     cfg: WrongWayConfig = field(default_factory=WrongWayConfig)
     active: bool = False
     since: float | None = None  # when the yellow line on the right (none on the left) started
+    driven: float = 0.0  # metres driven since then
+    t_prev: float | None = None
     ok_since: float | None = None
     ok_kind: str = ""  # whether ok_since started as left/both or none (they need different clear times)
     last: str = "none"  # left / right / both / on / none (this frame)
 
-    def update(self, now: float, lines: list[YellowLine]) -> bool:
+    def confirm(self) -> None:
+        """Wrong side, confirmed elsewhere (supervisor.YellowAndLine); cleared as usual."""
+        self.active, self.ok_since = True, None
+
+    def restart(self) -> None:
+        """Forget a wrong-side state built up while openpilot was not driving (route following through a junction,
+        standing): it must be seen again, hold_s of right-only pictures (2026-12-24, D279; see run.py)."""
+        self.active, self.since, self.ok_since, self.driven = False, None, None, 0.0
+
+    def beyond_our_lane(self, lines: list[YellowLine], lane: tuple[float, float] | None) -> bool:
+        """Every yellow line is on the right and well beyond our own lane's right line, which openpilot sees very clearly.
+        lane = (openpilot's right ego lane line at the car, metres right positive; min probability of the two ego lines)."""
         c = self.cfg
+        if lane is None or not lines:
+            return False
+        rl, prob = lane
+        if prob < c.far_prob or rl < c.far_min_rl_m or any(ln.y_m >= -c.side_m for ln in lines):
+            return False
+        return min(-ln.y_m for ln in lines) - rl / c.op_scale > c.far_gap_m
+
+    def update(self, now: float, lines: list[YellowLine], v: float | None = None,
+               lane: tuple[float, float] | None = None) -> bool:
+        """v: our speed (m/s); None = not known, then the time alone decides. lane: see beyond_our_lane."""
+        c = self.cfg
+        if self.beyond_our_lane(lines, lane):
+            self.last = "far"  # neither counts nor resets
+            return self.active
+        dt = 0.0 if self.t_prev is None else min(0.5, max(0.0, now - self.t_prev))
+        self.t_prev = now
         left = any(ln.y_m > c.side_m for ln in lines)
         right = any(ln.y_m < -c.side_m for ln in lines)
         on = any(abs(ln.y_m) <= c.side_m for ln in lines)
         self.last = "both" if (left and right) else "left" if left else "right" if right else "on" if on else "none"
         if right and not left:
             if self.since is None:
-                self.since = now
+                self.since, self.driven = now, 0.0
+            else:
+                self.driven += max(0.0, v or 0.0) * dt
             self.ok_since = None
-            if not self.active and now - self.since >= c.hold_s:
+            if not self.active and now - self.since >= c.hold_s and (v is None or self.driven >= c.min_drive_m):
                 self.active = True
         else:
             self.since = None
@@ -275,15 +362,40 @@ def left_line_is_yellow(lines: list[YellowLine], max_m: float = 5.0) -> bool:
     return any(0.3 < ln.y_m < max_m for ln in lines)
 
 
+@dataclass
+class LeftYellow:
+    """Was the line on our left yellow a moment ago? For the lane change to the left ("keep left").
+
+    2026-12-20 (D47): the car was in the leftmost lane, the yellow line 2 m to the left was missed in one single picture
+    and that was enough to start a lane change; the car then drove on the yellow line, which did not count as "on the
+    left" either, so a second one followed. Of 13 such lane changes in all recordings 12 had no lane to go to.
+    So the line is remembered for hold_s, and a line under the car counts as well. 3 s: while the line is still there it is
+    missed for more than 2 s 2.2 times a minute, for more than 3 s 1.4 times; the one past lane change that was right
+    although yellow had been seen before came 3.75 s after it."""
+    hold_s: float = 3.0
+    min_m: float = -0.5  # a little to the right of the middle of the car: we are on the line
+    max_m: float = 5.0
+    seen_t: float = -1e9
+
+    def update(self, now: float, t_lines: float, lines: list[YellowLine]) -> bool:
+        """t_lines: when `lines` were measured (the same measurement may be passed many times)."""
+        if any(self.min_m < ln.y_m < self.max_m for ln in lines):
+            self.seen_t = max(self.seen_t, t_lines)
+        return now - self.seen_t < self.hold_s
+
+
 def recovery_path(lines: list[YellowLine], offset_m: float = 1.9, x_eval: float = 6.0,
-                  x_max: float = 25.0) -> np.ndarray | None:
-    """Path back to the correct lane when wrong-way (car frame, x forward, y left): the yellow line nearest the car (center
-    line) shifted right by half a lane. While crossing, the yellow line moves from the right to under the car and then
-    to the left; the path updates with it and ends offset_m right of the yellow line."""
-    if not lines:
-        return None
-    ln = min(lines, key=lambda q: abs(q.y_m))
+                  x_max: float = 25.0, near_m: float = 4.5, stray_m: float = 1.5) -> np.ndarray | None:
+    """Path back to the correct lane when wrong-way (car frame, x forward, y left): the yellow line (center line) shifted
+    right by half a lane. While crossing, the yellow line moves from the right to under the car and then to the left; the
+    path updates with it and ends offset_m right of the yellow line.
+    Never leads to the left: that is the side we have to get away from. 2026-12-20, D50 read again: one stray line 5.7 m to the
+    left gave a path 3-7 m to the left, into the oncoming cars, and of [-2.2, 1.3] the nearer, left one was taken."""
+    right = [q for q in lines if -near_m <= q.y_m < -0.5]  # still to be crossed: these first
+    ln = min(right or lines, key=lambda q: abs(q.y_m), default=None)
+    if ln is None or ln.y_m > offset_m + stray_m:
+        return None  # nothing, or a line too far to the left to be the one we just crossed: the GPS line has to do
     k = math.tan(math.radians(ln.angle_deg))
     xs = np.arange(1.0, x_max + 0.01, 1.0)
-    ys = ln.y_m + k * (xs - x_eval) - offset_m
+    ys = min(ln.y_m - offset_m, 0.0) + k * (xs - x_eval)
     return np.vstack([[[0.0, 0.0]], np.stack([xs, ys], axis=1)])

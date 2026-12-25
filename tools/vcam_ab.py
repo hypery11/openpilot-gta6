@@ -9,6 +9,7 @@ Conditions (combine with +, e.g. x=5+bb):
   base      current settings: x_m 1.0, yaw compensation (arrow angle re-read from the image)
   x=<m>     virtual camera <m> meters ahead of the body center
   noyaw     no yaw compensation
+  fullyaw   turned by the whole arrow angle (as before 2026-12-20)
   bb        upright vehicle planes (YOLO box → a plane standing at the ground-contact distance, no longer squashed by the ground projection)
 Metrics:
   lane_p     mean probability of the two ego lane lines (high = good)
@@ -20,6 +21,9 @@ Metrics:
   lead_scale model lead distance ÷ YOLO-estimated distance (median; 1 = consistent scale)
   h_est      median camera height above ground estimated by the model itself (m; equal to the virtual camera height = geometrically consistent)
 Condition h=<m>: virtual camera height above ground (currently 1.5 m)
+Condition fade=<share>: how fast the filled-in road fades while standing (per frame, currently 0.05; 0 = keep it)
+Condition ego=<x0,y0,x1,y1>: hide this part of the picture as if our own car were that big (fractions; a tall pickup is 0.40,0.49,0.61,0.89)
+Condition p=<deg>: fixed chase camera pitch instead of the one used during the recording
 GPU: the model takes about 30–40 ms per frame; pauses while openpilot is engaged (latest run.jsonl active) (--no-guard skips this).
 """
 
@@ -61,8 +65,16 @@ def parse_cond(c: str) -> dict:
             out["x_m"] = float(part[2:])
         elif part == "noyaw":
             out["yaw"] = False
+        elif part == "fullyaw":
+            out["yaw"] = "full"
         elif part == "bb":
             out["bb"] = True
+        elif part.startswith("p="):
+            out["pitch"] = float(part[2:])
+        elif part.startswith("fade="):
+            out["fade"] = float(part[5:])
+        elif part.startswith("ego="):
+            out["ego"] = tuple(float(q) for q in part[4:].split(","))
         elif part.startswith("h="):
             out["h_m"] = float(part[2:])
         else:
@@ -117,6 +129,7 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
     import cv2
 
     from opbridge.frames import VCamSpec, VirtualCamera
+    from opbridge.navinstr import camera_turn
     from openpilot.selfdrive.modeld.constants import ModelConstants
 
     X_IDXS, T_IDXS = np.array(ModelConstants.X_IDXS), np.array(ModelConstants.T_IDXS)
@@ -125,6 +138,9 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
     vspec = VCamSpec(x_m=cond["x_m"], height_m=cond["h_m"] or profile.vcam.height_m, pitch_deg=profile.vcam.pitch_deg)
     vc = VirtualCamera(chase, vspec, ego_boxes=profile.ego_boxes, temporal=True,
                        ego_rect=tuple(r0["ego_rect"]) if r0.get("ego_rect") else None)
+    if cond.get("fade") is not None:
+        vc.fade = cond["fade"]
+    yaw_of = (lambda a: a if abs(a) >= 0.5 else 0.0) if cond["yaw"] == "full" else camera_turn
     front_m = 1.65 + 1.0  # OPGTA6_RADAR_TO_CAMERA (at x_m = 1) = the nose is 2.65 m ahead of the body center
     cap = cv2.VideoCapture(str(drive / "frames.mp4"))
     i0 = seg[0]["i"]
@@ -139,10 +155,11 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
         if not ok:
             break
         r = s["row"]
-        if abs(s["pitch"] - vc.src_pitch_deg) > 1e-6:
-            vc.set_src_pitch(s["pitch"], background=False)
-        if r.get("ego_rect") and tuple(r["ego_rect"]) != vc.ego_rect_wanted:
-            vc.set_ego_rect(tuple(r["ego_rect"]), background=False)
+        if abs((cond.get("pitch") or s["pitch"]) - vc.src_pitch_deg) > 1e-6:
+            vc.set_src_pitch(cond.get("pitch") or s["pitch"], background=False)
+        rect = cond.get("ego") or (tuple(r["ego_rect"]) if r.get("ego_rect") else None)
+        if rect and rect != vc.ego_rect_wanted:
+            vc.set_ego_rect(rect, background=False)
         dt = 0.0 if last_t is None else min(0.2, max(0.0, s["t"] - last_t))
         last_t = s["t"]
         if cond["yaw"]:  # same as run.py _vcam_yaw: exponential smoothing, back to 0 when unreadable or > 25°
@@ -150,7 +167,7 @@ def run_condition(model, parser, drive: Path, seg: list[dict], cond: dict, profi
             vyaw = vyaw * 0.7 if a is None or abs(a) > 25.0 else vyaw + 0.5 * (a - vyaw)
         boxes = vc.billboard_boxes(s["dets"], s["ego"], bgr.shape[1], bgr.shape[0]) if cond["bb"] else None
         packed = vc.pack(replay.bgr_to_nv12(bgr), (s["v"] * dt, s["yaw"] * dt) if dt > 0 else None,
-                         (vyaw if abs(vyaw) >= 0.5 else 0.0) if cond["yaw"] else 0.0, billboards=boxes)
+                         yaw_of(vyaw) if cond["yaw"] else 0.0, billboards=boxes)
         fr = np.frombuffer(packed, dtype=np.uint8, count=model.frame_copy_size)
         inputs = {"desire_pulse": np.zeros(replay.DESIRE_LEN, dtype=np.float32),
                   "traffic_convention": np.array([1.0, 0.0], dtype=np.float32),

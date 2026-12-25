@@ -16,9 +16,9 @@ def run(rec: StuckRecovery, t0: float, t1: float, dt: float = 0.05, **kw):
 def test_detects_stuck_and_runs_phases_with_r3_and_counter_steer():
     rec = StuckRecovery(RecoveryConfig())
     kw = dict(engaged=True, throttle_cmd=0.4, v_est=0.1, k_target=+0.02)  # path to the left
-    # not stuck yet within 1.5 s
-    assert all(o is None for _, o in run(rec, 0.0, 1.45, **kw))
-    seq = run(rec, 1.5, 7.5, **kw)
+    s = RecoveryConfig().stuck_time_s
+    assert all(o is None for _, o in run(rec, 0.0, s - 0.05, **kw))  # not stuck yet
+    seq = run(rec, s, s + 6.0, **kw)
     phases = [o.phase if o else "idle" for _, o in seq]
     assert phases[0] == "stop"
     rev = [o for _, o in seq if o and o.phase == "reverse"]
@@ -221,11 +221,11 @@ def test_slow_heavy_start_is_not_stuck_while_the_speed_is_still_rising():
 
 
 def test_creeping_at_a_constant_low_speed_is_still_stuck():
-    """Slowly grinding against an obstacle (speed fixed at 0.3 m/s, not accelerating) -> stuck after 1.5 s as usual."""
-    rec = StuckRecovery()
-    outs = run(rec, 0.0, 2.0, engaged=True, throttle_cmd=0.4, v_est=0.3, k_target=0.0)
+    """Slowly grinding against an obstacle (speed fixed at 0.3 m/s, not accelerating) -> stuck after stuck_time_s as usual."""
+    rec, s = StuckRecovery(), RecoveryConfig().stuck_time_s
+    outs = run(rec, 0.0, s + 0.5, engaged=True, throttle_cmd=0.4, v_est=0.3, k_target=0.0)
     first = next(t for t, o in outs if o is not None)
-    assert 1.45 <= first <= 1.6 and outs[-1][1].phase == "stop"
+    assert s - 0.05 <= first <= s + 0.1 and outs[-1][1].phase == "stop"
 
 
 def test_very_slow_acceleration_is_stuck_after_the_cap():

@@ -34,6 +34,13 @@ class LiveFrames:
         self.last_key: int | None = None
         self.latest = None  # last frame read (may be duplicate content)
         self.done = False
+        self._capture_ns: int | None = None
+        self._arrived = time.monotonic()
+
+    def age_s(self, now: float) -> float:
+        """Seconds since the stream delivered a frame. A still picture keeps arriving at 60 fps, so a growing age means that
+        the stream has stalled and get() is handing out an old picture."""
+        return max(0.0, now - self._arrived)
 
     def get(self, timeout_s: float) -> tuple[np.ndarray, float, dict | None] | None:
         """Prefer a frame with new content; if none arrives by the deadline (car stopped, image fully still) return the
@@ -44,6 +51,8 @@ class LiveFrames:
             f = self.r.read_latest()
             if f is not None:
                 self.latest = f
+                if f.t_capture_ns != self._capture_ns:
+                    self._capture_ns, self._arrived = f.t_capture_ns, time.monotonic()
                 key = f.t_source_ns or f.t_capture_ns
                 if key != self.last_key:
                     self.last_key = key

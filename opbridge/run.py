@@ -45,27 +45,57 @@ from openpilot.tools.sim.lib.simulated_sensors import SimulatedSensors  # noqa: 
 
 from opgta6.app.config import load_config  # noqa: E402
 from opgta6.control.recovery import StuckRecovery  # noqa: E402
-from opgta6.protocol import Pad  # noqa: E402
+from opgta6.protocol import BTN_CIRCLE, BTN_CROSS, CMD_AUTOPILOT, Pad  # noqa: E402
 from opgta6.vision.camera_model import CameraModel  # noqa: E402
 from opgta6.vision.flow import FlowSpeedEstimator  # noqa: E402
 from opbridge.actuators import (  # noqa: E402
-    ActuatorConfig, ActuatorMapper, SpeedPredictor, SpeedTracker, yaw_to_steering_deg,
+    ActuatorConfig, ActuatorMapper, FlowDoubt, SpeedPredictor, SpeedTracker, yaw_to_steering_deg,
 )
 from opbridge import profiles  # noqa: E402
-from opbridge.aeb import Aeb, ParkedObstacleHandoff  # noqa: E402
+from opbridge.aeb import Aeb, ParkedObstacleHandoff, SameObstacle  # noqa: E402
 from opbridge.autopitch import AutoPitch  # noqa: E402
-from opbridge.egocar import EgoCarFinder  # noqa: E402
+from opbridge.egocar import EgoCarFinder, StartPlace  # noqa: E402
 from opbridge.engage import BUTTONS as ARM_BUTTONS, EngageSwitch  # noqa: E402
+from opbridge.fuel import FuelLight  # noqa: E402
 from opbridge.hud import ADVISOR_PORT, HudSender, ViewSender  # noqa: E402
 from opbridge.leadveto import LeadVeto, write_veto  # noqa: E402
 from opbridge.minimap_dest import OffRoad  # noqa: E402
-from opbridge.routeodo import SpeedScaleCalibrator, load_scale  # noqa: E402
+from opbridge.navinstr import DistCheck  # noqa: E402
+from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
+from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
+from opbridge.picrate import PictureRate  # noqa: E402
+from opbridge.opready import wait_until_ready  # noqa: E402
+from opbridge.routeodo import RouteSpeedGuard, TrueSpeedRatio, SpeedScaleCalibrator, load_ratio, load_scale  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
-from opbridge.turnassist import (KeepAssist, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
+from opbridge.redlight import LIGHT_M, GreenLight  # noqa: E402
+from opbridge.supervisor import (  # noqa: E402
+    BendAway,
+    BlindBesideRoute,
+    CrawlStop,
+    JustTurned,
+    PastCorner,
+    LostLane,
+    NoProgress,
+    PassingTraffic,
+    RedHold,
+    RouteSide,
+    SteadyLine,
+    StandsUnderBrake,
+    StoppedNoLane,
+    StopWish,
+    YellowAndLine,
+    line_beside,
+    route_shift,
+    keep_explains,
+)
+from opbridge.mapscale import MapScale  # noqa: E402
+from opbridge.mapstart import MapStart  # noqa: E402
+from opbridge.turnassist import (ForwardEnd, KeepAssist, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
                                  )
 from opbridge.frames import ChaseCam, FramePacker, VirtualCamera  # noqa: E402
-from opbridge.steerid import GainAdapter, SteerId  # noqa: E402
-from opbridge.wrongway import WrongWay, left_line_is_yellow  # noqa: E402
+from opbridge.steerid import GainAdapter, GainMemory, SteerId, TurnBias, gain_key  # noqa: E402
+from opgta6.paths import config_dir  # noqa: E402
+from opbridge.wrongway import LeftYellow, WrongWay, left_line_is_yellow  # noqa: E402
 from opbridge.state import (MotionEstimator, SpeedCrossCheck, gyro_from_camodo, imu_sensor_vectors,  # noqa: E402
                             rot_pitch)
 from opbridge.cli import build_parser, game_deadzone  # noqa: E402
@@ -151,9 +181,18 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # odometer (opbridge/routeodo.py); the value learned last drive is the starting point
         self.odo_q: queue.Queue | None = None
         self.calib: SpeedScaleCalibrator | None = None
+        self.route_guard: RouteSpeedGuard | None = None  # catches a speed estimate that is far too low (unlit roads)
+        self.true_ratio: TrueSpeedRatio | None = None  # true speed / estimate of this vehicle, for the set speed
+        self.route_floor: float | None = None  # the speed the route says we are at least doing (m/s), None = no objection
         if args.speed_calib == "on" and not args.replay and self.profile.vcam is not None:
             self.speed_scale = load_scale(pc.speed_scale, self.profile.name)
             self.calib = SpeedScaleCalibrator(self.speed_scale, S["route_calib"])
+            if args.route_speed_guard == "on":
+                self.route_guard = RouteSpeedGuard()
+                self.true_ratio = TrueSpeedRatio(load_ratio(self.profile.name))
+                if self.true_ratio.ratio != 1.0:
+                    print(f"[opbridge] true speed was {self.true_ratio.ratio:.2f} x the estimate on the last drive -> set speed "
+                          f"{self.true_ratio.set_speed(args.cruise_kph)} km/h until measured again", flush=True)
             print(f"[opbridge] speed scale {self.speed_scale:.3f} (learning from the GPS route distance)", flush=True)
         # navigation turns (opbridge/turnassist.py): read the game GPS
         # turn instructions → slow down → signal → openpilot turn desire
@@ -161,9 +200,11 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # "keep left / keep right" → openpilot lane change
         self.keep = KeepAssist(S["keep"]) if args.turn_assist == "on" else None
         self.turn_instr: tuple | None = None  # (time, TurnInstr | None)
+        self.dist_check = DistCheck()  # holds back distance readings that fall faster than a car drives (blurred digits)
         self.route_cue: tuple | None = None  # (time, minimap route line {dir, to, off} | None)
         # (time, route line in "car-heading coordinates" (N, 2) meters | None): for route following (pure pursuit)
         self.route_xy: tuple | None = None
+        self.route_fill = 0.0  # minimap metres from the car to the first drawn route point (RouteFollower fill_m), 0 = not a drawn route
         # the minimap rotates with the camera, not the car heading (the camera lags 15–20° in turns) →
         # use the player arrow angle on the minimap to rotate the route back to car-heading coordinates
         # (time, arrow angle in degrees | None): car heading relative to the camera, right positive
@@ -176,19 +217,52 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # for route following: lateral position of the route line
         # relative to our lane (frozen when route following starts)
         self.line_y = 0.0
+        self.map_scale = MapScale()  # real metres per configured metre of the minimap
         self.lane_hold = False
         self.odo_n = 0
+        # Minimap reader thread: which step it is in since when, and when it last produced a reading. D244 (2026-12-24):
+        # no reading for 8.5 s while the car stood (cause unknown, the same pictures read in milliseconds afterwards);
+        # the game camera had turned round meanwhile and nothing saw it. Logged and printed so the next stall names its step.
+        self.odo_step: tuple[str, float] = ("idle", time.monotonic())
+        self.odo_done_t = time.monotonic()
+        self.odo_stall_said = -1.0
         self.follow_lost_t: float | None = None
         self.aeb_block_t: float | None = None
+        self.same_ob = SameObstacle()  # the wait above only counts while the same thing is in front
         # blocked by a stopped obstacle too long → hand over to route following (opbridge/aeb.py)
         self.parked_ho = ParkedObstacleHandoff()
+        # openpilot holds on without a lane and the car gets nowhere → hand over to route following (opbridge/supervisor.py)
+        self.no_progress = NoProgress()
+        self.route_side = RouteSide()
+        self.blind_side = BlindBesideRoute()
+        self.bend_away = BendAway()
+        self.yellow_and_line = YellowAndLine()
+        self.oncoming = OncomingSide(S["oncoming"])  # vehicles coming towards us on our right (opbridge/oncoming.py)
+        self.own_v: float | None = None  # our speed, always
+        self.oncoming_v: float | None = None  # our speed while the bridge drives; None: do not count passing vehicles
+        self.sameway_v: float | None = None  # our speed while the wrong-side latch holds: watch for traffic going our way only
+        self.ww_latch_t = -1e9  # when the plain wrong-side rule latched
+        self.ww_same_said = False  # printed "not latching: traffic goes our way" for this episode
+        self.oncoming_said = False
+        self.cross = CrossTraffic(S["crossing"])  # vehicles about to cross our path while the bridge drives (opbridge/crossing.py)
+        self.cross_v: float | None = None  # our speed while the bridge follows the route; None: not asked
+        self.cross_said = False
+        self.side_hold = SideHold(S["side_hold"])  # a vehicle right beside us on the turn side (opbridge/crossing.py, D92)
+        self.side_said = False
+        self.guard_said = False
+        self.handover_t: float | None = None  # route following let go of the car, openpilot not driving yet, since
+        self.start_roll_t: float | None = None  # rolling before openpilot's first output, since
+        self.route_strip: float | None = None  # widest strip that is not road between us and the GPS line (m)
+        self.side_off = False  # handed over by route_side: openpilot waits until the GPS line is close again
         # last time another vehicle was seen nearby in the chase camera (check nothing is alongside before a K-turn)
         self.traffic_t = -1e9
         # last time openpilot was driving (last_active_t is set to now at startup, so it cannot be used for this)
         self.engaged_t = -1e9
         # route behind the car but we are in traffic: drive straight ahead until this time instead of turning around
         self.fwd_until = -1e9
+        self.fwd_end = ForwardEnd()  # ends it early once the route is ahead or beside us again
         self.cam_reset_t = -1e9
+        self.cam_off_t: float | None = None  # route following: camera off the car's rear since
         # false-lead filter (opbridge/leadveto.py + patches/0007):
         # seam-area leads not confirmed by YOLO → openpilot ignores them
         self.lead_veto = LeadVeto(S["lead_veto"]) if args.lead_veto == "on" else None
@@ -197,6 +271,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # disengaged while driving because the lane was lost / camera
         # drifted: brake to a stop until this time (no coasting)
         self.stop_until = -1e9
+        self.frozen: tuple[float, float, float] | None = None  # (speed, steering, brake) when the picture froze
         # steering while braking to a stop (last steering before disengaging, slowly returned to center)
         self.stop_steer = 0.0
         self.path_curv = 0.0  # current path curvature (1/m, right positive): the AEB corridor bends along it
@@ -206,7 +281,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.foot_since: float | None = None
         self.veh_since: float | None = None  # since when our own car has been seen continuously while on foot
         self.last_active_t = time.monotonic()  # last engagement (for --exit-on-foot-s)
-        self.exit_code = 0  # 3 = early exit from --exit-on-foot-s; 5 = --exit-on-wanted-s (wanted)
+        self.exit_code = 0  # 3 = early exit from --exit-on-foot-s; 5 = --exit-on-wanted-s (wanted); 6 = --start-from-map failed
         self.wanted_check_t = -1e9
         self.wanted_since: float | None = None  # since when the HUD has shown wanted stars / the red icon
         self.crawl_wait: float | None = None
@@ -229,12 +304,19 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # the stick curve is route following's own measured low-speed curve (lane keeping's
         # steer_curve was measured at high speed; at low speed it oversteers and weaves)
         self.follower = RouteFollower(S["follow"])
+        _g = cfg.lateral.gains
+        self.follower.lock_scale = lambda v, g=_g, g0=max(_g(0.0), 1e-4): g(v) / g0  # full lock shrinks with speed (D224)
         # this car's steering delay and gain (identified online during route following →
         # route following's delay compensation and full-lock curvature; reset on car change)
         self.steer_id = SteerId(S["steer_id"])
         self.steer_id_reset = False  # vision thread detected a car change → control loop resets
         # online steering gain correction while openpilot is engaged (per speed band; reset on car change)
         self.gain_adapt = GainAdapter(S["gain_adapt"]) if args.lat_gain_adapt == "on" else None
+        # the part of the steering error the gain cannot explain: the car pulls to one side
+        self.turn_bias = TurnBias(S["turn_bias"]) if args.lat_turn_bias == "on" else None
+        # ... and what was learned on earlier drives, if it looks like the same car
+        self.gain_memory = GainMemory(None if self.profile.sim else config_dir() / "steer_gain.json",
+                                      gain_key(self.profile.name, args.game_deadzone, self.mapper.cfg.lane_edge_below))
         self.gain_adapt_said: list[float] | None = None
         self.gain_adapt_reset = False
         self.steer_id_said: tuple[float, float] | None = None
@@ -254,7 +336,10 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.recovery = StuckRecovery(S["recovery"])
         self.rec_phase = ""
         self.gave_up_until = 0.0
+        self.fuel, self.fuel_t = FuelLight(), -1e9
+        self.pace = PictureRate(getattr(args, "pace_check", True))  # too few pictures for openpilot (opbridge/picrate.py)
         self.v_abs = 0.0
+        self.v_abs_t = -1e9  # last speed reading
 
         mask = tuple(args.mask) if args.mask else None
         self.chase = ChaseCam(hfov_deg=pc.cam_hfov_deg, height_m=pc.cam_height_m, pitch_deg=pc.cam_pitch_deg, x_m=pc.cam_x_m)
@@ -286,6 +371,12 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 import dataclasses
 
                 vspec = dataclasses.replace(vspec, height_m=args.vcam_height)
+            # sideways position (2026-12-25): openpilot's lane lines are then relative to the virtual camera, the car sits
+            # vcam_y to the right of them (run.jsonl "vcam_y"; analysis adds it back)
+            if getattr(args, "vcam_y", None):
+                import dataclasses
+
+                vspec = dataclasses.replace(vspec, y_m=float(args.vcam_y))
             self.packer = VirtualCamera(chase, vspec, ego_boxes=boxes, temporal=not args.no_temporal,
                                         ego_rect=tuple(args.ego_rect) if args.ego_rect else None)
             if args.auto_exposure:
@@ -309,14 +400,23 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.wrongway = WrongWay(cfg=S["wrong_way"]) if (self.vis_q is not None and args.wrong_way == "on"
                                        and self.profile.vcam is not None) else None
         self.ww_lines: list = []
+        self.ww_dim: list = []  # the same with the detector for poor light, only for yellow_and_line
+        self.ww_left: list = []  # yellow on the left by the looser test, only when ww_lines are all on the right
+        self.ww_both = False  # wrong side confirmed by yellow_and_line: until that is over, ww_lines holds ww_dim
         self.ww_t = -1e9
+        self.left_yellow = LeftYellow()  # no lane change to the left next to a yellow line
         self.ww_on_since: float | None = None  # since when the wrong-way verdict has held (all thresholds passed)
         self.ww_n = 0
         # wrong-way → the adapter drives back along "the yellow line shifted
         # right by half a lane" and hands back once on the correct side
         self.ww_latched = False
         self.ww_uturn_said = False  # already printed "wrong-way but route behind → turn around"
+        self.ww_behind: bool | None = None  # route behind us at the first route reading after the yellow-line latch (None = not yet)
+        self.lane_any_t = -1e9  # last time openpilot saw at least one of the two lines of our lane
+        self.weaker_line: deque = deque()  # (t, probability of the less certain of the two) over the last second
         self.lane_seen_t = -1e9  # last time openpilot could see lane lines (wrong-way verdicts only count on marked roads)
+        self.lane_one_t = -1e9  # last time one line of our lane had been seen steadily (only lifts the unmarked speed cap)
+        self.steady_line = SteadyLine()
         self.route_seen_t = -1e9  # last time the minimap route line was read (for intersection waits)
         self.ww_stuck_t: float | None = None  # since when the car has been standing still during wrong-way recovery
         self.aeb_brake_t = -1e9  # last time AEB was braking
@@ -345,6 +445,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.door_threat_t = -1e9  # last time someone was seen right by the car door (vision)
         self.door_threat_since = None
         self.escape_until = -1e9  # anti-carjacking: drive away until this time
+        self.escape_stop_until = -1e9  # ... and, in front of a red light, brake again until this time
+        self.red_escapes: list[float] = []  # when that happened
         self.police_t = -1e9  # last time a police car with its lights on was seen (vision)
         self.a_meas = 0.0
         self.cut_hold = None  # (start time, distance): AEB cutting throttle for the same vehicle while the car is stopped
@@ -358,7 +460,26 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.gate_block_why = ""
         self.gate_block_since = time.monotonic()
         self.ww_mute_until = -1e9  # wrong-way verdicts muted until this time after recovery gave up
-        self.stall_t: float | None = None  # since when openpilot has been engaged and stopped where no lane is visible
+        # openpilot has stopped where no lane is visible
+        self.stopped_blind = StoppedNoLane(hold_s=self.sup.stall_to_route_s)
+        self.crawl_stop = CrawlStop()  # route following comes up to a turn where openpilot wants to stop
+        self.just_turned = JustTurned()
+        self.in_junction = False  # just turned: a red light ahead is the next junction's
+        self.past_corner = PastCorner()  # ... but not once the car is in the junction
+        self.stands = StandsUnderBrake()  # braked long enough to be standing: no L2, it would reverse
+        self.stop_wish = StopWish()  # openpilot is braking to a stop before a turn: the turn waits
+        self.red_hold = RedHold()  # openpilot has stopped at a red light: no throttle
+        self.passing = PassingTraffic()  # vehicles driving past us during a start hold (vision thread)
+        self.start_place = StartPlace(S["ego_finder"])  # our car's place before it was measured driving (on-foot check)
+        self.want_light = False  # the vision thread looks for a red light
+        self.red_light_t = -1e9  # when it last saw one
+        self.green_light = GreenLight()
+        self.green_until = -1e9  # our light is green: until then no red lamp counts
+        self.red_lamp = None  # ... and where in the picture, while the car stands
+        # last light check: YOLO confidence, and whether the colour alone (still_red) kept the lamp (2026-12-24, D264: a billboard
+        # patch confirmed once at 0.16-0.19 held the start 37 s by colour; replays of the recording cannot tell the two apart)
+        self.red_conf, self.red_by_colour = 0.0, False
+        self.red_said = False
         if self.aeb is not None:
             print("[opbridge] AEB on: YOLO on the chase camera brakes for vehicles/pedestrians in the path", flush=True)
         if args.replay:
@@ -388,6 +509,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.state = SimulatorState()
         self.car = SimulatedCar()
         self.sensors = SimulatedSensors(dual_camera=False)
+        # a restart right after the previous drive: first let openpilot end it, or its model never comes back
+        wait_until_ready(messaging.SubMaster(["deviceState", "managerState"]))
         # new VisionIPC server: ask openpilot to rerun the onroad sequence (hardwared OnroadCycleRequested, offroad for
         # 1 s), otherwise the modeld left from last time stays connected to the
         # closed server and gets no frames (measured with back-to-back replay A/B)
@@ -397,9 +520,10 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.co_rot: np.ndarray | None = None  # model camera-odometry angular velocity (calib), sent back as the gyro
         self.co_v: float | None = None  # model camera-odometry forward speed (m/s)
         self.co_v_t = 0.0
-        self.speed_xc = SpeedCrossCheck(mode=getattr(args, "speed_xcheck", "legacy"))
+        self.speed_xc = SpeedCrossCheck(mode=getattr(args, "speed_xcheck", "fill"))
         self.co_vstd: float | None = None
         self.v_flow_raw: float | None = None
+        self.flow_doubt = FlowDoubt()
         self.co_t = 0.0
         self.yaw_src = "flow"
         self.vc_vy: tuple[float, float] | None = None  # for virtual camera hole filling: (speed, yaw rate left positive)
@@ -418,7 +542,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.flow_pitch_pending: float | None = None
         self.vc_last_t: float | None = None
         self.gate_ok_since: float | None = None
-        self.lost_lane_since: float | None = None
+        self.lost_lane_rule = LostLane(hold_s=args.lost_lane_s)
         self.lost_lane_latched = False
         # no markings (neither lane lines nor road edges visible): like comma / Tesla,
         # keep following the model path, only speed-limited (--lost-lane-action limit)
@@ -438,6 +562,9 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.obstacle_t = -1e9
         self.cruise = CruiseSetter(args.cruise_kph)
 
+        # --start-from-map: the game stays paused on its map until openpilot has output (opbridge/mapstart.py)
+        self.map_start = MapStart(state="wait" if args.start_from_map and args.drive else "done")
+        self.map_view: bool | None = None  # the last picture is the driving view, not the map
         self.sender = None
         if args.drive:
             from opgta6.ipc.udp import CommandSender
@@ -473,6 +600,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.route_t = 0.0
         self.lane_deg: float | None = None
         self.lane_src = "none"
+        # (monotonic time, openpilot's right ego lane line at the car in m, min probability of the two ego lines)
+        self.ego_lane: tuple[float, float, float] | None = None
         self.minimap_cfg = None
         if args.engage_gate != "off":
             try:
@@ -535,7 +664,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 # flow occasionally fails for a few frames: keep the last value instead of disengaging right away
                 fresh = m.valid and (now - self.motion_wall_t) < 1.5
             co = self.sm["cameraOdometry"]
-            if self.sm.updated["cameraOdometry"] and len(co.rot) == 3:
+            if self.sm.updated["cameraOdometry"] and len(co.rot) == 3 and not self.map_start.waiting:
                 self.co_rot, self.co_t = np.array(list(co.rot), dtype=float), now
                 if len(co.trans) == 3:
                     self.co_v, self.co_v_t = float(co.trans[0]), now
@@ -579,6 +708,13 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # otherwise selfdrived reports cruiseMismatch after 6 s (the official
             # simulator defaults to stock longitudinal, so it just uses active)
             st.is_engaged = bool(sd.active and self.car.sm["carParams"].pcmCruise)
+            if self.map_start.waiting:
+                if not self._wait_on_map(now, bool(sd.engageable)):
+                    self.exit_code = 6
+                    break
+                t_start = time.monotonic()
+                rk.keep_time()
+                continue
 
             tel = self.telem.latest()[0] if self.telem is not None else None
             self.gas_override = tel is not None and tel.gas_override
@@ -629,8 +765,14 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 heading_car = self.motion.m.heading - math.radians(self.arrow_deg)
                 lane_ok = (self.lane_src != "none" and self.lane_deg is not None and abs(self.lane_deg) < 15.0
                            # with the camera facing backward the model's "lane" is the road behind
-                           and not self._cam_misaligned(now, 10.0)
+                           and self._cam_behind(now, 10.0)
+                           # openpilot may take over right now: while the camera pitch is calibrating or the route points
+                           # elsewhere it may not, and nobody would drive (2026-12-19, D17: 6.6 s at 27 km/h)
+                           and not self._engage_block(now)
+                           and not self._route_elsewhere(now)  # still turning: that "lane" is not the one we want
                            and not self.ww_latched  # wrong-way: that is the oncoming lane
+                           and not self.oncoming.wrong  # the traffic there comes towards us
+                           and not self.side_off  # still beside the GPS line: that lane is the wrong one
                            # minimap says off road: bushes and dirt mounds get seen as road edges (2026-11-27 run 1)
                            and not self.offroad.active(now)
                            # just disengaged for "driving off road": for 30 s require the minimap to show clearly on
@@ -638,7 +780,12 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                            # and drives off again (2026-11-27: 17 of 131 handovers went off
                            # road again within 30 s; 6 round trips on the motorcycle run)
                            and not (now - self.offroad_dis_t < 30.0
-                                    and (self.offroad.last is None or self.offroad.last[0] < 0.4)))
+                                    and (self.offroad.last is None or self.offroad.last[0] < 0.4))
+                           # just handed over for "blocked by a parked obstacle": the lane in sight is the one the parked
+                           # car stands in. 2026-12-23 D212: the route-following crawl saw that lane and handed back to
+                           # openpilot 1 s later ("lane found"), openpilot stopped behind the same parked car again and the
+                           # leg ended after 75 s without reversing around it (the guard below only covered the other path)
+                           and not self.parked_ho.keep_route(now))
                 # how far along the minimap route line the corner "in the instructed direction" is: this
                 # decides when to actually start turning (GTA's distance only confirms which intersection)
                 rx = self.route_xy
@@ -648,10 +795,27 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 # openpilot is stopping (red light, stop line, lead car) →
                 # the turn waits (route following ignores traffic lights)
                 a_plan = float(self.sm["longitudinalPlan"].aTarget)
-                op_stopping = bool(sd.active) and (a_plan < -0.5 or (
-                    v < 1.0 and (bool(self.sm["modelV2"].action.shouldStop) or a_plan <= 0.05)))
+                wish = a_plan < -0.5 or (v < 1.0 and (bool(self.sm["modelV2"].action.shouldStop) or a_plan <= 0.05))
+                act = self.sm["modelV2"].action
+                op_stopping = self.stop_wish.update(now, v, bool(sd.active), a_plan, bool(act.shouldStop),
+                                                    at_corner=corner_m is not None and corner_m < 6.0)
+                was_stop = self.crawl_stop.holding
+                crawl = self.turn.phase == "exit" and self.turn.side is None and not self.recovery.active
+                past = self.past_corner.update(now, v, self.turn.phase == "manual", corner_m)
+                self.in_junction = self.just_turned.update(now, v, self.turn.phase == "manual", self.turn.turned_deg, past)
+                if (self.turn.phase == "manual" and (now - self.red_light_t < self.crawl_stop.red_fresh_s or self.crawl_stop.holding)
+                        and not self.red_hold.given_up and not self.recovery.active):
+                    # The turn has begun, a red light is in sight and the model still wants to stop (D82). Its own wish: for
+                    # a second after openpilot lets go the plan swings between -2.7 and +2.0 m/s²
+                    crawl, wish = True, float(act.desiredAcceleration) < -0.5 or (v < 1.0 and bool(act.shouldStop))
+                near = (instr is not None and getattr(instr, "kind", "") == "turn" and instr.side in ("left", "right")
+                        and instr.dist_m is not None and instr.dist_m <= self.turn.cfg.start_m)
+                if self.crawl_stop.update(now, v, crawl, near, heading_car, wish, self.red_light_t, past) != was_stop:
+                    print("[opbridge] " + ("openpilot wants to stop before the turn -> waiting" if not was_stop else
+                                           "going on with the turn"), flush=True)
                 ev0 = self.turn.last_event
-                self.turn.update(now, instr, heading_car, v, ok, desire_p, route_dir, lane_ok, corner_m, op_stopping)
+                self.turn.update(now, instr, heading_car, v, ok, desire_p, route_dir, lane_ok, corner_m, op_stopping,
+                                 looking_back=self.recovery.active or abs(self.arrow_deg) > 120.0, red=self.red_hold.holding)
                 if self.turn.phase == ph0 and self.turn.last_event != ev0 and self.turn.last_event:
                     print(f"[opbridge] GPS turn: {self.turn.last_event}", flush=True)
                 if self.turn.phase != ph0:
@@ -660,12 +824,14 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                     if ph0 == "exit" and self.turn.phase == "cooldown" and "lane found" in self.turn.last_event:
                         # route following reached a visible lane: openpilot takes over directly, no need to stop first
                         self.lost_lane_latched = False
+                    if ph0 in ("exit", "manual") and self.turn.phase == "cooldown":
+                        self.handover_t = now
                     if self.turn.last_event:
                         print(f"[opbridge] GPS turn: {self.turn.last_event}", flush=True)
                 k0, ke0 = self.keep.phase, self.keep.last_event
                 lc = {"preLaneChange": 1, "laneChangeStarting": 2, "laneChangeFinishing": 3}.get(
                     str(self.sm["modelV2"].meta.laneChangeState), 0)
-                left_yellow = now - self.ww_t < 1.0 and left_line_is_yellow(self.ww_lines)
+                left_yellow = self.left_yellow.update(now, self.ww_t, self.ww_lines)
                 self.keep.update(now, instr, v, ok and not self.turn.active,
                                  self._outer_gap(instr.side if instr is not None else None), lc, left_yellow)
                 if self.keep.last_event != ke0 or (self.keep.phase != k0 and self.keep.phase == "signal"):
@@ -675,7 +841,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 st.right_blinker = blink == "right"
                 # the "driver nudging the wheel" for a lane change
                 st.user_torque = self.human_torque or self.keep.torque(now)
-                self.cruise.target = self.turn.cruise_kph or self.args.cruise_kph
+                kph = self.args.cruise_kph
+                self.cruise.target = self.turn.cruise_kph or (kph if self.true_ratio is None else self.true_ratio.set_speed(kph))
             else:
                 st.user_torque = self.human_torque
             if self.sm.updated["modelV2"]:
@@ -704,14 +871,32 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # the route line is beside the car" now = route line position relative to the lane
             self.lane_hold = (bool(sd.active) and v > 3.0 and self.lane_src != "none" and self.lane_deg is not None
                               and abs(self.lane_deg) < 8.0)
+            if (self.ap is not None and sd.active and v > 1.0 and self.lane_src != "none" and self.lane_deg is not None
+                    and abs(self.lane_deg) < 8.0):
+                self.ap.driven = True
             # no lane lines at intersections: do not disengage for that while turning
             turning = self.turn is not None and self.turn.active
-            if sd.active and v > 2.0 and self.lane_src == "none" and not turning:
-                self.lost_lane_since = self.lost_lane_since or now
-            elif self.lane_src != "none" or not sd.active:
-                self.lost_lane_since = None
-            lost_lane = (self.args.lost_lane_s > 0 and self.lost_lane_since is not None
-                         and now - self.lost_lane_since > self.args.lost_lane_s)
+            a_want = float(self.sm["longitudinalPlan"].aTarget)
+            stopping = bool(sd.active) and (a_want < -0.5 or (
+                v < 1.0 and (bool(self.sm["modelV2"].action.shouldStop) or a_want <= 0.05)))
+            lost_lane = self.lost_lane_rule.update(now, v, bool(sd.active), self.lane_src == "none", turning, stopping)
+            if v > 0.5:
+                self.red_lamp = None  # the camera moves: its place in the picture says nothing any more
+            if v > 3.0:
+                self.green_until = -1e9  # driven off: the next red light counts again
+            # standing, and on the last metres before a turn (D82: the light was in sight from 23 m on, nobody looked)
+            self.want_light = self.crawl_stop.holding or (bool(sd.active) and v < 1.0) or (
+                self.turn is not None and (self.turn.phase == "manual" or (
+                    self.turn.phase == "approach" and self.turn.dist is not None and self.turn.dist <= LIGHT_M)))
+            lo = self.sm["radarState"].leadOne
+            was_red = self.red_hold.holding
+            red_t = -1e9 if self.in_junction else self.red_light_t
+            if now >= self.escape_stop_until and self.red_hold.update(now, v, bool(sd.active) and not self.gas_override and not self.recovery.active, self._model_waits(v),
+                                    float(self.sm["modelV2"].action.desiredAcceleration), red_t,
+                                    bool(lo.present) and float(lo.dRel) < 40.0 and float(lo.vLead) > 1.5,
+                                    self.passing.count()) != was_red:
+                print("[opbridge] " + ("red light: staying stopped" if not was_red else "red light: released"
+                                       + (f" ({self.red_hold.why})" if self.red_hold.why else "")), flush=True)
             rxv = self.route_xy
             route_seen = rxv is not None and rxv[1] is not None and now - rxv[0] < 2.0
             # GPS route visible → as before, "disengage → the adapter follows the route line until
@@ -818,12 +1003,91 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # and kept waiting). Does not happen when queueing in a lane (lane visible / lead car)
             stalled = (bool(sd.active) and v < 0.3 and self.lane_src == "none" and not self.parked_ho.holding
                        and now - self.route_seen_t < 15.0 and now - self.obstacle_t > 3.0)
-            self.stall_t = (self.stall_t or now) if stalled else None
-            if self.stall_t is not None and now - self.stall_t > self.sup.stall_to_route_s and not self.lost_lane_latched:
+            self.stopped_blind.hold_s = self.sup.stall_to_route_s  # hot-reloadable
+            give_up = self.stopped_blind.update(now, stalled, red_t)
+            if self.stopped_blind.waiting and not self.red_said:
+                print("[opbridge] stopped with no lane in sight, but a red light is: waiting for openpilot", flush=True)
+            self.red_said = self.stopped_blind.waiting
+            if give_up and not self.lost_lane_latched:
                 self.lost_lane_latched = True
-                self.stall_t = None
                 print("[opbridge] stopped with no lane in sight for 6 s (GPS route available) -> route following takes over",
                       flush=True)
+            # same place, but creeping instead of standing still (2026-12-19, highway shoulder)
+            ahead = bool(self.sm["radarState"].leadOne.present) or (
+                self.aeb is not None and o is not None and now - self.aeb.obs_t < 0.5 and o.gap_m < 15.0)
+            creeping = (bool(sd.active) and not turning and not self.lost_lane_latched and not self.parked_ho.holding
+                        and now - self.lane_seen_t > 1.0 and now - self.route_seen_t < 15.0 and not self.stopped_blind.waiting
+                        and not self.red_hold.holding)
+            if self.no_progress.update(now, v, creeping, ahead):
+                self.lost_lane_latched = True
+                print(f"[opbridge] less than {self.no_progress.max_m:.0f} m in {self.no_progress.window_s:.0f} s with no lane lines "
+                      "(GPS route available) -> route following takes over", flush=True)
+            # beside the GPS line = wrong carriageway (2026-12-19, left-turn lane led into the oncoming lanes)
+            rt, rxy = self.route_xy if self.route_xy is not None else (-1e9, None)
+            beside = route_shift(rxy) if now - rt < 1.0 else None
+            by = line_beside(rxy) if now - rt < 1.0 else None
+            # "keep right" at a motorway exit: the line is meant to leave us, KeepAssist changes lanes for it
+            ti = self.turn_instr
+            exiting = ti is not None and ti[1] is not None and now - ti[0] < 3.0 and getattr(ti[1], "kind", "") == "keep" \
+                and keep_explains(getattr(ti[1], "side", None), by)
+            beside_ok_still = bool(sd.active) and not turning and not exiting and not self.lost_lane_latched
+            beside_ok = beside_ok_still and v > 1.0
+            was_wrong = self.route_side.wrong
+            own_side = (now - self.ww_t < 1.0 and left_line_is_yellow(self.ww_lines) and not any(q.y_m < -0.5 for q in self.ww_lines))
+            if self.route_side.update(now, rt, beside, self.route_strip, v, beside_ok, own_side):
+                self.lost_lane_latched = self.side_off = True
+                self.route_side.wrong = False
+                self.line_samples.clear()  # measured in the wrong lane: not the position to keep
+                print(f"[opbridge] GPS line is {-beside:.1f} m to the right: wrong carriageway -> route following takes over",
+                      flush=True)
+            elif self.route_side.wrong and not was_wrong:
+                print(f"[opbridge] GPS line is {-beside:.1f} m to the right, with {self.route_strip or 0.0:.1f} m of median in "
+                      f"between -> at most {self.route_side.crawl_kph:.0f} km/h until there is a gap", flush=True)
+            elif self.side_off and (not self.lost_lane_latched or now - rt > 5.0
+                                    or (by if beside is None else beside) is not None
+                                    and abs(by if beside is None else beside) < self.route_side.back_m):
+                self.side_off = False
+            # no lane in sight and the GPS line beside us: sidewalk, grass, yard (2026-12-19, D17)
+            if self.blind_side.update(rt, by, self.route_strip, v, beside_ok_still and now - self.lane_any_t > 1.0):
+                self.lost_lane_latched = self.side_off = True
+                self.line_samples.clear()
+                print(f"[opbridge] no lane in sight and the GPS line is {abs(by):.1f} m to the {'left' if by > 0 else 'right'}: "
+                      "not on our road -> route following takes over", flush=True)
+            # the same, before it happens: the line bends away and openpilot goes straight on (2026-12-19, D20, D21)
+            md = self.sm["modelV2"]
+            soon = ti is not None and ti[1] is not None and now - ti[0] < 3.0 and getattr(ti[1], "side", None) in ("left", "right") \
+                and (ti[1].dist_m is None or ti[1].dist_m < self.bend_away.turn_m)
+            # also while a turn further on is announced: in D21 the road bent right 30 m before the left turn
+            approach = self.turn is not None and self.turn.phase == "approach"
+            ours = bool(sd.active) and (approach or not turning) and not exiting and not soon and not self.lost_lane_latched
+            blind = now - self.lane_any_t > 1.0
+            weak = len(self.weaker_line) > 0 and float(np.median([p for _, p in self.weaker_line])) < 0.25
+            if self.bend_away.update(rt, rxy if now - rt < 1.0 else None, -float(md.action.desiredCurvature), v,
+                                     ours and blind, ours and weak):
+                if approach:
+                    self.turn.cancel(now, "the road bends before the turn")
+                self.lost_lane_latched = self.side_off = True
+                self.line_samples.clear()
+                print(f"[opbridge] {'no lane' if blind else 'only one line'} in sight and the GPS line bends "
+                      f"{abs(self.bend_away.diff_m):.1f} m to the "
+                      f"{'left' if self.bend_away.diff_m > 0 else 'right'} of openpilot's path -> route following takes over", flush=True)
+            # vehicles come towards us on our right = wrong carriageway; needs neither a GPS line nor a yellow line (2026-12-19,
+            # D15: 90 s against the traffic and up a motorway ramp)
+            self.own_v = v
+            self.oncoming_v = oncoming_speed(v, bool(sd.active), self.turn, self.in_junction)
+            self.sameway_v = v if self.ww_latched and not self.ww_both and not self.in_junction else None
+            self.cross_v = max(0.0, v) if self.turn is not None and self.turn.manual and not self.on_foot else None
+            if self.oncoming.wrong and (self.on_foot or now - self.oncoming.last_right > self.oncoming.cfg.hold_s):
+                self.oncoming = OncomingSide(self.oncoming.cfg)  # a new object: the vision thread may be using the old one
+            if self.oncoming.wrong and not self.oncoming_said:
+                self.oncoming_said = self.lost_lane_latched = True
+                self.stop_until = now + self.sup.brake_hold_s
+                self.stop_steer = float(self.out[0])
+                print("[opbridge] oncoming vehicles pass on our right: wrong carriageway -> disengage and stop; route following "
+                      "takes over (turning around if the GPS route is behind us)", flush=True)
+            elif self.oncoming_said and not self.oncoming.wrong:
+                self.oncoming_said = False
+                print("[opbridge] no more oncoming vehicles on our right", flush=True)
             if ho_reason is not None:
                 # 25 s: waiting at a red light (lead stopped, no lane lines in the intersection)
                 # does not trigger; queueing in a lane never sits still for a full 60 s
@@ -838,6 +1102,15 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             mdl = self.sm["modelV2"]
             if len(mdl.laneLineProbs) == 4 and min(mdl.laneLineProbs[1], mdl.laneLineProbs[2]) >= 0.3:
                 self.lane_seen_t = now
+            if len(mdl.laneLineProbs) == 4 and max(mdl.laneLineProbs[1], mdl.laneLineProbs[2]) >= 0.3:
+                self.lane_any_t = now
+            if len(mdl.laneLineProbs) == 4:
+                if self.steady_line.update(now, mdl.laneLineProbs[1], mdl.laneLineProbs[2]):  # lifts the unmarked cap (D156)
+                    self.lane_one_t = now
+            if len(mdl.laneLineProbs) == 4:
+                self.weaker_line.append((now, float(min(mdl.laneLineProbs[1], mdl.laneLineProbs[2]))))
+            while self.weaker_line and now - self.weaker_line[0][0] > 1.0:
+                self.weaker_line.popleft()
             # only trusted on marked roads (openpilot saw lane lines in the last 3 s): on dirt roads and in woods, lit
             # leaves and tree trunks get taken for yellow lines (2026-11-20
             # run 6: false wrong-way on a dirt road → drove right into the woods)
@@ -851,17 +1124,59 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             strong_right = (now - self.ww_t < 1.0
                             and any(q.strong and -3.5 <= q.y_m < -ww.cfg.side_m for q in self.ww_lines)
                             if ww is not None else False)
-            ww_on = (ww is not None and ww.active and now - self.ww_t < 1.0
+            # not while the yellow line is seen on our left right now: `active` clears only after clear_s, and
+            # latching on that stale state is self-contradictory (D99 2026-12-21: back in our lane, yellow line
+            # 2.9 m on the left, latched anyway as openpilot took over -> disengaged, stood still for 3 s)
+            # openpilot takes over just now (route following or standing before): a wrong-side state built up while it was
+            # not driving is stale. 2026-12-24 D279: in a left turn driven by route following, the yellow hatch of the
+            # junction lay 3.5 m on our right for 2 s; with no line seen afterwards the state needs 8 s to clear, and when
+            # openpilot took over in the right lane after the turn (double yellow on our LEFT) it latched at once:
+            # disengaged, coasted to a stop and stood 6 s in the lane while a tanker passed. Census of 26 live latches
+            # (scratch/op10/ww_takeover_sim.py): removes 2, both false (D99, D279), 0 of 7 real touched; a real one shows
+            # again within hold_s (1.2 s) of openpilot driving. Not when the GPS line agrees (ww_both).
+            if (ww is not None and sd.active and not self.op_was_active and ww.active and not self.ww_latched
+                    and not self.ww_both):
+                ww.restart()
+                print("[opbridge] openpilot takes over: the wrong-side state from before is dropped, must be seen again",
+                      flush=True)
+            ww_on = (ww is not None and ww.active and ww.last not in ("left", "both") and now - self.ww_t < 1.0
                      and (now - self.lane_seen_t < 3.0 or strong_right) and now >= self.ww_mute_until)
+            # the yellow line and the GPS line agree: no lanes needed, also standing and while a turn further on is announced
+            both = ww is not None and self.yellow_and_line.update(
+                now, [q.y_m for q in self.ww_dim] if now - self.ww_t < 1.0 else [], beside, v,
+                bool(sd.active) and (approach or not turning) and not exiting and not soon and not self.ww_latched
+                and now >= self.ww_mute_until)
+            if both:
+                ww.confirm()
+                self.ww_both, self.ww_lines = True, self.ww_dim
+                if approach:
+                    self.turn.cancel(now, "wrong side of the road")
+                print(f"[opbridge] yellow line and GPS line ({-beside if beside is not None else 0.0:.1f} m) both on our right", flush=True)
             self.ww_on_since = (self.ww_on_since or now) if ww_on else None
+            self.ww_both = self.ww_both and (both or self.ww_latched)
             # latch even when stopped (after 3 s): previously it never fired
             # when blocked by an oncoming car while stopped in the oncoming lane
-            if ww_on and sd.active and not self.ww_latched and (v > 1.0 or now - self.ww_on_since >= 3.0):
+            # Not while traffic goes our way on our left or in our lane (opbridge/oncoming.py same_min_u; 2026-12-25 D365: white
+            # right edge line under sodium lamps read as yellow on a night motorway, steered onto the shoulder into the barrels)
+            same = now - self.oncoming.last_same <= self.oncoming.cfg.same_hold_s
+            plain = ww_on and sd.active and not self.ww_latched and (v > 1.0 or now - self.ww_on_since >= 3.0)
+            if plain and same and not both:
+                if not self.ww_same_said:
+                    self.ww_same_said = True
+                    print(f"[opbridge] yellow line on our right, but a vehicle went our way on our left/in our lane "
+                          f"{now - self.oncoming.last_same:.1f} s ago {self.oncoming.same_info}: not the wrong side, no latch",
+                          flush=True)
+                plain = False
+            elif not ww_on:
+                self.ww_same_said = False
+            if both or plain:
                 # driving in the oncoming lane (2026-11-20: at a ramp exit / lane merge openpilot
                 # lost the lane, crossed the double yellow line and kept going the wrong way):
                 # openpilot does not know "keep right" → disengage; the adapter
                 # drives back half a lane to the right of the yellow line
                 self.ww_latched = True
+                self.ww_latch_t = now
+                self.ww_behind = None
                 self.lost_lane_latched = True
                 if not route_seen:
                     # without a route there is no route following: brake to a
@@ -873,6 +1188,16 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.ww_latched = False
                 self.ww_uturn_said = False
                 print("[opbridge] back on the right side of the road", flush=True)
+            # latched by the yellow line alone, and now a vehicle goes our way on our left or in our lane: it was not the wrong
+            # side (census: 3 false latches ended this way within 15 s, D365 #2 after 0.4 s; none of 8 real ones)
+            if self.ww_latched and not self.ww_both and self.oncoming.last_same > self.ww_latch_t:
+                self.ww_latched = False
+                self.ww_uturn_said = False
+                self.ww_mute_until = now + self.sup.wrong_way_mute_s
+                if ww is not None:
+                    ww.restart()
+                print(f"[opbridge] wrong-side latch dropped: a vehicle goes our way on our left/in our lane "
+                      f"{self.oncoming.same_info} (wrong-way check muted for {self.sup.wrong_way_mute_s:g} s)", flush=True)
             # driving back to the right makes no progress (blocked by a guardrail) for 15 s → give up and do not
             # re-check for 30 s: it may be a false positive; do not keep pushing into a wall (2026-11-20
             # false positive on a bridge at night: recovery steered full right and pushed against the
@@ -893,7 +1218,9 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # handed back, openpilot stops behind it again, AEB brakes again, another
             # 60 s wait → endless loop); let route following reverse around it first
             if (self.lost_lane_latched and not sd.active and self.lane_src != "none" and v < 1.0
-                    and not self.ww_latched and not self.engage_block and not self.parked_ho.keep_route(now)):
+                    and not self.ww_latched and not self.oncoming.wrong and not self.engage_block
+                    and not self.side_off  # still beside the GPS line: sidewalk or wrong lane (2026-12-19, D17)
+                    and not self.parked_ho.keep_route(now)):
                 # stopped, lane visible, and the takeover gate allows it → can take over again. Not cleared
                 # while the gate still blocks: a weak lane or route mismatch are cases route following
                 # must drive through (2026-11-21 run 53 "Route is X deg off", run 68 "No lane ahead" with a cargo box
@@ -933,10 +1260,31 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.noengage_t = None
                 print(f"[opbridge] cannot engage for 8 s ({self.engage_block}) and a GPS route is visible "
                       "-> route following", flush=True)
+            if self.pace.update(now, self.stats["frames"]):
+                if self.pace.slow:
+                    print(f"[opbridge] COMPUTER TOO SLOW: openpilot got {self.pace.hz:.1f} pictures/s over the last 10 s (it needs "
+                          "about 18) -> stopping until it keeps up again; close other programs", flush=True)
+                    if v > 1.0 and not self.recovery.active and (sd.active or (self.turn is not None and self.turn.manual)):
+                        self.stop_until, self.stop_steer = now + self.sup.brake_hold_s, float(self.out[0])
+                else:
+                    print(f"[opbridge] the computer keeps up again ({self.pace.hz:.1f} pictures/s)", flush=True)
+            if self.pace.slow:  # nobody drives on old pictures: not openpilot (guard below), not route following, not the recovery
+                if self.recovery.active:
+                    self.recovery.reset()  # reversing: let go, no L2 (that would be throttle backwards)
+                if self.turn is not None and self.turn.phase:
+                    self.turn.cancel(now, "computer too slow")
+            if self.fuel.push(now, max(v, self.v_abs), self.out[1], self.out[2] if self.rec_phase == "reverse" else 0.0):
+                print("[opbridge] OUT OF FUEL: the pump light is on and the car moves neither forward nor backward -> disengaged "
+                      "until it has fuel", flush=True)
+                self.recovery.reset()
+                if self.turn is not None and self.turn.phase:
+                    self.turn.cancel(now, "out of fuel")
+            if self.fuel.empty:
+                self.gave_up_until = max(self.gave_up_until, now + 1.0)  # nothing is pressed, as after a recovery that gave up
             if (self.lost_lane_latched and self.turn is not None and not self.turn.phase and not sd.active
                     and not self.on_foot
                     and self.args.engage and self.sender is not None and (self.arm_sw is None or self.arm_sw.armed)
-                    and not self.recovery.active and now >= self.gave_up_until
+                    and not self.recovery.active and now >= self.gave_up_until and not self.pace.slow
                     and now - self.route_seen_t < 1.5):
                 self.crawl_wait = self.crawl_wait or now
                 if now - self.crawl_wait > (0.3 if v > 1.0 else 2.0):
@@ -946,20 +1294,51 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                         self._start_follow(now)
             else:
                 self.crawl_wait = None
+            if self._handover_late(now, v, bool(sd.active), human_drive) and self.turn is not None and self.sender is not None \
+                    and (self.arm_sw is None or self.arm_sw.armed) and not self.recovery.active:
+                why = self.engage_block or "not engaged"
+                if self.turn.phase == "cooldown" and now - self.route_seen_t < 1.5 and self.turn.resume(now, why):
+                    print(f"[opbridge] GPS turn: {self.turn.last_event}", flush=True)
+                    self._start_follow(now)
+                else:  # no route line to follow: do not roll on with nobody driving
+                    self.stop_until, self.stop_steer = now + self.sup.brake_hold_s, float(self.out[0])
+                    print(f"[opbridge] openpilot did not take over ({why}) at {3.6 * v:.0f} km/h -> braking", flush=True)
             # supervision: feed lost, cutscene, no lane for too long → driving not allowed
             self._junction_hold(now, v, sd)
             if self.ww_latched:
                 self.guard = "Wrong side of the road: moving back right"
+            elif self.oncoming.wrong:
+                self.guard = "Wrong side of the road: oncoming traffic on our right"
             elif self.lost_lane_latched:
                 self.guard = "Lost lane (out of ODD)"
             elif self.junction_hold:
                 self.guard = "Junction: take over or set a GPS route"
+            elif self._video_age(now) > self.sup.frozen_stop_s:
+                self.guard = "Video frozen"  # _drive_frozen brakes
             elif not fresh:
                 self.guard = "No video / speed estimate"
+            elif now - self.sm.recv_time["modelV2"] > 1.0:
+                # openpilot stays engaged for seconds on its last plan (2026-12-19)
+                if sd.active and v > 1.0 and not self.guard.startswith("No model"):
+                    self.stop_until = now + self.sup.brake_hold_s
+                    self.stop_steer = float(self.out[0])
+                elif not engaged_once and v > self.sup.start_roll_mps and not human_drive:
+                    self.start_roll_t = self.start_roll_t or now
+                    if now - self.start_roll_t > self.sup.start_roll_s:
+                        if now >= self.stop_until:
+                            print(f"[opbridge] the car rolls at {3.6 * v:.0f} km/h and openpilot has no output yet -> braking", flush=True)
+                        self.stop_until, self.stop_steer = now + 0.5, 0.0
+                else:
+                    self.start_roll_t = None
+                self.guard = "No model output from openpilot"
             elif self.stats["letterbox"] >= 3:
                 self.guard = "Cutscene (letterbox)"
             else:
                 self.guard = ""
+            if self.fuel.empty:
+                self.guard = "Out of fuel"
+            if self.pace.slow:
+                self.guard = f"Computer too slow ({self.pace.hz:.0f} pictures/s): close other programs"
             if now < self.gave_up_until and not self.guard:
                 self.guard = "Stuck: recovery gave up"
             if self.vis_failed and self.aeb is not None and not self.guard:
@@ -1056,6 +1435,22 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             rk.keep_time()
         self.shutdown()
 
+
+    def _wait_on_map(self, now: float, engageable: bool) -> bool:
+        """--start-from-map, once per main loop turn until the game runs. False: give up, the game stays paused."""
+        ms = self.map_start
+        fresh = now - self.sm.recv_time["modelV2"] < 0.3
+        button = ms.update(now, fresh, engageable, self.map_view)
+        if self.sender is not None:
+            self.sender.send(Pad(buttons={"close": BTN_CIRCLE, "handbrake": BTN_CROSS}.get(button, 0)), CMD_AUTOPILOT if button else 0)
+        if ms.state == "done":
+            self.hud_seen_t = now
+            print("[opbridge] start: openpilot has output, " + ("the map is closed -> driving" if ms.presses else
+                                                                  "the game is not paused -> driving"), flush=True)
+        elif ms.state == "failed":
+            print("[opbridge] start: " + ("the map does not close" if ms.presses else "no output from openpilot")
+                  + " -> ending the run (exit code 6)", flush=True)
+        return ms.state != "failed"
 
     def shutdown(self) -> None:
         try:

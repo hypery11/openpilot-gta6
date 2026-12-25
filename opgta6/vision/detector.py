@@ -285,6 +285,19 @@ class ObjectDetector:
     def detect(self, bgr: np.ndarray) -> list[Detection]:
         return self.process(bgr).detections
 
+    def detect_lights(self, bgr: np.ndarray, conf: float = 0.05) -> list[Detection]:
+        """Traffic lights only, down to a low confidence: opbridge/redlight.py asks about an enlarged piece around a red lamp."""
+        thr, low = self._thr, self._min_thr
+        self._thr = np.full_like(thr, np.inf)
+        for cid, name in self.names.items():
+            if name == "traffic light":
+                self._thr[int(cid)] = conf
+        self._min_thr = conf
+        try:
+            return self.detect(bgr)
+        finally:
+            self._thr, self._min_thr = thr, low
+
     def process(self, bgr: np.ndarray, t_capture_ns: int = 0) -> DetectorResult:
         t0 = time.perf_counter()
         x = self.preprocess(bgr)

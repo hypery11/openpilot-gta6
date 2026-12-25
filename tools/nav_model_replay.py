@@ -79,7 +79,10 @@ class NavModelState:
 
     def __init__(self, pkl: Path, warp_pkl: Path, cam_w: int = 1928, cam_h: int = 1208):
         from tinygrad import Context, Tensor
-        from tinygrad.engine.realize import lower_and_compile
+        try:
+            from tinygrad.codegen.compile import lower_and_compile  # openpilot 1.0
+        except ImportError:
+            from tinygrad.engine.realize import lower_and_compile
 
         from examples.openpilot.helpers import load_pickle
         from opbridge.frames import nv12_info
@@ -105,7 +108,10 @@ class NavModelState:
         self.run_model.captured._linear = lower_and_compile(self.run_model.captured._linear)
         self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
                         for name, (shape, dtype, device) in jits["output_specs"].items()}
+        self.swap_state = hasattr(Tensor, "export")  # openpilot 1.0: the new state has its own buffer, swapped after each run
         for name, next_name in self.state_pairs.items():
+            if self.swap_state:
+                break
             state = self.input_queues[name]
             self.outputs[next_name] = _input_view(state._buffer(), state.shape, state.dtype, 0)
         self.copy_outputs = _compile_copy(self.outputs["outputs"].to("CPU"))
@@ -161,7 +167,11 @@ class NavModelState:
         self.copy_inputs()
         self.input_queues["new_img"] = self.run_warp(**self.warp_inputs)
         self.run_model(output_buffers=self.outputs, **self.input_queues)
-        return self.copy_outputs().numpy()[0]
+        out = self.copy_outputs().numpy()[0]
+        if self.swap_state:
+            for name, next_name in self.state_pairs.items():
+                self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
+        return out
 
     def describe(self) -> dict:
         md = self.jits["metadata"]
@@ -180,7 +190,12 @@ def _input_view(buffer, shape, dtype, offset):
 
 
 def _compile_copy(tensor):
+    from tinygrad import Tensor
     from tinygrad.engine.jit import CapturedJit
+    if hasattr(Tensor, "export"):  # openpilot 1.0, as in its modeld.compile_copy
+        fn, externs = Tensor.export(tensor)
+        jit = CapturedJit(tensor, Tensor.compile(fn), externs, [], [], {})
+        return lambda: jit([], {})
     from tinygrad.engine.realize import compile_linear
 
     jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])

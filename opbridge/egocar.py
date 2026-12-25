@@ -40,6 +40,7 @@ class EgoFinderConfig:
     # box bottom must reach at least this far down the frame (lead and oncoming car boxes end near the horizon)
     bottom_min: float = 0.68
     width_range: tuple[float, float] = (0.07, 0.45)
+    cut_off: float = 0.985  # box bottom below this line = cut off by the lower edge of the picture
     top_min: float = 0.30  # box top never above this (the horizon is near 0.29; higher means it merged with something else)
     agree_iou: float = 0.5  # IoU with the median box below this is an outlier (e.g. merged with a car in the next lane)
     q_lo: float = 0.2  # quantile for the outer edges (conservative: must also cover boxes while the camera swings in turns)
@@ -48,6 +49,11 @@ class EgoFinderConfig:
     margin_bottom: float = 0.02
     change_min: float = 0.008  # rebuild the virtual camera tables only when an edge moves more than this
     v_min: float = 2.0  # sample only while driving forward (m/s)
+    # The same car in the same chase camera keeps its size: a much lower box inside the known one is only a part of it.
+    # 2026-12-19 (D30, dark pickup at night): YOLO saw only the cab, the box shrank to it for 68 s; the uncovered tailgate stayed
+    # in openpilot's picture and the emergency brake hit at 37 km/h for our own roof
+    part_h: float = 0.67  # box height / known height; parts 0.5-0.6, whole cars 0.74 and up (zoom with speed)
+    part_max_n: int = 60  # this many parts in a row (about 30 s of driving) -> it is a smaller car after all, measure again
 
 
 def iou(a: Rect, b: Rect) -> float:
@@ -59,8 +65,12 @@ def iou(a: Rect, b: Rect) -> float:
 
 
 def pick_ego(dets, w: int, h: int, cfg: EgoFinderConfig) -> Rect | None:
-    """The box in the detections that most looks like our own car (normalized); None if none."""
+    """The box in the detections that most looks like our own car (normalized); None if none.
+
+    The biggest one, but a box cut off by the lower edge of the picture only when there is nothing else: that is a car
+    right behind us, between the camera and our car. Taken as ours, our real car became an obstacle 0-3 m ahead."""
     best: Rect | None = None
+    best_key = (False, 0.0)
     for d in dets:
         if d.name not in VEHICLES or d.conf < cfg.conf:
             continue
@@ -71,8 +81,9 @@ def pick_ego(dets, w: int, h: int, cfg: EgoFinderConfig) -> Rect | None:
             continue
         if not cfg.width_range[0] <= bw <= cfg.width_range[1]:
             continue
-        if best is None or bw * (r[3] - r[1]) > (best[2] - best[0]) * (best[3] - best[1]):
-            best = r
+        key = (r[3] < cfg.cut_off, bw * (r[3] - r[1]))
+        if best is None or key > best_key:
+            best, best_key = r, key
     return best
 
 
@@ -122,7 +133,29 @@ def near_traffic(dets, w: int, h: int, ego: Rect | None = None, conf: float = 0.
     return n
 
 
-def on_foot(dets, w: int, h: int) -> bool:
+def behind_windscreen(x0: float, y0: float, x1: float, y1: float, w: int, h: int) -> bool:
+    """A person box (pixels) shaped like someone sitting in our own car, seen from the front: head and shoulders only, at the
+    bottom of the frame. Measured 2026-12-19: driver and passenger h/w 1.16 and 0.94, 0.28-0.30 of the frame high, bottom at
+    0.98. The player really outside during a recovery (4 recordings): standing h/w 2.0-3.3, knocked down 0.43."""
+    ratio = (y1 - y0) / max(1.0, x1 - x0)
+    return 0.8 <= ratio <= 1.35 and (y1 - y0) / h < 0.36 and y1 / h > 0.93
+
+
+def own_car_in_place(dets, w: int, h: int, own: Rect | None, min_iou: float = 0.4) -> bool:
+    """A vehicle is where our own car was measured while driving (own, normalized). Measured over all recorded "on foot"
+    hits (2026-12-20): player really outside: overlap at most 0.24 (the camera follows the player, the car is elsewhere in
+    the picture); player in the car with people beside it: 0.52-0.88."""
+    if own is None:
+        return False
+    for d in dets:
+        if d.name in VEHICLES:
+            x0, y0, x1, y1 = (float(v) for v in d.xyxy)
+            if iou((x0 / w, y0 / h, x1 / w, y1 / h), own) >= min_iou:
+                return True
+    return False
+
+
+def on_foot(dets, w: int, h: int, looking_back: bool = False, own: Rect | None = None) -> bool:
     """In the chase camera the player is at the frame centre: a large "person" in the middle and no big car covering the
     centre → the player is out of the vehicle (on foot).
     (Same as tools/get_car.py; measured 2026-11-20: after the original owner took the car back, run.py kept sending steering
@@ -132,12 +165,21 @@ def on_foot(dets, w: int, h: int) -> bool:
     person and a car in the middle → kept treating it as in a vehicle). On foot the camera puts the person centre-right
     (cx up to 0.75), so the range is wider.
     The "person" visible while in a vehicle is the driver in the rear window: inside our car box, feet (box bottom)
-    above the car's bottom."""
+    above the car's bottom.
+    looking_back: the camera faces the front of our car (reverse recovery holds R3): YOLO often misses the car body there and
+    only sees the people behind the windscreen. Taken as on foot, nothing was sent any more and the camera stayed turned
+    around for good (2026-12-19, stuck under an overpass).
+    own: where our car was measured while driving. As long as a car is there we are in it, whoever walks past beside it: a
+    pedestrian on the sidewalk with feet below our bumper in the picture ended a good drive (2026-12-20, D71)."""
+    if own_car_in_place(dets, w, h, own):
+        return False
     persons, cars, bikes = [], [], []
     for d in dets:
         x0, y0, x1, y1 = (float(v) for v in d.xyxy)
         cx, cy = 0.5 * (x0 + x1) / w, 0.5 * (y0 + y1) / h
         if d.name == "person" and 0.25 < cx < 0.78 and 0.35 < cy < 0.95 and (y1 - y0) / h > 0.25 and d.conf > 0.5:
+            if looking_back and behind_windscreen(x0, y0, x1, y1, w, h):
+                continue
             persons.append((y1 / h, x0 / w, x1 / w))
         if d.name in VEHICLES and 0.3 < cx < 0.7 and 0.35 < cy < 0.95 and (x1 - x0) / w > 0.2:
             cars.append(y1 / h)
@@ -217,6 +259,18 @@ class EgoCarFinder:
         self.boxes: deque[tuple[float, Rect]] = deque(maxlen=self.cfg.window)
         self.n_seen = 0
         self.n_miss = 0
+        self.whole: Rect | None = None  # this car's measured box, without margin
+        self.n_part = 0  # parts of it seen in a row
+
+    def reset(self) -> None:
+        """Another car: measure from the beginning."""
+        self.boxes.clear()
+        self.whole, self.n_part = None, 0
+
+    def is_part(self, r: Rect) -> bool:
+        """Only a part of our own car (cab, tailgate), not the whole one."""
+        w, m = self.whole, self.cfg.margin_x
+        return w is not None and r[3] - r[1] < self.cfg.part_h * (w[3] - w[1]) and r[0] > w[0] - m and r[2] < w[2] + m
 
     @property
     def detector(self):
@@ -236,6 +290,13 @@ class EgoCarFinder:
         if r is None:
             self.n_miss += 1
             return
+        if self.is_part(r):
+            self.n_part += 1
+            self.n_miss += 1
+            if self.n_part < self.cfg.part_max_n:
+                return
+            self.reset()
+        self.n_part = 0
         self.n_seen += 1
         self.boxes.append((t, r))
 
@@ -253,6 +314,7 @@ class EgoCarFinder:
         a = a[keep]
         x0, y0 = (float(np.quantile(a[:, i], c.q_lo)) for i in (0, 1))
         x1, y1 = (float(np.quantile(a[:, i], 1.0 - c.q_lo)) for i in (2, 3))
+        self.whole = (x0, y0, x1, y1)
         return (max(0.0, x0 - c.margin_x), max(0.0, y0 - c.margin_top), min(1.0, x1 + c.margin_x),
                 min(1.0, y1 + c.margin_bottom))
 
@@ -262,6 +324,38 @@ class EgoCarFinder:
         if cur is None:
             return True
         return max(abs(a - b) for a, b in zip(new, cur)) > self.cfg.change_min
+
+
+class StartPlace:
+    """Where our car stands in the picture before it has been measured while driving: ONLY for the on-foot check (not the
+    occlusion mask). D91, D129, D205 (2026-12-23): a person at our car before it first drove (a blocked driver walking to
+    our door) was taken for the player on foot, because there was no measured place to compare with; the leg ended
+    although Jason sat in the car. A fixed default place was rejected (it hid 5 real on-foot cases: Jason walking behind
+    a parked car), so this one is measured per leg, and only from pictures that do not look on foot themselves: a start
+    on foot behind a parked car measures nothing.
+    Replay (scratch/op10/foot_start.py): of 6 recorded on-foot hits before the car was measured, only D205 (false) had a
+    start place, and it is suppressed; really on foot, a vehicle overlaps our measured place by at most 0.24
+    (scratch/op10/foot_iou.py), the check needs 0.4."""
+
+    every_s: float = 0.5  # one box per half second (as the driving measurement)
+
+    def __init__(self, cfg: EgoFinderConfig | None = None) -> None:
+        self.finder = EgoCarFinder(cfg)
+        self.place: Rect | None = None
+        self._t = -1e9
+
+    def reset(self) -> None:
+        self.finder.reset()
+        self.place, self._t = None, -1e9
+
+    def add(self, t: float, ego: Rect | None, looks_on_foot: bool) -> None:
+        if ego is None or looks_on_foot or t - self._t < self.every_s:
+            return
+        self._t = t
+        self.finder.add(t, ego)
+        est = self.finder.estimate(t)
+        if est is not None:
+            self.place = est
 
 
 def fmt(r: Rect | None) -> str:

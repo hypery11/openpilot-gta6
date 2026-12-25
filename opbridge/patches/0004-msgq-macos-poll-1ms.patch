@@ -1,5 +1,5 @@
 diff --git a/msgq/msgq.cc b/msgq/msgq.cc
-index d65fc9e..82ce45d 100644
+index d65fc9e..c828dcc 100644
 --- a/msgq/msgq.cc
 +++ b/msgq/msgq.cc
 @@ -447,7 +447,8 @@ int msgq_poll(msgq_pollitem_t * items, size_t nitems, int timeout){

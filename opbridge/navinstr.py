@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -48,6 +49,10 @@ def _icon_side(icon_bgr: np.ndarray) -> str | None:
     g = cv2.cvtColor(icon_bgr, cv2.COLOR_BGR2GRAY)
     dark = g < 90
     h, w = dark.shape
+    # Only the inner part of the box: an icon at the edge of the minimap reaches into its lower edge, and the black outline
+    # counted as arrow (2026-12-20, D66: "turn left" read as "other" for 36 s, the turn was never prepared)
+    dark[:int(0.08 * h)] = dark[int(0.82 * h):] = False
+    dark[:, :int(0.1 * w)] = dark[:, int(0.9 * w):] = False
     ys, xs = np.nonzero(dark)
     if len(xs) < 40:
         return "other"
@@ -77,6 +82,63 @@ def _read_dist(bgr: np.ndarray) -> float | None:
     if re.fullmatch(r"\d{1,4}", out):
         return float(out)
     return None
+
+
+class DistCheck:
+    """A distance reading that falls faster than any car drives is held back until two more readings confirm it.
+
+    The digits are blurred by the video and both readers cut them short: 2026-12-22, D125, live readings 134, 11, 1, 96, 9, 93
+    for a turn about 130 m ahead ("111" read as 11, "107" as 1, "93" as 9). TurnAssist began its turn approach at "11 m" and
+    braked from 41 to 24 km/h 110 m before the corner; a reading below 12 m with any side street on the minimap within 30 m
+    starts route following through the wrong corner. In all live drives 17 of 52 approaches begun below 30 m at over 18 km/h
+    were dropped again within 3 s. Misreads come in bursts of a second or more (12, 11, 1) and fit each other, so agreeing
+    readings are not enough: a fall whose digits are the start or the end of a number the countdown can still be at ("11"
+    of 111, "1" of 107, "38" of 138) is a cut-off reading and never taken while the countdown is fresh. Any other fall needs
+    three readings that agree.
+    A held-back reading comes out as unreadable (dist_m None): TurnAssist treats that as "not seen" for at most lost_s. A true
+    sudden fall (route recalculated to a nearer turn) is taken two readings (about 1 s) later. A rise is always taken (next
+    instruction); after `stale_s` without a reading anything is taken."""
+
+    def __init__(self, max_mps: float = 40.0, margin_m: float = 10.0, stale_s: float = 3.0, confirm_n: int = 3) -> None:
+        self.max_mps, self.margin_m, self.stale_s, self.confirm_n = max_mps, margin_m, stale_s, confirm_n
+        self.last: tuple[float, float] | None = None  # (time, accepted distance)
+        self.chain: list[tuple[float, float]] = []  # held-back readings that agree with each other
+
+    def _fits(self, t0: float, d0: float, t: float, d: float) -> bool:
+        return d >= d0 - (self.max_mps * max(0.0, t - t0) + self.margin_m)
+
+    def _cut_off(self, t: float, d: float) -> bool:
+        """d (whole meters) reads like a number in the countdown's range with digits missing at the start or the end."""
+        if self.last is None or d != int(d) or d >= 1000:
+            return False
+        t0, d0 = self.last
+        r = str(int(d))
+        # at most one second of countdown below the last good reading: further down nearly every number would match, and a
+        # real fall (route recalculated) would be held back for good
+        lo, hi = max(0, int(d0 - self.max_mps * min(1.0, max(0.0, t - t0)) - self.margin_m)), int(d0 + self.margin_m)
+        return any(len(n) > len(r) and (n.startswith(r) or n.endswith(r)) for n in map(str, range(lo, hi + 1)))
+
+    def update(self, t: float, instr: TurnInstr | None) -> TurnInstr | None:
+        if instr is None or instr.dist_m is None:
+            return instr
+        d = instr.dist_m
+        if self.last is not None and t - self.last[0] > self.stale_s:
+            self.last, self.chain = None, []
+        if self.last is None or self._fits(*self.last, t, d):
+            self.last, self.chain = (t, d), []
+            return instr
+        if self._cut_off(t, d):
+            self.chain = []
+            return TurnInstr(instr.side, None, instr.kind)
+        if self.chain:
+            p = self.chain[-1]
+            if not (t - p[0] <= self.stale_s and self._fits(*p, t, d) and d <= p[1] + self.margin_m):
+                self.chain = []
+        self.chain.append((t, d))
+        if len(self.chain) >= self.confirm_n:
+            self.last, self.chain = (t, d), []  # the readings agree: the fall is real
+            return instr
+        return TurnInstr(instr.side, None, instr.kind)
 
 
 def read_turn(bgr: np.ndarray) -> TurnInstr | None:
@@ -110,9 +172,9 @@ def arrow_heading(bgr: np.ndarray, center: tuple[float, float] = ARROW_C) -> flo
     The arrow is about 10 px and its colors invert with the minimap theme: at night a white "➤" in a dark circle, by day
     a dark "➤" in a white circle (measured by day 2026-11-20: looking only for white pixels took in the whole white
     disc, the symmetry axis went wrong and it read 129°). Method: the median inside the circle (radius 6 px, avoiding
-    the rim) is the background; the minority of pixels opposite to the background is the arrow → find the
-    mirror-symmetry axis through the centroid → the third moment
-    along the axis (longer on the tip side) gives the direction."""
+    the rim) is the background; the minority of pixels opposite to the background is the arrow → compare
+    it with the arrow's outline turned to every angle. (Until 2026-12-19 its mirror-symmetry axis was used; the arrow is almost an
+    equilateral triangle, so blurred pictures read 120° wrong: -22° as +95°, and each time R3 was pressed.)"""
     import cv2
 
     if bgr.shape[:2] != (1080, 1920):
@@ -121,6 +183,20 @@ def arrow_heading(bgr: np.ndarray, center: tuple[float, float] = ARROW_C) -> flo
     x0, y0 = int(round(cx)) - 12, int(round(cy)) - 12
     g = cv2.cvtColor(bgr[y0:y0 + 25, x0:x0 + 25], cv2.COLOR_BGR2GRAY).astype(np.float32)
     return _arrow_from_gray(g, cx - x0, cy - y0)
+
+
+# Share of the arrow's angle that the virtual camera is turned by. Checked 2026-12-20 on 44 stretches of 39 recordings
+# against the car's sideways motion between its lane lines (needs no angle at all): below about 6° only 10–25 % of the
+# reading is real. Turned by all of it, the error of the car's heading in the lane grew from 0.90° to 1.71° in bends and
+# from 1.59° to 3.73° in tight bends (windows of 1 s). Above 7° there were too few pictures with lane lines; the first
+# measurement (2026-11-20, tight bends) supports the full angle there.
+CAM_TURN_SHARE = ((6.0, 0.25), (12.0, 1.0))  # (arrow angle, share): constant outside, straight line between
+
+
+def camera_turn(arrow_deg: float) -> float:
+    """Smoothed arrow angle (degrees, right positive) → how far to turn the virtual camera."""
+    (a0, s0), (a1, s1) = CAM_TURN_SHARE
+    return arrow_deg * (s0 + (s1 - s0) * min(1.0, max(0.0, (abs(arrow_deg) - a0) / (a1 - a0))))
 
 
 def arrow_heading_luma(y_plane: np.ndarray, center: tuple[float, float] = ARROW_C) -> float | None:
@@ -164,39 +240,48 @@ def _arrow_from_gray(g: np.ndarray, c0x_px: float, c0y_px: float) -> float | Non
     mx, my = float((wgt * xx).sum() / tot), float((wgt * yy).sum() / tot)
     if math.hypot(mx - c0x, my - c0y) > 3.0 * up:
         return None
-    best, best_s = None, -1.0
-    sq = float((wgt * wgt).sum())
-    for deg in range(0, 180, 2):
-        a = math.radians(deg)
-        ux, uy = math.sin(a), -math.cos(a)  # axis direction (deg = 0: up)
-        # Mirror across the line through the centroid with direction u: p' = 2·((p−m)·u)u − (p−m) + m
-        m = np.array([[2 * ux * ux - 1, 2 * ux * uy, 0.0], [2 * ux * uy, 2 * uy * uy - 1, 0.0]], np.float32)
-        m[0, 2] = mx - (m[0, 0] * mx + m[0, 1] * my)
-        m[1, 2] = my - (m[1, 0] * mx + m[1, 1] * my)
-        r = cv2.warpAffine(wgt, m, (w, h), flags=cv2.INTER_LINEAR)
-        sc = float((wgt * r).sum()) / max(sq, 1e-6)
-        if sc > best_s:
-            best, best_s = deg, sc
-    # 2° grid → parabolic interpolation to sub-degree
-    def score(deg: float) -> float:
-        a = math.radians(deg)
-        ux, uy = math.sin(a), -math.cos(a)
-        m = np.array([[2 * ux * ux - 1, 2 * ux * uy, 0.0], [2 * ux * uy, 2 * uy * uy - 1, 0.0]], np.float32)
-        m[0, 2] = mx - (m[0, 0] * mx + m[0, 1] * my)
-        m[1, 2] = my - (m[1, 0] * mx + m[1, 1] * my)
-        return float((wgt * cv2.warpAffine(wgt, m, (w, h), flags=cv2.INTER_LINEAR)).sum()) / max(sq, 1e-6)
-    s0, sm, sp = best_s, score(best - 2), score(best + 2)
-    den = sm - 2 * s0 + sp
-    deg = best + (0.0 if abs(den) < 1e-9 else float(np.clip(0.5 * (sm - sp) / den, -1, 1)) * 2.0)
-    if best_s < 0.6:  # not symmetric: not an arrow (covered by another icon, etc.)
-        return None
-    a = math.radians(deg)
-    ux, uy = math.sin(a), -math.cos(a)
-    proj = (xx - mx) * ux + (yy - my) * uy
-    skew = float((wgt * proj ** 3).sum())
-    if skew < 0:  # tip is on the other side
-        deg += 180.0
+    bank = _arrow_bank()
+    q = cv2.resize(cv2.getRectSubPix(wgt.astype(np.float32), (ARROW_S, ARROW_S), (mx, my)), (ARROW_S // 2, ARROW_S // 2), interpolation=cv2.INTER_AREA).ravel()
+    q = q - q.mean()
+    score = bank @ (q / max(float(np.linalg.norm(q)), 1e-6))
+    k, n = int(np.argmax(score)), len(score)
+    best = float(score[k])
+    apart = np.abs((np.arange(n) - k + n // 2) % n - n // 2) * (360.0 / n)
+    if best < ARROW_MIN_SCORE or best - float(score[apart >= 60.0].max()) < ARROW_MIN_LEAD:
+        return None  # not an arrow, covered by an icon, or blurred so much that another direction fits as well
+    sm, sp = float(score[k - 1]), float(score[(k + 1) % n])  # 2° grid → parabolic interpolation to sub-degree
+    den = sm - 2 * best + sp
+    deg = (k + (0.0 if abs(den) < 1e-9 else float(np.clip(0.5 * (sm - sp) / den, -1, 1)))) * (360.0 / n)
     return float((deg + 180.0) % 360.0 - 180.0)
+
+
+# Outline of the arrow in px, tip up: fitted to the average of 1800 clear pictures, day and night (correlation 0.993)
+ARROW_OUTLINE = ((0.0, -5.5), (4.0, 2.5), (0.0, 1.0), (-4.0, 2.5))
+ARROW_S = 56  # side of the compared patch at 4x
+# Limits measured on 127,000 pictures from 23 drives: clear arrows score 0.98 with a lead of 0.036 over any direction 60° or
+# more away; these limits keep 99.4 % of the readings, 0.01 % of them more than 40° off their neighbours.
+ARROW_MIN_SCORE = 0.85
+ARROW_MIN_LEAD = 0.01
+
+
+@lru_cache(maxsize=1)
+def _arrow_bank() -> np.ndarray:
+    """The outline turned to 0, 2, ... 358°, centred on its centroid, one normalized row each."""
+    import cv2
+
+    rows, side, k = [], ARROW_S, 4
+    for deg in range(0, 360, 2):
+        a = math.radians(deg)
+        pts = np.array([(x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)) for x, y in ARROW_OUTLINE])
+        big = np.zeros((side * k, side * k), np.uint8)
+        cv2.fillPoly(big, [np.round(pts * 4 * k + side * k / 2).astype(np.int32)], 255)
+        im = cv2.resize(cv2.GaussianBlur(big.astype(np.float32), (0, 0), 0.5 * 4 * k), (side, side), interpolation=cv2.INTER_AREA)
+        yy, xx = np.mgrid[0:side, 0:side]
+        c = (float((im * xx).sum() / im.sum()), float((im * yy).sum() / im.sum()))
+        v = cv2.resize(cv2.getRectSubPix(im, (side, side), c), (side // 2, side // 2), interpolation=cv2.INTER_AREA).ravel()
+        v = v - v.mean()
+        rows.append(v / np.linalg.norm(v))
+    return np.stack(rows).astype(np.float32)
 
 
 def rotate_route(route_xy: np.ndarray, heading_deg: float) -> np.ndarray:

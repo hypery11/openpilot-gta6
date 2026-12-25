@@ -127,14 +127,19 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.1)
+## Status (v0.2, on openpilot 1.0)
 
-Follows marked roads and a minimap route at moderate speed (up to about 50 km/h), keeps its distance from the car
+Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
+route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
+- 194 recorded test drives on openpilot 1.0 (23 to 25 December 2026): **160 reached the destination (82%)**. Read it with
+  care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
+  were avoided. It is not a success rate for the whole map.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
-- Not reliable yet: intersections, U-turns, unmarked roads at night, police chases, and other drivers who decide to
-  pick a fight. Expect interventions.
+- Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
+  drivers who decide to pick a fight. It can also mistake a distant red lamp for a traffic light and wait when it should
+  drive. Expect interventions.
 
 Every number here comes from an unedited recording of the whole run and its telemetry: speed, steering and pedal
 commands, engagement state and every intervention. The overlay is openpilot's own predicted path and lane lines.

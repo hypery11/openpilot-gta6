@@ -24,6 +24,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from opgta6.vision.subtitles import route_coloured, subtitle_boxes
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = ROOT / "configs" / "minimap.json"
 
@@ -77,6 +79,24 @@ class MinimapConfig:
     # Route start farther than connector_min_m from the arrow: find a path along minimap roads that connects to the route (BFS) instead of a straight line
     # (2026-11-27: in the first 1.5 s of following the line off the road, the navigation line nearly always started from another road alongside; a straight fill = through grass and medians)
     connector_min_m: float = 3.0
+    # ... but not when the line starts this close to straight ahead and this near: that gap is the faded end of the line itself. In 142
+    # recordings 182 of 330 such paths along roads began that way (median gap 3.3 m, just over connector_min_m)
+    connector_ahead_deg: float = 30.0
+    connector_ahead_m: float = 5.5
+    # A route that turns back later is drawn twice, the way back on the other carriageway: follow the line that starts at the car
+    prefer_start: bool = True
+    # The same with the turn itself on the minimap (one line, bent back): trace it from its start, not from the point nearest to the car
+    trace_from_start: bool = True
+    back_min_m: float = 12.0  # at least this much route before the point nearest to the car
+    back_start_max_m: float = 20.0  # the start is at most this far from the car
+    # The line fades out towards the arrow: follow the faint piece back from the first bright pixels (2026-12-20). Share of the line's own
+    # colour (without brightness) that still counts; the road itself is at about 0.02, the line 2 m before the arrow at 0.14
+    fade_min: float = 0.07
+    # Bright line and faint end both farther to the side than this: another lane or road, the faint piece is not used. At 30 the two
+    # readings took turns in the middle of a corner (2026-12-20, D77: target 15 deg, then 52 deg to the left, stick to the stop). City
+    # drives of that day: 29 such jumps, 19 at 60; first metres of the line off by 2.6 -> 2.3 m where it matters (beside_cmp, flip_live)
+    fade_beside_deg: float = 60.0
+    fade_max_widths: float = 6.0  # bright line begins farther away than this many line widths: that is no fading (about 3 at 1080p)
     connector_max_m: float = 60.0  # max length of a connection along roads (longer counts as unreachable)
     min_width_ratio: float = 0.35  # measured line width / expected line width
     max_width_ratio: float = 2.6
@@ -85,6 +105,7 @@ class MinimapConfig:
     # Components closer to the main component than this many line widths are merged in (icons and overpasses cut the line). 1.5 -> 2.2 (2026-11-21): interstate
     # bridge decks cut the navigation line by 12-14 px; of 825 saved pictures, those with a route read went from 250 to 258, with routes in other pictures nearly unchanged
     merge_gap_frac: float = 2.2
+    hide_subtitles: bool = True  # leave out a speaker's name in the route colour lying on the minimap (opgta6/vision/subtitles.py)
     arrow_fill_frac: float = 0.02  # arrow radius / picture height: route pixels within it are filled with their convex hull (plugs the gap under the arrow)
     method: str = "thin"  # thin (thinning, default) | rows (row-by-row scan, heading-up only)
     # --- arrow (required for north-up; for heading-up it can serve as a check that the HUD is present) ---
@@ -354,6 +375,15 @@ def road_masks(hsv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return road, green
 
 
+def water_mask(hsv: np.ndarray) -> np.ndarray:
+    """Water on the GTA6 minimap (bool). Measured 2026-12-19 over 308 recordings: by day teal H 91-97, S 74-131, V 105-172; at
+    night purple H 117-122, S 83-110, V 60-82. City blocks and buildings at night are H 111-116, the GPS line is brighter (V >= 185)
+    and the blue flashing while wanted is H 102-112."""
+    h, s, v = (hsv[..., i].astype(np.int32) for i in range(3))
+    return (((h >= 90) & (h <= 98) & (s >= 70) & (s <= 140) & (v >= 100) & (v <= 178))
+            | ((h >= 117) & (h <= 124) & (s >= 78) & (s <= 130) & (v >= 55) & (v <= 112)))
+
+
 def road_path(road: np.ndarray, seeds: np.ndarray, targets: np.ndarray, max_steps: int) -> np.ndarray | None:
     """Walk the road mask from seeds to the nearest targets (8-connected BFS); returns the pixel path (N, 2) (x, y), None if unreachable."""
     from collections import deque
@@ -396,6 +426,41 @@ def road_path(road: np.ndarray, seeds: np.ndarray, targets: np.ndarray, max_step
         path.append((x, y))
         i = int(parent[i])
     return np.array(path[::-1], np.float64)
+
+
+def _line_start(sk: np.ndarray, border_dt: np.ndarray, inside_px: float) -> np.ndarray | None:
+    """Skeleton path from the end inside the minimap to the one place where the line leaves it, (M, 2) pixels (u, v). None = the
+    line does not have exactly one end inside and one at the border."""
+    ys, xs = np.nonzero(sk)
+    n = len(ys)
+    if n < 2:
+        return None
+    h, w = sk.shape
+    idx = np.full((h + 2, w + 2), -1, np.int32)
+    idx[ys + 1, xs + 1] = np.arange(n, dtype=np.int32)
+    nb = np.stack([idx[ys + 1 + dy, xs + 1 + dx] for dy, dx in _OFFS], axis=1)
+    bd = border_dt[ys, xs]
+    out = np.nonzero(bd < 0.5 * inside_px)[0]
+    if not len(out) or np.hypot(xs[out] - xs[out[0]], ys[out] - ys[out[0]]).max() > 1.5 * inside_px:
+        return None  # ends inside (destination on the map), or leaves the minimap at several places
+    s = int(out[np.argmin(bd[out])])
+    nbl = nb.tolist()
+    parent = [-2] * n
+    parent[s] = -1
+    queue = [s]
+    for i in queue:  # breadth first: the last one is the farthest
+        for j in nbl[i]:
+            if j >= 0 and parent[j] == -2:
+                parent[j] = i
+                queue.append(j)
+    k = queue[-1]
+    if bd[k] < inside_px:
+        return None
+    path = []
+    while k >= 0:
+        path.append(k)
+        k = parent[k]
+    return np.stack([xs[path], ys[path]], axis=1).astype(np.float64)
 
 
 def _trace_rows(mask: np.ndarray, hint: tuple[float, float], max_jump: float) -> np.ndarray | None:
@@ -637,6 +702,65 @@ class MinimapRoute:
                 run_start = None
         return None, checked, n_road / max(n, 1)
 
+    def _bearing(self, px, fwd) -> float:
+        """Degrees between straight ahead and a working pixel, seen from the arrow."""
+        dx, dy = float(px[0]) - self.arrow_w[0], float(px[1]) - self.arrow_w[1]
+        return abs(math.degrees(math.atan2(dx * fwd[1] - dy * fwd[0], dx * fwd[0] + dy * fwd[1])))
+
+    def _faint_piece(self, roi: np.ndarray, mask: np.ndarray, fwd) -> np.ndarray | None:
+        """The piece of the line between the arrow and its first bright pixels, as extra mask pixels. The game fades the line out towards
+        the arrow, so the colour ranges miss it. Looked for only ahead of the arrow and no farther than the bright line begins: strips no
+        wider than the line whose tint is the line's, mixed into the surroundings, and which join the bright line. Brightness is
+        ignored: kerbs and blocks differ in it too."""
+        c, w = self.cfg, self.width_px
+        ys, xs = np.nonzero(mask)
+        if c.fade_min <= 0.0 or len(xs) < 4:
+            return None
+        ax, ay = self.arrow_w
+        dist = np.hypot(xs - ax, ys - ay)
+        gap = float(dist.min())
+        if not 1.2 * w < gap < c.fade_max_widths * w:
+            return None
+        n = int(np.argmin(dist))
+        beside = self._bearing((xs[n], ys[n]), fwd) > c.fade_beside_deg
+        near = dist < gap + 4.0 * w
+        line = np.median(roi[ys[near], xs[near]].astype(np.float32), axis=0)
+        line = line - line.mean()
+        n2 = float(line @ line)
+        if n2 < 900.0:
+            return None  # a grey line: nothing to tell it by
+        r = gap + 1.5 * w
+        pad = int(2.5 * w) + 2
+        u0, u1 = max(0, int(ax - r) - pad), min(mask.shape[1], int(ax + r) + pad)
+        v0, v1 = max(0, int(ay - r) - pad), min(mask.shape[0], int(ay + r) + pad)
+        img = roi[v0:v1, u0:u1].astype(np.float32)
+        tint = (img @ (line / n2)).astype(np.float32)  # line sums to 0: grey and brightness cancel out
+        k = int(round(2.4 * w)) | 1
+        strip = cv2.morphologyEx(tint, cv2.MORPH_TOPHAT, np.ones((k, k), np.uint8))  # whatever is wider than 2.4 line widths is background
+        g = max(3, int(round(w)) | 1)
+        on = strip > np.maximum(c.fade_min, 0.35 * cv2.dilate(strip, np.ones((g, g), np.uint8)))
+        gy, gx = np.mgrid[v0:v1, u0:u1].astype(np.float32)
+        gx -= ax
+        gy -= ay
+        on &= (np.hypot(gx, gy) < r) & (gx * fwd[0] + gy * fwd[1] > 0.6 * w)
+        old = mask[v0:v1, u0:u1] > 0
+        new = cv2.morphologyEx((on & ~old).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        _, lab = cv2.connectedComponents((new > 0).astype(np.uint8) | old.astype(np.uint8), connectivity=8)
+        keep = np.unique(lab[old])
+        new = (new > 0) & np.isin(lab, keep[keep > 0])
+        if int(new.sum()) < 0.5 * w * w:
+            return None
+        if beside:
+            # The bright part begins well to the side. At a corner the faint end still lies ahead of us; a line in another lane or on
+            # another road is beside us there too, and joining its end would mean driving there sideways
+            d = np.where(new, np.hypot(gx, gy), np.inf)
+            end = d < max(float(d.min()), 1.2 * w) + 0.6 * w
+            if self._bearing((float(gx[end].mean()) + ax, float(gy[end].mean()) + ay), fwd) > c.fade_beside_deg:
+                return None
+        out = np.zeros_like(mask)
+        out[v0:v1, u0:u1][new] = 255
+        return out & self.corner_mask
+
     def _connector(self, hsv: np.ndarray, route_mask: np.ndarray, fwd) -> np.ndarray | None:
         """Path from the arrow along minimap roads to the route (route_mask), in ego meters (N, 2), starting at [0, 0]; None if unreachable.
         Done at half resolution (BFS over about 10-20 thousand cells)."""
@@ -670,6 +794,67 @@ class MinimapRoute:
         xy = self.px_to_ego(px, fwd)
         return np.vstack([[0.0, 0.0], xy])
 
+    def strip_between(self, route_xy: np.ndarray, heading_deg: float = 0.0, xs: tuple = (3.0, 4.5, 6.0, 8.0)) -> float | None:
+        """Widest strip (m) that is not road between the car and the GPS line, on sideways cuts xs metres ahead: a median or verge.
+
+        route_xy: the line in the car frame; heading_deg: the arrow angle (process() works in the camera frame). Grass comes
+        from road_masks; medians in towns are plain gray like the road, only darker (measured by day: road V 118-138, median
+        101-116; at night navy, also darker), so they are judged against the road right in front of the arrow. None = no picture or line too short."""
+        hsv = getattr(self, "last_hsv", None)
+        if hsv is None or self._geom_key is None:
+            return None
+        p = np.asarray(route_xy, float)
+        if len(p) < 3 or p[-1, 0] < max(xs):
+            return None
+        _, green = road_masks(hsv)
+        h, w = green.shape
+        a = np.radians(-heading_deg)
+        rot = np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
+
+        def px(q: np.ndarray) -> np.ndarray:
+            u = np.round(self.ego_to_px(q @ rot)).astype(int)
+            return np.stack([np.clip(u[:, 0], 0, w - 1), np.clip(u[:, 1], 0, h - 1)], axis=1)
+
+        near = px(np.stack([np.repeat(np.linspace(2.5, 5.0, 8), 3), np.tile([-0.6, 0.0, 0.6], 8)], axis=1))
+        ref = float(np.median(hsv[near[:, 1], near[:, 0], 2]))
+        widest, step = 0.0, 0.2
+        for x in xs:
+            y1 = float(np.interp(x, p[:, 0], p[:, 1]))
+            ys = np.arange(0.0, max(0.0, abs(y1) - 0.8), step) * np.sign(y1)  # the line itself and its dark edge don't count
+            if len(ys) < 3:
+                continue
+            q = px(np.stack([np.full_like(ys, x), ys], axis=1))
+            c = hsv[q[:, 1], q[:, 0]]
+            line = (c[:, 0] >= 70) & (c[:, 0] <= 100) & (c[:, 1] >= 60)  # the faded tail of the GPS line is dark teal
+            off = green[q[:, 1], q[:, 0]] | (~line & (c[:, 2] < 0.93 * ref))
+            run = 0
+            for o in off:
+                run = run + 1 if o else 0
+                widest = max(widest, run * step)
+        return widest
+
+    def over_water(self, path: np.ndarray, run_m: float = 3.0, max_m: float = 40.0) -> bool:
+        """Does this path (camera frame: x forward, y left, metres) run through at least run_m metres of water? Bridges are drawn as
+        road and don't count. 2026-12-19, opbridge_20261219_132146: with no GPS line in view the car drove straight towards the
+        destination pin, which was across the river."""
+        hsv = getattr(self, "last_hsv", None)
+        p = np.asarray(path, float).reshape(-1, 2)
+        if hsv is None or self._geom_key is None or len(p) < 2:
+            return False
+        s, step = _arclen(p), 0.5
+        q = np.arange(0.0, min(float(s[-1]), max_m), step)
+        px = np.round(self.ego_to_px(np.stack([np.interp(q, s, p[:, 0]), np.interp(q, s, p[:, 1])], axis=1))).astype(int)
+        water = water_mask(hsv)
+        h, w = water.shape
+        run = 0
+        for u, v in px:
+            if not (1 <= u < w - 1 and 1 <= v < h - 1):
+                break
+            run = run + 1 if water[v - 1:v + 2, u - 1:u + 2].mean() >= 0.6 else 0
+            if run * step >= run_m:
+                return True
+        return False
+
     def _terrain_check(self, hsv: np.ndarray, target_px: tuple[float, float]) -> tuple[bool, bool]:
         """(Arrow on road?, is more than 30% of the straight line from the arrow to target grass?). The arrow has a black outline ring; the sampling ring sits outside it;
         hugging the roadside, half on grass (road ≥ 0.2), still counts as on road."""
@@ -696,7 +881,16 @@ class MinimapRoute:
         return on_road, crosses
 
     def process(self, bgr: np.ndarray) -> MinimapResult:
+        before = self._prev_heading
+        res, faint = self._process(bgr, True)
+        if not res.found and faint:  # e.g. a bridge cuts the line and only the near end was taken: as without the faint piece
+            self._prev_heading = before
+            res, _ = self._process(bgr, False)
+        return res
+
+    def _process(self, bgr: np.ndarray, with_faint: bool) -> tuple[MinimapResult, bool]:
         t0 = time.perf_counter()
+        faint = None
         c = self.cfg
         h, w = bgr.shape[:2]
         self._geometry(w, h)
@@ -720,23 +914,33 @@ class MinimapRoute:
         if not c.heading_up or c.arrow_check:
             d, frac = self._arrow_dir(hsv)
             if d is None:
-                return done(f"arrow_not_found({frac:.2f})")
+                return done(f"arrow_not_found({frac:.2f})"), faint is not None
             if not c.heading_up:
                 fwd = d
         res.arrow_dir = fwd
 
         mask = self.hsv_mask(hsv, c.hsv_ranges)
         mask &= self.corner_mask
+        if c.hide_subtitles:
+            # the speaker's name has the colour of the GPS line
+            sx, sy = mask.shape[1] / (x1 - x0), mask.shape[0] / (y1 - y0)
+            for box in subtitle_boxes(bgr, x1 / w):
+                if (name := route_coloured(bgr, box)) is not None:
+                    u0, v0, u1, v1 = name
+                    mask[max(0, int((v0 - y0) * sy)) : max(0, math.ceil((v1 - y0) * sy)), max(0, int((u0 - x0) * sx)) : max(0, math.ceil((u1 - x0) * sx))] = 0
         if self.k_open is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.k_open)
         if self.k_close is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k_close)
+        faint = self._faint_piece(roi, mask, fwd) if with_faint else None
+        if faint is not None:
+            mask = mask | faint
         res.color_mask = mask
         n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         min_area = 0.5 * self.width_px * self.width_px
         cand = [i for i in range(1, n_lab) if stats[i, cv2.CC_STAT_AREA] >= min_area]
         if not cand:
-            return done("no_route_pixels")
+            return done("no_route_pixels"), faint is not None
         # Each component's closest distance to the arrow
         ys, xs = np.nonzero(labels)
         lab = labels[ys, xs]
@@ -757,12 +961,15 @@ class MinimapRoute:
                 res.connector_xy = self._connector(hsv, labels == best, fwd)
                 if res.connector_xy is None and on_road:
                     res.approach_xy = None
-            return done(f"route_far_from_arrow({start_gap_m:.0f}m)")
+            return done(f"route_far_from_arrow({start_gap_m:.0f}m)"), faint is not None
         # Try up to 3 components from near to far: the one closest to the arrow may be just a small piece cut off by an overpass (not line-like),
         # with the real route a few meters away (2026-11-21 run 48: interstate bridge decks over two lanes cut the line twice)
         fail = None
         got = None
-        for best in sorted(cand, key=lambda i: dmin[i])[:3]:
+        order = sorted(cand, key=lambda i: dmin[i])
+        if c.prefer_start:
+            order, cand = self._start_first(labels, order, dmin, stats)
+        for best in order[:3]:
             if float(dmin[best]) * self.mpp > c.max_start_gap_m:
                 break
             got = self._trace_component(labels, best, cand, fwd)
@@ -773,7 +980,7 @@ class MinimapRoute:
             res.start_gap_m = float(dmin[best]) * self.mpp
             break
         if got is None:
-            return done(fail or "trace_failed")
+            return done(fail or "trace_failed"), faint is not None
         route_mask, trace_mask, area, path_px, width_ratio = got
         res.mask = route_mask
         # Thinning splits the ends of a thick line (line tips, ROI-edge cuts) into short branches -> trim about half a line width at both ends;
@@ -793,6 +1000,16 @@ class MinimapRoute:
         path_px = _refine_centerline(path_px, trace_mask, 0.8 * self.width_px)
         path_px = _smooth(path_px, 5)
 
+        if faint is not None:
+            # The car is a little beside the line: the way to it must not become steeper than this. But never skip the corner: with the
+            # line 5 m to our right, the street after a right turn is to the side as well; all of it was skipped and the rest was a straight
+            # line across the corner (2026-12-20, D76: turned in 8 m too early, then swung back)
+            b = [self._bearing(q, fwd) for q in path_px[: max(1, len(path_px) - 4)]]
+            n = next((i for i, x in enumerate(b) if x <= c.connector_ahead_deg), int(np.argmin(b)))
+            if n:
+                path_px = path_px[n:]
+                res.start_gap_m = float(np.hypot(*(path_px[0] - self.arrow_w))) * self.mpp
+
         # Pixels -> ego coordinates (meters): forward = arrow direction, left = arrow direction rotated 90° counterclockwise (as seen on screen)
         xy = self.px_to_ego(path_px, fwd)
         conn = None
@@ -804,6 +1021,9 @@ class MinimapRoute:
         back = np.array(self.arrow_w) - path_px[0]
         nd, nb = float(np.hypot(*d0)), float(np.hypot(*back))
         aligned = nd > 0 and nb > 0 and float(np.dot(-d0, back)) / (nd * nb) > math.cos(math.radians(30.0))
+        # Right before a corner the line bends at once, so its direction says nothing: look where it starts
+        if res.start_gap_m is not None and res.start_gap_m <= c.connector_ahead_m and nb > 0:
+            aligned = aligned or float(np.dot(-back, fwd)) / nb > math.cos(math.radians(c.connector_ahead_deg))
         if res.start_gap_m is not None and res.start_gap_m > c.connector_min_m and not aligned:
             # Change only when "a straight fill would cross grass": the normal case (route drawn in the road center, ego car in the next lane) still gets a straight fill, behavior unchanged
             on_road, crosses = self._terrain_check(hsv, (float(path_px[0, 0]), float(path_px[0, 1])))
@@ -817,7 +1037,7 @@ class MinimapRoute:
             res.connector_xy = conn
         elif crosses and on_road:
             # On road, with the route starting only across grass (across a median, a parallel road) and no road connection: don't produce a path through grass
-            return done(f"route_across_terrain({res.start_gap_m:.0f}m)")
+            return done(f"route_across_terrain({res.start_gap_m:.0f}m)"), faint is not None
         else:
             xy = np.vstack([[0.0, 0.0], xy])  # the route starts from the ego car (the small piece hidden by the arrow and trimmed off is filled with a straight line)
         path_px = np.vstack([[self.arrow_w[0], self.arrow_w[1]], path_px])  # for overlay
@@ -828,7 +1048,7 @@ class MinimapRoute:
             # Only a short piece is visible (e.g. the route starts behind the car and loops around before the main road): report the direction of its end so the upper layer turns toward it
             if L > 1.0:
                 res.approach_xy = (float(route[-1, 0]), float(route[-1, 1]))
-            return done(f"route_too_short({L:.0f}m)")
+            return done(f"route_too_short({L:.0f}m)"), faint is not None
         res.route_xy = route
         res.route_len_m = L
         # Frame pixel coordinates for overlay
@@ -855,7 +1075,32 @@ class MinimapRoute:
         res.confidence = self._confidence(res, width_ratio, area, mask)
         res.found = True
         res.ms = (time.perf_counter() - t0) * 1e3
-        return res
+        return res, faint is not None
+
+    def _start_first(self, labels: np.ndarray, order: list[int], dmin: np.ndarray, stats: np.ndarray) -> tuple[list[int], list[int]]:
+        """(components in the order to try, components that may be merged). The GPS line starts at the car; when the route turns back
+        later, its way back runs past the car from border to border and may be the nearer one. 2026-12-19, opbridge_20261219_134042:
+        following the way back led through the lane dividers onto the wrong carriageway."""
+        # pins and icons at the border are smaller (0.5-0.6 squares of the line width; the start line has 4-7)
+        near = [i for i in order if float(dmin[i]) * self.mpp <= self.cfg.max_start_gap_m and stats[i, cv2.CC_STAT_AREA] >= 3.0 * self.width_px**2]
+        if len(near) < 2:
+            return order, order
+
+        def exits(i: int) -> int:
+            """How many times the line leaves the minimap."""
+            edge = ((labels == i) & (self.border_dt < 3.0)).astype(np.uint8)
+            n, _, st, _ = cv2.connectedComponentsWithStats(edge, connectivity=8)
+            return sum(1 for k in range(1, n) if st[k, cv2.CC_STAT_AREA] >= 0.5 * self.width_px)
+
+        passing = [i for i in near if exits(i) >= 2]
+        for i in near if passing else []:
+            if i not in passing and exits(i) == 1:
+                ys, xs = np.nonzero(labels == i)
+                k = int(np.argmin(np.hypot(xs - self.arrow_w[0], ys - self.arrow_w[1])))
+                if self.border_dt[ys[k], xs[k]] >= 2.0 * self.width_px:  # its near end lies inside the minimap: the start
+                    # never merged with the way back either: close together they became a U-turn in the middle of the road
+                    return [i, *(j for j in order if j != i)], [j for j in order if j not in passing]
+        return order, order
 
     def _trace_component(self, labels: np.ndarray, best: int, cand: list[int], fwd) -> str | tuple:
         """Trace the route center line starting from component best (merging nearby components, filling gaps); failure -> reason string,
@@ -910,6 +1155,8 @@ class MinimapRoute:
             path_px = _trace_skeleton(sk_sub, (hint[0] - x0b, hint[1] - y0b), fwd, min_branch_px=2.0 * self.width_px)
             if path_px is not None:
                 path_px = path_px + np.array([x0b, y0b], np.float64)
+                if c.trace_from_start:
+                    path_px = self._from_start(sk_sub, (x0b, y0b), path_px, fwd)
         else:
             sk_len = 0.0
             path_px = _trace_rows(trace_mask, hint, max_jump=1.5 * self.width_px) if c.heading_up else None
@@ -921,6 +1168,23 @@ class MinimapRoute:
         if not (c.min_width_ratio <= width_ratio <= c.max_width_ratio):
             return f"not_line_like(w×{width_ratio:.2f})"
         return route_mask, trace_mask, area, path_px, width_ratio
+
+    def _from_start(self, sk: np.ndarray, off: tuple[int, int], path_px: np.ndarray, fwd) -> np.ndarray:
+        """The route turns back within the minimap: the point of the line nearest to the car may lie on the way back, and the trace
+        then runs backwards to the start. If the start is ahead of or beside the car, trace from there. 2026-12-19,
+        opbridge_20261219_141321: on the wrong carriageway, with the start of the line 8 m to the right, the route seemed fine."""
+        x0, y0 = off
+        q = _line_start(sk, self.border_dt[y0 : y0 + sk.shape[0], x0 : x0 + sk.shape[1]], 2.0 * self.width_px)
+        if q is None:
+            return path_px
+        q = q + np.array([x0, y0], np.float64)
+        gap = np.hypot(q[:, 0] - self.arrow_w[0], q[:, 1] - self.arrow_w[1])
+        k = int(np.argmin(gap))
+        before_m = float(_arclen(q[: k + 1])[-1]) * self.mpp if k else 0.0  # route between its start and the point next to the car
+        ahead_m = float((q[0, 0] - self.arrow_w[0]) * fwd[0] + (q[0, 1] - self.arrow_w[1]) * fwd[1]) * self.mpp
+        if before_m < self.cfg.back_min_m or ahead_m < -3.0 or gap[0] * self.mpp > self.cfg.back_start_max_m:
+            return path_px
+        return q
 
     def _turns(self, res: MinimapResult, route: np.ndarray, s: np.ndarray, wnd: float) -> None:
         """Tangent direction along the route; curvature from the direction change within a fixed arc-length window (more stable than per-point derivatives, especially at 1.5 m per pixel at 720p).

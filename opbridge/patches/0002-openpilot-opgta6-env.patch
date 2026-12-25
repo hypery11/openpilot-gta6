@@ -1,5 +1,5 @@
 diff --git a/openpilot/common/transformations/camera.py b/openpilot/common/transformations/camera.py
-index 17ac226cd..14ffecbc4 100644
+index 17ac226..eca02aa 100644
 --- a/openpilot/common/transformations/camera.py
 +++ b/openpilot/common/transformations/camera.py
 @@ -1,4 +1,5 @@
@@ -22,7 +22,7 @@ index 17ac226cd..14ffecbc4 100644
  # view : x->right, y->down, z->forward
  device_frame_from_view_frame = np.array([
 diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-index 5dd54af99..3ac3cffd1 100755
+index efc68bb..e0422cd 100644
 --- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 +++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 @@ -1,4 +1,5 @@
@@ -31,10 +31,10 @@ index 5dd54af99..3ac3cffd1 100755
  import numpy as np
  
  import openpilot.cereal.messaging as messaging
-@@ -12,6 +13,15 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+@@ -13,6 +14,15 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
- from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
+ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 +
 +# openpilot-gta6: the chase camera puts the player's own car right in front of the model, so the e2e
 +# longitudinal output always says "stop". OPGTA6_E2E_LONG=0 plans with MPC (filtered leads) + cruise only.
@@ -47,8 +47,8 @@ index 5dd54af99..3ac3cffd1 100755
  from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
  from openpilot.common.swaglog import cloudlog
  
-@@ -105,8 +115,10 @@ class LongitudinalPlanner:
-     cruise_should_stop = should_stop(v_ego, self.a_cruise)
+@@ -114,8 +124,10 @@ class LongitudinalPlanner:
+     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
  
      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
 -                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
@@ -61,7 +61,7 @@ index 5dd54af99..3ac3cffd1 100755
      output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
      self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
 diff --git a/openpilot/selfdrive/controls/radard.py b/openpilot/selfdrive/controls/radard.py
-index e6b5a0aea..614c043f9 100755
+index 12d5005..6f32527 100644
 --- a/openpilot/selfdrive/controls/radard.py
 +++ b/openpilot/selfdrive/controls/radard.py
 @@ -1,5 +1,6 @@

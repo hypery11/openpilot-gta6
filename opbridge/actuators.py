@@ -68,7 +68,8 @@ class ActuatorConfig:
     stick_slew_per_s: float = 3.0  # max stick change per second (full travel = 1)
     stick_max: float = 1.0
     # Low-speed lateral gate: curvature = lateral acceleration / v², so at low speed small model errors become huge
-    # curvature (measured: at 2–4 m/s it flung the car onto the sidewalk). openpilot on real cars has minSteerSpeed too.
+    # curvature (2026-11-19, old model and steering table: at 2–4 m/s it flung the car onto the sidewalk). openpilot on real
+    # cars has minSteerSpeed too.
     # Below lat_min_speed the wheel returns to centre, with a linear blend over lat_blend_mps below that.
     lat_min_speed: float = 0.0
     lat_blend_mps: float = 2.0
@@ -76,6 +77,16 @@ class ActuatorConfig:
     # the car turned only 0.1–0.3× the request because the new console's in-game left-stick deadzone was at its default of 4
     # (small stick inputs were swallowed); setting it back to 0 fixed it, no boost needed. Kept for experiments
     steer_boost: float = 1.0
+    # Lane keeping only: the car already reacts this much below --game-deadzone (0.24), i.e. from stick 0.220 on.
+    # 2026-12-20, 17 drives with two cars, command and yaw rate compared with one drive left out each time: past 0.240 the
+    # effect did not start from zero, so small requests turned 1.3-1.4x and, once the learned gain had averaged that out,
+    # bends only 0.7-0.8x: weaving on straights and running wide onto the line in bends. That gave 0.231, but those drives never
+    # sent less than 0.240, so it was an extrapolation. With 0.231 in use (D53-D55, 640 s) small requests still turned 1.7-1.9x;
+    # sent stick against yaw rate: best edge 0.224-0.226 whichever drive is left out, unexplained 0.114 instead of 0.15. D56 with
+    # 0.226: small 1.5x; D57 with 0.224: small 1.6x, middle 1.06x; with those two drives 0.218-0.222. D58 with
+    # 0.222: small 1.5x, low 1.4x, and it rode the inner line of a long right bend (asked 0.0007 1/m, turned 0.002); six drives: 0.216-0.218.
+    # Not lower: below the real edge small corrections are swallowed. Route following has its own measured curve.
+    lane_edge_below: float = 0.020
 
 
 class ActuatorMapper:
@@ -108,6 +119,18 @@ class ActuatorMapper:
         u = max(self.u_prev - du, min(self.u_prev + du, u))
         self.u_prev = u
         return u
+
+    def lane_stick(self, u: float, dz: float) -> float:
+        """steer()'s output (deadzone-0 stick units) → stick value for a game with the left-stick deadzone dz on.
+
+        steer_curve describes GTA6 with the deadzone at 0: a soft start (stick 0.10 → 6% effect). With the deadzone on, the
+        response past it is linear: effect = (stick − dz) / (1 − dz). So take the effect behind u and map that. Before
+        2026-12-19 u itself was mapped, which applied the soft-start correction twice: the car turned 2–4x the
+        request at small commands, cut left curves and weaved (28 drives; 1.0x in 193 drives with the deadzone at 0)."""
+        if dz > 0.0 and self.cfg.lateral.steer_curve:
+            pts = sorted((float(a), float(b)) for a, b in self.cfg.lateral.steer_curve)
+            u = math.copysign(float(np.interp(abs(u), [a for a, _ in pts], [b for _, b in pts])), u)
+        return anti_deadzone(u, max(0.0, dz - self.cfg.lane_edge_below))
 
     def pedals(self, accel: float, v: float) -> tuple[float, float]:
         """openpilot desired acceleration (m/s²) → (R2, L2), mutually exclusive.
@@ -156,12 +179,21 @@ class SpeedTrackConfig:
     launch_ramp_per_s: float = 0.15
     launch_throttle_max: float = 0.45
     stop_speed: float = 0.5
+    start_accel: float = 0.1  # standing still: no throttle below this request (m/s²)
     # Release the throttle completely when the plan clearly decelerates (aTarget ≤ coast_accel). 2026-11-20: at a red light
     # the model wanted −1.9 m/s², the tracker's integral (the throttle that holds cruise) made it switch between
     # throttle 0.43 and brake 0.2 every half second, and it only decelerated 1.4 m/s² → ran into the intersection, AEB
     # stopped it in front of crossing traffic. Releasing the throttle in GTA
     # already gives about engine_brake of deceleration; only more than that uses L2
     coast_accel: float = -0.5
+    # ... but with feedback. Without it the throttle stayed at 0 and L2 stayed pressed however fast the car was slowing already:
+    # 2026-12-19, D31, an empty ramp uphill: asked -0.5 to -1.3, got -2.0 to -2.7, and 59 km/h ended in a standstill. Over that day's
+    # 3.5 h, 51 slow-downs without a lead car ended standing: asked -1.05, got -1.82 (medians), half of them braking although the car
+    # was already slower than the reference. Now: slower than the reference by more than brake_err = no L2, and for a moderate
+    # request (weaker than ease_accel) at ease_min_mps or more also part of the throttle that holds the speed. Not below that
+    # speed: stopping a little early is better than creeping into a junction.
+    ease_accel: float = -1.5
+    ease_min_mps: float = 8.0  # 6.0 still gave throttle 4-6 m before the standstill at recorded red lights (open-loop replay)
     engine_brake: float = 1.2  # at high speed (old fixed value; now interpolated by speed from engine_brake_v/_a)
     # Coasting deceleration by speed (2026-11-20, three measured drives, openpilot engaged, no brake): 47–65 km/h ≈ 1.2,
     # 32–47 km/h ≈ 1.0, 18–32 km/h almost 0 → moderate deceleration requests at low speed (−0.8 to −1.2) used to get no
@@ -188,6 +220,13 @@ class SpeedTrackConfig:
     # 11-28 round 86: 13→24 km/h in 0.6 s, locked after 47 minutes of continuous driving)
     accel_cap: float = 3.0
     accel_rolloff: float = 1.0
+    # No L2 while the plan asks for more than this (m/s²): ahead of the reference by brake_err then only means less throttle.
+    # The MPC replans from the current speed every cycle, so a positive aTarget says "faster than now"; braking contradicts it.
+    # 2026-12-23 D156 (night, '97, set 60): the estimate overshot the true speed in 3 s waves (38 against 17 km/h after the
+    # start, then 28 against 20), ran ahead of the reference (which may rise only 2 m/s²), and the tracker answered with
+    # L2 0.05-0.11 while openpilot asked +2.0: 25 s at 19 km/h (GPS distance: 135 m), 9.3 s of L2. In all 123 drives since
+    # 12-20: 261 s of L2 while openpilot asked > 1 m/s² (AEB not counted), mostly right after the start.
+    no_brake_accel: float = 0.3
 
 
 class SpeedTracker:
@@ -228,17 +267,22 @@ class SpeedTracker:
         return float(np.interp(self.cfg.lookahead_s, CONTROL_T[: len(speeds)], speeds))
 
     def step(self, v_plan: float, a_tgt: float, v: float, dt: float, a_meas: float | None = None,
-             v_goal: float | None = None) -> tuple[float, float]:
+             v_goal: float | None = None, v_sure: bool = True) -> tuple[float, float]:
         """v_plan: planned speed (only used as the reference starting point right after engaging);
-        a_tgt: planned acceleration; v: current speed; a_meas: measured acceleration (for kickdown)."""
+        a_tgt: planned acceleration; v: current speed; a_meas: measured acceleration (for kickdown);
+        v_sure: the speed estimate is backed by the optical flow (FlowDoubt)."""
         c = self.cfg
         dt = max(0.0, min(0.2, dt))
         if self.v_ref is None:
             self.v_ref = v
         self.v_ref = max(v - c.ref_band, min(v + c.ref_band, self.v_ref + a_tgt * dt))
         v_tgt = self.v_ref
-        if v < c.stop_speed and v_tgt < 0.3 and a_tgt <= 0.0:
-            self.v_ref = max(0.0, self.v_ref)
+        if v < c.stop_speed and a_tgt < c.start_accel:
+            # Also when the reference is still above us: it trails a car that stopped sooner than planned by up to ref_band,
+            # and making up for that pushed the car through a red light at R2 0.36 (2026-12-19, opbridge_20261219_122011)
+            # start_accel, not 0: waiting behind a car the plan flickers around zero (+0.002), which gave R2 0.34; the car did
+            # not move, so the stuck recovery reversed into the barrier (2026-12-19, opbridge_20261219_131106)
+            self.v_ref = max(0.0, v)
             self.launch_s = 0.0
             return 0.0, 0.0  # stopped: press nothing (L2 at standstill = reverse)
         e = v_tgt - v
@@ -249,6 +293,10 @@ class SpeedTracker:
             self.launch_s = 0.0
             if v < c.stop_speed:
                 return 0.0, 0.0
+            if e > c.brake_err and v_sure:  # in a flow dropout the car is faster than the estimate: easing off would be wrong
+                if a_tgt <= c.ease_accel or v < c.ease_min_mps:
+                    return 0.0, 0.0
+                return min(self.throttle_max, self.i * min(1.0, (e - c.brake_err) / max(1e-3, c.ref_band - c.brake_err))), 0.0
             eb = float(np.interp(v, c.engine_brake_v, c.engine_brake_a))
             brk = c.brake_per_decel * max(0.0, -a_tgt - eb)
             if e < -c.brake_err:
@@ -259,6 +307,8 @@ class SpeedTracker:
             self.i = max(0.0, self.i + c.ki * e * dt)
             if v < c.stop_speed:
                 return 0.0, 0.0
+            if a_tgt > c.no_brake_accel:  # the plan wants more speed: ease the throttle, never brake (D156)
+                return min(self.throttle_max, max(0.0, self.i + c.kp * e + c.ff_accel * a_tgt)), 0.0
             brk = c.kp_brake * (-e - c.brake_err) + c.ff_brake * max(0.0, -a_tgt)
             return 0.0, min(1.0, max(0.0, brk))
         thr = self.i + c.kp * e + c.ff_accel * a_tgt
@@ -275,6 +325,24 @@ class SpeedTracker:
         if a_meas is not None and c.accel_cap > 0 and a_meas > c.accel_cap:
             thr *= max(0.0, 1.0 - (a_meas - c.accel_cap) / max(c.accel_rolloff, 1e-3))
         return min(self.throttle_max, max(0.0, thr)), 0.0
+
+
+class FlowDoubt:
+    """Is the falling speed estimate real? On dark roads the optical flow drops to 0 while the car keeps its speed, and the estimate
+    sinks with it (2026-12-20, D40: nine "dips" from 31 to 3-20 km/h under full throttle, none of them real).
+    In doubt for hold_s after a missing flow value or one below ratio x the estimate. ratio 0.25, not more: in a real hard slow-down
+    the flow runs ahead of the estimate (D31: 15 against 25 km/h); recorded: sure 67-100 % of five real slow-downs, 0 % of seven of eight dips."""
+
+    def __init__(self, ratio: float = 0.25, v_min: float = 3.0, hold_s: float = 0.5) -> None:
+        self.ratio, self.v_min, self.hold_s = ratio, v_min, hold_s
+        self.t = -1e9
+
+    def see(self, t: float, flow: float | None, v: float) -> None:
+        if v > self.v_min and (flow is None or flow < self.ratio * v):
+            self.t = t
+
+    def sure(self, t: float) -> bool:
+        return t - self.t >= self.hold_s
 
 
 @dataclass

@@ -1,28 +1,8 @@
-diff --git a/openpilot/selfdrive/controls/radard.py b/openpilot/selfdrive/controls/radard.py
---- a/openpilot/selfdrive/controls/radard.py
-+++ b/openpilot/selfdrive/controls/radard.py
-@@ -28,6 +28,7 @@
- # openpilot-gta6: chase camera sits far behind the car; model "leads" closer than this (camera frame, centred)
- # are the player's own car and are dropped.
- OPGTA6_LEAD_MIN_X = float(os.getenv("OPGTA6_LEAD_MIN_X", "0"))
-+from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: YOLO-unconfirmed vision leads
- 
- 
- class KalmanParams:
-@@ -158,6 +159,9 @@
-              model_v_ego: float, lead_prob: float, low_speed_override: bool = True) -> dict[str, Any]:
-   # Determine leads, this is where the essential logic happens
-   if OPGTA6_LEAD_MIN_X > 0 and lead_msg.x[0] < OPGTA6_LEAD_MIN_X and abs(lead_msg.y[0]) < 1.2:
-+    lead_prob = 0.0
-+  veto_x = lead_veto_max_x()
-+  if veto_x > 0 and lead_msg.x[0] < veto_x:
-     lead_prob = 0.0
-   if len(tracks) > 0 and ready and lead_prob > .5:
-     track = match_vision_to_track(v_ego, lead_msg, tracks)
 diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+index e0422cd..285d0b8 100644
 --- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 +++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-@@ -22,6 +22,7 @@
+@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
  # (default -0.2 m/s^2); acceleration comes from MPC/cruise (the model accelerates very gently in GTA).
  OPGTA6_E2E_LONG = int(os.getenv("OPGTA6_E2E_LONG", "1"))
  OPGTA6_E2E_BRAKE = float(os.getenv("OPGTA6_E2E_BRAKE", "-0.2"))
@@ -30,7 +10,7 @@ diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilo
  from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
  from openpilot.common.swaglog import cloudlog
  
-@@ -116,7 +117,9 @@
+@@ -125,7 +126,9 @@ class LongitudinalPlanner:
  
      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
@@ -43,6 +23,7 @@ diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilo
  
 diff --git a/openpilot/selfdrive/controls/lib/opgta6_veto.py b/openpilot/selfdrive/controls/lib/opgta6_veto.py
 new file mode 100644
+index 0000000..595adac
 --- /dev/null
 +++ b/openpilot/selfdrive/controls/lib/opgta6_veto.py
 @@ -0,0 +1,34 @@
@@ -80,3 +61,25 @@ new file mode 100644
 +    pass
 +  _cache[0], _cache[1] = now, max_x
 +  return max_x
+diff --git a/openpilot/selfdrive/controls/radard.py b/openpilot/selfdrive/controls/radard.py
+index 6f32527..915895d 100644
+--- a/openpilot/selfdrive/controls/radard.py
++++ b/openpilot/selfdrive/controls/radard.py
+@@ -28,6 +28,7 @@ RADAR_TO_CAMERA = float(os.getenv("OPGTA6_RADAR_TO_CAMERA", "1.52"))  # RADAR is
+ # openpilot-gta6: chase camera sits far behind the car; model "leads" closer than this (camera frame, centred)
+ # are the player's own car and are dropped.
+ OPGTA6_LEAD_MIN_X = float(os.getenv("OPGTA6_LEAD_MIN_X", "0"))
++from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: YOLO-unconfirmed vision leads
+ 
+ 
+ class KalmanParams:
+@@ -159,6 +160,9 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
+   # Determine leads, this is where the essential logic happens
+   if OPGTA6_LEAD_MIN_X > 0 and lead_msg.x[0] < OPGTA6_LEAD_MIN_X and abs(lead_msg.y[0]) < 1.2:
+     lead_prob = 0.0
++  veto_x = lead_veto_max_x()
++  if veto_x > 0 and lead_msg.x[0] < veto_x:
++    lead_prob = 0.0
+   if len(tracks) > 0 and ready and lead_prob > .5:
+     track = match_vision_to_track(v_ego, lead_msg, tracks)
+   else:

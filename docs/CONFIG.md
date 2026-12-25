@@ -31,7 +31,7 @@ uv run python -m opbridge.settings show --all   # every setting
 uv run python -m opbridge.settings check        # validate the files without starting anything
 ```
 
-Sections: `aeb`, `recovery`, `speed`, `pedals`, `follow`, `turn`, `keep`, `lead_veto`, `autopitch`, `wrong_way`,
+Sections: `aeb`, `recovery`, `speed`, `pedals`, `follow`, `turn`, `keep`, `lead_veto`, `autopitch`, `wrong_way`, `oncoming`, `crossing`,
 `steer_id`, `gain_adapt`, `engage`, `ego_finder`, `route_calib`, `supervisor` (when to hand over, wait, give up and
 reset the camera), plus `[run]`. Which file each section belongs to: [MODULES.md](MODULES.md).
 

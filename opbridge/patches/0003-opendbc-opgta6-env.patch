@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/honda/interface.py b/opendbc/car/honda/interface.py
-index 5ad2bea4..b4ad6259 100755
+index 5ad2bea4..3b07d6b0 100755
 --- a/opendbc/car/honda/interface.py
 +++ b/opendbc/car/honda/interface.py
 @@ -1,4 +1,5 @@

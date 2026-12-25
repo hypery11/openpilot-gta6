@@ -16,12 +16,17 @@ if pgrep -f "openpilot/system/manager/manager.py|openpilot\.(selfdrive|system|co
 fi
 # shellcheck source=../scripts/opdir.sh
 source "$ROOT/scripts/opdir.sh"
-if [ "$OP" = /Volumes/opdev/openpilot ]; then "$ROOT/scripts/opdev_mount.sh" >/dev/null; fi
+case "$OP" in /Volumes/opdev/*) "$ROOT/scripts/opdev_mount.sh" >/dev/null ;; esac
 # shellcheck disable=SC1091
 source "$OP/.venv/bin/activate"
 
 export PASSIVE="0" NOBOARD="1" SIMULATION="1" SKIP_FW_QUERY="1" FINGERPRINT="HONDA_CIVIC_2022"
 export BLOCK="${BLOCK:-},camerad,loggerd,encoderd,micd,logmessaged,manage_athenad,ui"
+# openpilot only goes onroad with > 2 % free space where it logs (hardwared "free_space", default ~/.comma on the
+# system disk). loggerd is blocked, so nothing is written there: measure this drive instead (2026-12-23 D172: system
+# disk at 1.6 % free -> "Startup blocked", no output from openpilot, run ended with exit 6)
+export LOG_ROOT="${LOG_ROOT:-$ROOT/.cache/op_realdata}"
+mkdir -p "$LOG_ROOT" || exit 1
 # Camera geometry comes from the profile (gta: focal 1371, pitch down 9.3°,
 # camera to car front 12.25 m, a "lead" straight ahead within 14.25 m = own car)
 PROFILE="${OPGTA6_PROFILE:-gta-vcam}"
@@ -76,4 +81,6 @@ python "$ROOT/opbridge/params.py" --pitch-deg "$OPGTA6_PITCH_DEG" --yaw-deg "${O
 SIMULATION=1 python "$ROOT/opbridge/op_smoke.py" || exit 1
 (cd "$ROOT" && python -m opbridge.profiles write-state "$PROFILE" $$)  # manager keeps this PID after exec
 cd "$OP/openpilot/system/manager"
-exec ./manager.py
+# Started with "&" from a script, everything below would ignore SIGINT, which is how the manager stops its processes: each one then
+# costs 5 s until SIGKILL, about 60 s after every drive (2026-12-19). bash cannot undo an inherited "ignore", perl can.
+exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die "cannot start $ARGV[0]: $!\n"' ./manager.py

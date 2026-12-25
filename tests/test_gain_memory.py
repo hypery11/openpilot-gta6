@@ -1,0 +1,146 @@
+"""Steering gain remembered between drives (opbridge/steerid.py GainMemory)."""
+
+import json
+import math
+
+import pytest
+
+from opbridge.steerid import GainAdapter, GainMemory
+
+SMALL = (0.40, 0.50, 0.585, 0.79)  # width / height 0.64
+PICKUP = (0.42, 0.47, 0.58, 0.80)  # 0.48
+V = 14.0
+
+
+def drive(path, box, gain, seconds, key="gta-vcam"):
+    """One drive: the car turns `gain` times the request, 0.8 s late. Returns (adapter, memory, [(t, ratio in use)])."""
+    ga, mem, out, sent = GainAdapter(), GainMemory(path, key), [], []
+    for i in range(int(seconds * 20)):
+        t = i * 0.05
+        mem.see(t, V, box, ga)
+        k = 0.004 * math.sin(2 * math.pi * t / 6.0) + 0.002 * math.sin(2 * math.pi * t / 2.3)
+        sent.append(k / ga.scale(V))
+        ga.add(t, k, -sent[max(0, i - 16)] * gain * V, V)
+        if ga.update(t):
+            mem.save(ga)
+        out.append((t, ga.scale(V)))
+    return ga, mem, out
+
+
+def test_the_same_car_does_not_start_from_one_again(tmp_path):
+    p = tmp_path / "steer_gain.json"
+    first = drive(p, SMALL, 1.7, 120)[2]
+    assert first[100][1] == 1.0
+    saved = json.loads(p.read_text())["gta-vcam"]
+    assert saved["scales"][2] == pytest.approx(1.7, abs=0.15) and saved["shape"] == pytest.approx(0.64, abs=0.01)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    used = [mem.see(i * 0.5, V, SMALL, ga) for i in range(40)]
+    assert used.index(True) == mem.min_n - 1 and used.count(True) == 1  # only after the shape is known, and once
+    assert ga.scales[2] == pytest.approx(math.sqrt(saved["scales"][2]))
+    assert ga.scales[0] == 1.0  # a speed band that was never learned
+
+
+def test_another_shape_or_a_standing_car_uses_nothing(tmp_path):
+    p = tmp_path / "steer_gain.json"
+    drive(p, SMALL, 1.7, 120)
+    for box, v in ((PICKUP, V), (SMALL, 0.5), (None, V)):
+        ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+        assert not any(mem.see(i * 0.5, v, box, ga) for i in range(40))
+        assert ga.scales == [1.0] * 4
+
+
+def test_many_short_drives_do_not_wear_the_value_down(tmp_path):
+    p = tmp_path / "steer_gain.json"
+    drive(p, SMALL, 1.7, 120)
+    for _ in range(6):
+        drive(p, SMALL, 1.7, 25)
+    assert json.loads(p.read_text())["gta-vcam"]["scales"][2] == pytest.approx(1.7, abs=0.15)
+
+
+def test_a_similar_car_with_another_gain_is_learned_away(tmp_path):
+    p = tmp_path / "steer_gain.json"
+    drive(p, SMALL, 1.7, 120)
+    out = drive(p, SMALL, 1.0, 180)[2]
+    assert max(x for _, x in out) < 1.4  # half-way at most
+    assert out[-1][1] == pytest.approx(1.0, abs=0.15)
+
+
+def test_broken_file_and_simulator(tmp_path):
+    p = tmp_path / "steer_gain.json"
+    for text in ("", "[]", '{"gta-vcam": {"scales": [9, 1, 1, 1], "shape": 0.6}}', '{"gta-vcam": 3}'):
+        p.write_text(text)
+        assert GainMemory(p, "gta-vcam").saved is None
+    drive(None, SMALL, 1.7, 60)  # simulator: no file, no error
+
+
+def _drive(ga, true_gain, v, std, seconds, t0=0.0, seed=1):
+    """A car that turns true_gain x (request / ratio in use), 0.8 s late, 20 readings per second."""
+    import math
+
+    import numpy as np
+    n = int(seconds * 20)
+    k = std * math.sqrt(2) * np.sin(np.arange(n) * 2 * math.pi / (20 * 9.0))
+    used = []
+    for i in range(n):
+        used.append(ga.scale(v))
+        j = max(0, i - 16)
+        t = t0 + i * 0.05
+        ga.add(t, float(k[i]), -v * float(k[j]) * true_gain / used[j], v)
+        ga.update(t)
+    return t0 + seconds
+
+
+def test_one_clear_estimate_corrects_almost_everything_and_all_speeds():
+    from opbridge.steerid import GainAdapter
+    ga = GainAdapter()
+    _drive(ga, 1.7, 15.0, 0.004, 30)
+    assert 1.5 < ga.scale(15.0) < 1.9, ga.scales
+    assert ga.needed[0] is None and ga.needed[1] is None  # never driven at these speeds ...
+    assert all(1.4 < s < 1.9 for s in ga.scales), ga.scales  # ... but the car is the same one
+
+
+def test_a_band_keeps_what_it_learned_itself():
+    from opbridge.steerid import GainAdapter
+    ga = GainAdapter()
+    t = _drive(ga, 1.2, 10.0, 0.004, 40)
+    own = ga.scales[1]
+    _drive(ga, 1.6, 15.0, 0.004, 40, t0=t + 5)
+    assert ga.scales[1] == own and 1.45 < ga.scales[2] < 1.75, ga.scales
+
+
+def test_straight_road_teaches_nothing():
+    from opbridge.steerid import GainAdapter
+    ga = GainAdapter()
+    _drive(ga, 1.7, 15.0, 0.0008, 60)
+    assert ga.scales == [1.0] * 4
+
+
+def test_a_weak_estimate_moves_only_part_of_the_way():
+    from opbridge.steerid import GainAdapter
+    ga = GainAdapter()
+    _drive(ga, 1.7, 15.0, 0.0017, 11)
+    assert ga.n_updates == 1 and 1.05 < ga.scales[2] < 1.15, ga.scales
+
+
+def test_a_car_needing_more_than_two_is_remembered(tmp_path):
+    """The limit of the adapter is 2.5: such values must not be thrown away when they are read back."""
+    from opbridge.steerid import GainMemory
+    p = tmp_path / "steer_gain.json"
+    p.write_text('{"x": {"scales": [2.3, 2.4, 2.5, 2.3], "shape": 0.68}}')
+    assert GainMemory(p, "x").saved is not None
+
+
+def test_a_ratio_learned_with_another_stick_edge_is_not_used(tmp_path):
+    """2026-12-20: the edge went from 0.240 to 0.231; the old ratios (1.4-1.9) would have left bends at 0.86-0.90x."""
+    from opbridge.actuators import ActuatorConfig
+    from opbridge.steerid import gain_key
+
+    old, new = gain_key("gta-vcam", 0.24, 0.0), gain_key("gta-vcam", 0.24, 0.009)
+    assert old != new and new == gain_key("gta-vcam", 0.24, 0.009) == "gta-vcam@0.231"
+    assert gain_key("gta-vcam", 0.24, ActuatorConfig().lane_edge_below) == "gta-vcam@0.220"  # edge in use since D59
+    assert gain_key("sim-vcam", 0.0, 0.009) == "sim-vcam@0.000"
+    p = tmp_path / "steer_gain.json"
+    p.write_text('{"gta-vcam": {"scales": [1.4, 1.6, 1.9, 1.0], "shape": 0.64}}')  # file from before the change
+    assert GainMemory(p, new).saved is None
+    drive(p, SMALL, 1.2, 120, key=new)
+    assert GainMemory(p, new).saved is not None and GainMemory(p, "gta-vcam").saved is not None  # the old entry stays

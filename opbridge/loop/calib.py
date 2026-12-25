@@ -92,9 +92,10 @@ class CalibMixin:
         sid.add(now, self.follower.effect(st), yaw_rate, v)
         if not sid.update(now) or sid.lag is None:
             return
-        self.follower.cfg.predict_s, self.follower.cfg.plant_gain = sid.lag, sid.gain
+        if sid.cfg.apply:
+            self.follower.cfg.predict_s, self.follower.cfg.plant_gain = sid.lag, sid.gain
         said = self.steer_id_said
         if said is None or abs(sid.lag - said[0]) > 0.15 or abs(sid.gain - said[1]) > 0.1 * said[1]:
             self.steer_id_said = (sid.lag, sid.gain)
             print(f"[opbridge] steering response of this vehicle: delay {sid.lag:.2f} s, gain {sid.gain:.2f} "
-                  f"(corr {sid.corr:.2f}, learned while following the route)", flush=True)
+                  f"(corr {sid.corr:.2f}, {'learned while following the route' if sid.cfg.apply else 'of the camera, not used'})", flush=True)

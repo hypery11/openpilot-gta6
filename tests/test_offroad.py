@@ -86,3 +86,66 @@ def test_pale_grass_is_not_road():
     img[868:1064, 18:346] = (129, 150, 133)  # pale field green: H 54, S 36, V 150 (passes the "gray" test too)
     road, green = road_around_arrow(img)
     assert green > 0.9 and road < 0.05
+
+
+def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+    b, g, r = cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    return int(b), int(g), int(r)
+
+
+def _night_city(road_hsv, block_hsv) -> np.ndarray:
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    img[868:1064, 18:346] = _hsv_bgr(*block_hsv)
+    x = int(ARROW_X)
+    img[868:1064, x - 40:x + 40] = _hsv_bgr(*road_hsv)  # a wide road under the arrow (D157: four lanes, minimap zoomed in)
+    cv2.circle(img, (int(ARROW_X), int(ARROW_Y)), 8, (40, 40, 40), -1)
+    return img
+
+
+def test_night_city_road_counts_only_with_the_night_band():
+    """2026-12-23 D157: blue-gray night road (H 120, S 42, V 74) read 0.17 road and refused a start in a real lane."""
+    img = _night_city((120, 42, 74), (122, 141, 29))
+    assert road_around_arrow(img)[0] < 0.1  # default unchanged (OffRoad in the bridge)
+    assert road_around_arrow(img, night_blue=True)[0] > 0.9
+
+
+def test_night_band_leaves_out_blocks_and_water():
+    for fill in [(122, 141, 29), (125, 123, 31), (126, 134, 63), (120, 113, 63)]:  # building blocks, water (D157/D106/D123)
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        img[868:1064, 18:346] = _hsv_bgr(*fill)
+        cv2.circle(img, (int(ARROW_X), int(ARROW_Y)), 8, (40, 40, 40), -1)
+        assert road_around_arrow(img, night_blue=True)[0] < 0.05, fill
+
+
+def test_night_city_block_counts_as_terrain_only_with_blocks():
+    """2026-12-23 D157: on the sidewalk the arrow stood on block colour (H 120, S 128, V 27); OffRoad knew only green."""
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    img[868:1064, 18:346] = _hsv_bgr(120, 128, 27)
+    cv2.circle(img, (int(ARROW_X), int(ARROW_Y)), 8, (40, 40, 40), -1)
+    assert road_around_arrow(img, night_blue=True)[1] < 0.05
+    road, terrain = road_around_arrow(img, night_blue=True, blocks=True)
+    assert road < 0.05 and terrain > 0.9
+    off = OffRoad()
+    for k in range(15):
+        off.update(k * 0.1, (road, terrain))
+    assert off.active(1.4)
+
+
+def test_night_road_beside_a_block_is_not_off_the_road():
+    """A lane at the edge of a block: the night road paint must still read as road (night band), so OffRoad stays quiet."""
+    img = _night_city((120, 42, 74), (122, 141, 29))
+    road, terrain = road_around_arrow(img, night_blue=True, blocks=True)
+    assert road > 0.9 and terrain < 0.1
+    img[868:1064, int(ARROW_X):346] = _hsv_bgr(122, 141, 29)  # block from the arrow's middle to the right: half and half
+    road, terrain = road_around_arrow(img, night_blue=True, blocks=True)
+    off = OffRoad()
+    for k in range(15):
+        off.update(k * 0.1, (road, terrain))
+    assert road > 0.3 and not off.active(1.4)
+
+
+def test_night_water_is_not_a_block():
+    img = np.zeros((1080, 1920, 3), np.uint8)
+    img[868:1064, 18:346] = _hsv_bgr(126, 134, 63)  # D123: water beside a bridge at night
+    cv2.circle(img, (int(ARROW_X), int(ARROW_Y)), 8, (40, 40, 40), -1)
+    assert road_around_arrow(img, night_blue=True, blocks=True)[1] < 0.05

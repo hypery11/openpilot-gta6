@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from opbridge.actuators import ActuatorConfig, ActuatorMapper, PedalConfig
 from opbridge.frames import FramePacker, nv12_info
@@ -394,8 +395,15 @@ def test_speed_filter_respects_pedal_physics():
     for i in range(11, 41):
         v = f.update(4.0, i * 0.05, accel_bounds(0.0, 0.3))
     assert v < 4.5
-    # throttle 0.3: up to 4 m/s², deceleration at most 2 (drag); pedals unknown (not driving) -> ±max_accel
-    assert accel_bounds(0.3, 0.0) == (-2.0, 4.0)
+    # throttle 0.3: up to 4 m/s², deceleration at most 1 (D317: at most 2 let half-speed flows drag the estimate 16.5 -> 7.7 m/s
+    # in 4 s); light throttle 0.2: at most 2 (drag); pedals unknown (not driving) -> ±max_accel
+    assert accel_bounds(0.3, 0.0) == (-1.0, 4.0)
+    assert accel_bounds(0.2, 0.0) == (-2.0, 3.0)
+    d = SpeedFilter(median_n=1, max_accel=8.0)
+    d.update(16.5, 0.0)
+    for i in range(1, 81):  # 4 s of flows at half the speed under throttle 0.5
+        v = d.update(8.0, i * 0.05, accel_bounds(0.5, 0.0))
+    assert v >= 16.5 - 1.0 * 4.0 - 1e-6
     # light braking while optical flow says speed drops to nothing instantly (measured 11.7 -> 0.8 km/h in 0.6 s) -> the estimate can only fall at the light-braking deceleration
     h = SpeedFilter(median_n=1, max_accel=8.0)
     h.update(3.25, 0.0)
@@ -566,7 +574,8 @@ def test_hud_digit_ocr_reads_all_labelled_samples():
     assert n >= 30 and ok == n  # leave-one-out
     for p in sorted(hudocr.DATA.glob("*.png")):
         kind, label, _ = p.stem.split("_")
-        r = hudocr.read_number(cv2.imread(str(p), cv2.IMREAD_GRAYSCALE), 200 if kind == "turn" else 215)
+        r = hudocr.read_number(cv2.imread(str(p), cv2.IMREAD_GRAYSCALE), 200 if kind == "turn" else 215,
+                               clean_edges=kind == "route")  # as routeodo.read_route_distance reads them
         assert r is not None and r[0] == label, (p.name, r)
 
 
@@ -604,6 +613,16 @@ def test_turn_assist_route_following_ends_when_openpilot_can_take_over():
     tc = to_manual("left", 1.0)
     assert tc.update(21.0, None, 0.0, 3.0, False, route_dir=-80.0) == "exit"
     assert tc.update(67.0, None, 0.0, 3.0, False) == "cooldown"
+    # standing in the turn (held by the emergency brake) does not use up the 14 s (2026-12-19, D26: openpilot got the car 42 deg
+    # into the turn before the bridge could reverse around what held it), but it does not go on for ever either
+    tb = to_manual("right", -1.0)
+    for k in range(1, 60):
+        v = 3.0 if k <= 8 else 0.0
+        assert tb.update(6.0 + k, None, -0.7, v, False, route_dir=20.0, lane_ok=True) == "manual", k
+    assert 7.5 <= tb.moved_s <= 8.5
+    assert tb.update(66.5, None, -0.7, 0.0, False, route_dir=20.0, lane_ok=True) == "cooldown" and "timeout" in tb.last_event
+    tm = to_manual("right", -1.0)  # the same car moving all the time: 14 s as before
+    assert [tm.update(6.0 + k, None, -0.7, 3.0, False, route_dir=20.0, lane_ok=True) for k in range(1, 16)][-2:] == ["manual", "cooldown"]
 
 
 def test_pursuit_steers_toward_the_route_ahead():
@@ -711,7 +730,7 @@ def test_route_follower_keeps_the_lane_offset_and_slows_for_the_corner():
     q = np.arange(0.0, sl[-1], 0.05)  # densify: measures distance to the path (segments), not to the vertices
     lane = np.stack([np.interp(q, sl, lane[:, 0]), np.interp(q, sl, lane[:, 1])], axis=1)
     # this tests corner geometry and slowing down; the plant has no pure delay -> turn off the Smith predictor (it compensates for the real car's 0.7 s delay and would overcompensate)
-    f = RouteFollower(FollowConfig(smith=False))
+    f = RouteFollower(FollowConfig(smith=False, plant_gain=1.0))  # as the simulated car
     x = y = h = 0.0
     v, k_act, worst, t = 0.0, 0.0, 0.0, 0.0
     v_ts = []
@@ -922,27 +941,34 @@ def test_autopitch_corrects_within_bounds_and_resets():
             out = r if r is not None else out
         return out
 
-    # assumed pitch too large (slope +0.8°) -> correct down by 0.8°
-    assert abs(window(0.0, 0.8, 6.5) - 5.7) < 1e-9 and ap.state == "correcting" and not ap.at_limit
-    # keeps asking for more (negative slope) -> at most 1° per step, finally stops at the 9.5 limit and sets at_limit
+    # assumed pitch too large (slope +1.4°) -> correct down by at most 1° per standing step
+    # (standing slopes below 1° are left alone before the first drive since 2026-12-23: autopitch still_ok_deg)
+    assert abs(window(0.0, 1.4, 6.5) - 5.5) < 1e-9 and ap.state == "correcting" and not ap.at_limit
+    assert window(5.0, 0.8, 5.5) is None and ap.state == "converged"
+    # keeps asking for more (negative slope) -> at most 1° per step; standing (before the first drive) stops 1° from the start
+    # (2026-12-23, D176) and counts as settled; while moving it goes on to the 9.5 limit and sets at_limit
     p = 6.5
     for k in range(6):
         r = window(10.0 + 3 * k, -4.0, p)
         p = r if r is not None else p
+    assert abs(p - 7.5) < 1e-9 and ap.at_limit and ap.state == "converged"
+    for k in range(12):
+        r = window(30.0 + 5 * k, -4.0, p, still=False, n=45)
+        p = r if r is not None else p
     assert abs(p - 9.5) < 1e-9 and ap.at_limit
-    assert window(40.0, -4.0, 9.5) is None  # already at the limit: no more table swaps (the old version rebuilt 14 -> 14 every 2 s)
+    assert window(95.0, -4.0, 9.5, still=False, n=45) is None  # already at the limit: no more table swaps (the old version rebuilt 14 -> 14 every 2 s)
     # converged
-    assert window(50.0, 0.05, 6.0) is None and ap.state == "converged"
+    assert window(150.0, 0.05, 6.0) is None and ap.state == "converged"
     # drop(): a half-filled window is discarded -> a full 2 s must be collected again
     for i in range(15):
-        ap.add(60.0 + i * 0.1, 0.8, True, 6.0)
+        ap.add(160.0 + i * 0.1, 0.8, True, 6.0)
     ap.drop()
-    assert ap.add(61.6, 0.8, True, 6.0) is None and len(ap.slopes) == 1
+    assert ap.add(161.6, 0.8, True, 6.0) is None and len(ap.slopes) == 1
     # reset(): back to unknown, first-sample time cleared (the 30 s calibration gate on engaging starts over)
     ap.reset()
     assert ap.state == "unknown" and ap.first_t is None and not ap.slopes and not ap.gave_up
     # while driving: 4 s window, gain 0.6, at most 0.3° per step
-    assert abs(window(70.0, 1.0, 6.5, still=False, n=45) - 6.2) < 1e-9
+    assert abs(window(170.0, 1.0, 6.5, still=False, n=45) - 6.2) < 1e-9
 
 
 def test_engage_gas_override_keeps_engaged_only_when_bridge_merges():
@@ -1246,7 +1272,7 @@ def test_route_follower_delay_compensation_stops_the_weave():
         sl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(lane, axis=0).T))])
         qq = np.arange(0.0, sl[-1], 0.05)
         lane = np.stack([np.interp(qq, sl, lane[:, 0]), np.interp(qq, sl, lane[:, 1])], axis=1)
-        f = RouteFollower(FollowConfig(smith=smith))
+        f = RouteFollower(FollowConfig(smith=smith, predict_s=0.7, plant_gain=1.0))  # the simulated car: gain 1, 0.8 s
         x = y = h = v = k_act = worst = 0.0
         cmd = deque([0.0] * 16)  # 0.8 s pure delay
         for i in range(800):
@@ -1427,7 +1453,7 @@ def test_stuck_detection_survives_brief_throttle_gaps():
         out = r.update(t, engaged=True, throttle_cmd=0.0, v_est=0.0, k_target=0.0)
         t += 0.05
     assert out is None
-    while t < 2.0:  # throttle again: > 1.5 s since 0 s -> stuck
+    while t < r.cfg.stuck_time_s + 0.3:  # throttle again: > stuck_time_s since 0 s -> stuck
         out = r.update(t, engaged=True, throttle_cmd=0.7, v_est=0.0, k_target=0.0)
         t += 0.05
         if out is not None:
@@ -1637,8 +1663,9 @@ def test_gain_adapter_converges_to_the_vehicle_gain():
         ga.update(t)
     assert abs(ga.scale(v) - true_gain) < 0.15, ga.scales
     assert ga.n_updates >= 2
-    # other speed bands have no data -> stay at 1
-    assert ga.scales[0] == 1.0 and ga.scales[-1] == 1.0
+    # other speed bands have no data -> they follow the band that learned (2026-12-20, before: stay at 1): a car needs nearly
+    # the same ratio at all speeds (67 drives, correlation 0.96-0.98)
+    assert all(abs(x - ga.scale(v)) < 0.05 for x in (ga.scales[0], ga.scales[-1])), ga.scales
 
     ga2 = GainAdapter()
     for i in range(int(60 / dt)):
@@ -1760,6 +1787,49 @@ def test_yellow_line_split_by_our_own_car_is_merged():
     img2 = frame(-1.6, 0.5, 6.0)
     u0, _ = project(0.5, -1.6)
     assert yellow_lines(img2, hfov, cam_h, cam_x, pitch, (0.30, v_hi / H - 0.05, 0.75, 0.99), 0.0) == []
+
+
+def test_stored_speed_scale_ignores_a_bad_stretch():
+    """2026-12-20: at sunset the scale fell from 0.89 to 0.70 within a minute and was stored; the next drives started 17 % too slow."""
+    from opbridge.routeodo import SpeedScaleCalibrator
+
+    def drive(cal, factor, seconds, t0, dist):  # factor: scale that would be right
+        for k in range(int(seconds / 0.05)):
+            t = t0 + k * 0.05
+            dist -= 15.0 * 0.05
+            cal.add_est(t, 15.0 / factor * cal.scale)
+            if k % 10 == 0:
+                cal.add_gt(t, round(dist / 10.0) * 10.0)
+        return t0 + seconds, dist
+
+    cal = SpeedScaleCalibrator(0.89)
+    t, dist = drive(cal, 0.72, 60.0, 0.0, 30000.0)
+    assert cal.scale < 0.77 and cal.keep > 0.84, (cal.scale, cal.keep)  # the running drive follows, the stored value hardly moves
+    cal = SpeedScaleCalibrator(0.89)
+    drive(cal, 0.72, 1200.0, 0.0, 30000.0)
+    assert abs(cal.keep - 0.72) < 0.03, cal.keep  # but a lasting difference (another car) arrives
+
+
+
+def test_speed_scale_learns_only_while_the_flow_works():
+    """D58 (2026-12-20): the flow was missing most of the time, the estimate came from elsewhere and the windows still moved the flow's
+    scale from 0.94 to 1.17; afterwards the speed read 20 % too high whenever the flow did work."""
+    from opbridge.routeodo import SpeedScaleCalibrator
+
+    def drive(share: float | None) -> SpeedScaleCalibrator:
+        cal, dist = SpeedScaleCalibrator(0.94), 3000.0
+        for k in range(20 * 60):
+            if share is not None:
+                cal.see_flow(k % 10 < 10 * share)
+            cal.add_est(k * 0.05, 13.0)  # 15 % below the truth
+            dist -= 15.0 * 0.05
+            if k % 10 == 0:
+                cal.add_gt(k * 0.05, round(dist, -1))
+        return cal
+
+    assert drive(0.3).updates == 0 and drive(0.3).scale == drive(0.3).keep == 0.94
+    assert drive(0.8).updates >= 3 and drive(0.8).scale > 0.97
+    assert drive(None).updates >= 3  # no word about the flow: as before
 
 
 def test_speed_scale_is_stored_per_profile(tmp_path, monkeypatch):
@@ -1952,6 +2022,47 @@ def test_anti_deadzone_maps_small_commands_just_past_the_game_deadzone():
     assert all(b > a for a, b in zip(ys, ys[1:]))
 
 
+def test_lane_stick_undoes_the_deadzone_0_curve_before_skipping_the_deadzone():
+    """2026-12-19: with the game's deadzone on, the stick responds linearly past it. Sending the curve-corrected stick on top
+    made the car turn 2-4x the request for small commands (28 drives; 1.0x with the deadzone at 0)."""
+    import pytest
+
+    from opbridge.actuators import ActuatorConfig, ActuatorMapper
+    from opgta6.control.lateral import LateralConfig
+
+    curve = [[0.0, 0.0], [0.03, 0.009], [0.10, 0.057], [0.30, 0.227], [1.0, 1.0]]
+    m = ActuatorMapper(ActuatorConfig(lateral=LateralConfig(steer_curve=curve), lane_edge_below=0.0))
+    for effect in (0.009, 0.057, 0.227, 0.6, 1.0):
+        u = m.lat.inverse_curve(effect)  # what steer() returns for this effect
+        sent = m.lane_stick(u, 0.25)
+        assert (sent - 0.25) / 0.75 == pytest.approx(effect, abs=1e-6)  # what the game makes of it
+        assert m.lane_stick(-u, 0.25) == pytest.approx(-sent)
+    assert m.lane_stick(0.0, 0.25) == 0.0
+    assert m.lane_stick(0.1, 0.0) == 0.1  # deadzone 0 in the game: the curve already fits
+    plain = ActuatorMapper(ActuatorConfig(lateral=LateralConfig(steer_curve=[]), lane_edge_below=0.0))
+    assert plain.lane_stick(0.1, 0.25) == pytest.approx(0.325)
+
+
+def test_lane_stick_starts_where_the_car_really_reacts():
+    """2026-12-20: the car reacts from about stick 0.220 on (D53-D58; 0.231 was an extrapolation), not from 0.240. Small requests turned 1.3-1.4x, so the learned
+    gain left bends at 0.7-0.8x."""
+    import pytest
+
+    from opbridge.actuators import ActuatorConfig, ActuatorMapper
+    from opbridge.cli import GAME_DEADZONE
+    from opgta6.control.lateral import LateralConfig
+
+    curve = [[0.0, 0.0], [0.03, 0.009], [0.10, 0.057], [0.30, 0.227], [1.0, 1.0]]
+    real = lambda stick: max(0.0, stick - 0.220) / (1 - 0.220)  # noqa: E731  what the game makes of it
+    new = ActuatorMapper(ActuatorConfig(lateral=LateralConfig(steer_curve=curve)))
+    old = ActuatorMapper(ActuatorConfig(lateral=LateralConfig(steer_curve=curve), lane_edge_below=0.0))
+    for effect in (0.004, 0.009, 0.02, 0.057, 0.12):
+        u = new.lat.inverse_curve(effect)
+        assert real(new.lane_stick(u, GAME_DEADZONE)) == pytest.approx(effect, abs=1e-6)  # same ratio for small and large
+    assert real(old.lane_stick(old.lat.inverse_curve(0.009), GAME_DEADZONE)) / 0.009 > 2.0  # before: twice the request
+    assert new.lane_stick(0.1, 0.0) == 0.1  # no deadzone in the game (simulator): nothing to undercut
+
+
 def test_speed_tracker_backs_off_the_throttle_when_the_car_pulls_too_hard():
     import pytest
 
@@ -2031,3 +2142,269 @@ def test_strict_speed_crosscheck_ignores_a_jumpy_odometry():
         s3.check(16.0, 14.0, 0.3)
     assert abs(s3.check(30.0, 14.0, 0.3) - 16.0) < 0.5
     assert SpeedCrossCheck(mode="off").check(30.0, 14.0, 0.3) == 30.0
+
+
+def test_speed_fill_never_overrides_flow():
+    """2026-12-19: on a sunny highway the odometry read ~5x the true speed for 90 s; legacy replaced the correct flow with it."""
+    from opbridge.state import SpeedCrossCheck
+
+    cc = SpeedCrossCheck(mode="fill")
+    for _ in range(50):
+        assert cc.check(16.0, 12.0, 0.3) == 16.0
+    for _ in range(50):
+        assert cc.check(3.5, 14.0, 0.3) == 3.5  # flow says slow, odometry says fast: keep the flow
+    assert cc.replaced == 0
+    # flow drops out: follow the odometry's relative change from the last moments, not its (wrong) scale
+    assert abs(cc.check(None, 14.0, 0.3) - 3.5) < 1e-6
+    assert abs(cc.check(None, 7.0, 0.3) - 1.75) < 1e-6
+    assert cc.check(None, 70.0, 0.3) <= 2 * 3.5 + 1.0  # an odometry spike cannot run away
+    assert cc.filled == 3
+
+
+def test_speed_fill_without_history_or_odometry():
+    from opbridge.state import SpeedCrossCheck
+
+    cc = SpeedCrossCheck(mode="fill")
+    assert cc.check(None, 14.0, 0.3) is None  # nothing to relate the odometry to yet
+    assert cc.check(5.0, None) == 5.0
+    for _ in range(30):
+        cc.check(0.0, 0.1, 0.3)  # standing still
+    assert cc.check(None, 0.1, 0.3) == 0.0
+    assert cc.check(None, None) is None
+
+
+def test_speed_carries_on_while_the_flow_is_mostly_missing():
+    """2026-12-20, D54: one flow value in ten, 5-11 m/s at a true 20; the estimate fell from 59 to 41 km/h under throttle."""
+    from opbridge.state import SpeedCrossCheck
+
+    cc = SpeedCrossCheck(mode="fill")
+    for _ in range(19):
+        assert cc.carry_on(16.0, 16.0, 0.36, 0.0, 0.05) is None  # less than a second of history
+    for _ in range(14):
+        assert cc.carry_on(None, 16.0, 0.36, 0.0, 0.05) is None  # a short gap is the odometry's job
+    for i in range(40):
+        got = cc.carry_on(6.0 if i % 10 == 0 else None, 16.0, 0.36, 0.0, 0.05)
+    assert abs(got - 16.0) < 0.05  # the few wrong flow values do not count; this throttle just keeps the speed
+    for _ in range(40):
+        got = cc.carry_on(None, 16.0, 0.7, 0.0, 0.05)
+    assert 16.1 < got < 16.3  # more throttle: faster (D56: held at 54 km/h, really 75)
+    assert cc.carry_on(None, 16.0, 0.0, 0.5, 0.05) < 16.0  # our own brakes slow it down
+    assert cc.carry_on(None, 0.1, 0.0, 0.9, 0.2) == 0.0 and cc.carry_on(None, None, 0.0, 0.0, 0.05) is None
+    for _ in range(6):
+        got = cc.carry_on(9.0, 16.0, 0.0, 0.0, 0.05)
+    assert got is None  # the flow is back
+    assert all(SpeedCrossCheck(mode=m).carry_on(None, 16.0, 0.0, 0.0, 0.05) is None for m in ("legacy", "strict", "off"))
+
+
+def test_a_flow_near_zero_under_throttle_counts_as_missing():
+    """2026-12-21, D107 at night: the flow read about 0 in half the frames for 6 s at a true ~60 km/h, the estimate sank to 1 m/s at
+    the throttle limit; openpilot pushed throttle 0.5 and steered for walking pace, the car left the road. Replayed on 112 drives
+    (scratch/op10/speed_doubt.py): dips (true > 8 m/s read below half) 63 -> 32, > 25 % too low 11.6 -> 9.9 %."""
+    from opbridge.state import SpeedCrossCheck
+
+    cc = SpeedCrossCheck(mode="fill")
+    assert cc.doubt(0.3, 12.0, 0.3, 0.0, True) is None  # on the throttle: the car cannot be that slow
+    assert cc.doubt(0.3, 12.0, 0.0, 0.0, True) == 0.3  # coasting: it may be
+    assert cc.doubt(0.3, 12.0, 0.3, 0.2, True) == 0.3  # braking: it may be
+    assert cc.doubt(0.3, 12.0, 0.3, 0.0, False) == 0.3  # not driving (openpilot off, recovery)
+    assert cc.doubt(0.3, 2.0, 0.5, 0.0, True) == 0.3  # moving off: the estimate is too low to judge
+    assert cc.doubt(7.0, 12.0, 0.3, 0.0, True) == 7.0  # low, but not that low
+    assert cc.doubt(None, 12.0, 0.3, 0.0, True) is None and cc.doubt(0.3, None, 0.3, 0.0, True) == 0.3
+    assert cc.doubted == 1
+    # D299 (2026-12-24, dawn, downhill): 6.0 m/s at an estimate of 16.4 under throttle was taken and the estimate sank to 44 km/h
+    # while the car went 77-90; since then half the estimate is the line (replayed on 282 drives)
+    assert cc.doubt(6.0, 16.4, 0.33, 0.0, True) is None
+    assert cc.doubt(4.5, 17.6, 0.28, 0.0, True) is None
+    assert cc.doubted == 3
+    assert all(SpeedCrossCheck(mode=m).doubt(0.3, 12.0, 0.3, 0.0, True) == 0.3 for m in ("legacy", "strict", "off"))
+
+
+def test_a_negative_flow_under_throttle_is_not_a_standstill():
+    """2026-12-25, D349 standing start: a tanker passing on the left made the flow read -8..-13 m/s while the car went 8-11 m/s;
+    the estimate was still under 3 m/s, so the values went through and were clamped to 0, openpilot steered for walking pace and
+    the car swerved onto the edge line. Replayed on 333 drives (scratch/op10/speed_negflow.py): 6 better, 0 worse."""
+    from opbridge.state import SpeedCrossCheck
+
+    cc = SpeedCrossCheck(mode="fill")
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=0.24) == 4.7  # moving off: the odometry instead
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True) is None  # no fresh odometry: missing
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=2.5) is None  # unsteady odometry: missing
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=-0.3, v_co_std=0.1) == 0.0  # odometry says standing: standing
+    assert cc.doubt(-9.0, 12.0, 0.45, 0.0, True, v_co=12.0, v_co_std=0.2) is None  # at speed: missing as before
+    assert cc.negs == 5
+    assert cc.doubt(-0.5, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=0.2) == -0.5  # small negatives: flow noise at rest
+    assert cc.doubt(-10.7, 0.4, 0.0, 0.0, True, v_co=4.7) == -10.7  # no throttle (rolling back, reversing): as it is
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.2, True, v_co=4.7) == -10.7  # braking
+    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, False, v_co=4.7) == -10.7  # not driving (recovery reverses with R3 held)
+    assert cc.negs == 5
+    assert all(SpeedCrossCheck(mode=m).doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7) == -10.7 for m in ("legacy", "strict", "off"))
+
+
+def _route_guard_run(true_v, est_v, seconds=20.0, misread=None, jump_at=None, a_pedals=lambda t: 0.0):
+    """Feeds 20 Hz estimates and 2 Hz route distances (10 m steps, like the km display); returns (guard, [(t, floor)])."""
+    from opbridge.routeodo import RouteSpeedGuard
+
+    g, d, out = RouteSpeedGuard(), 5000.0, []
+    for i in range(int(seconds * 20)):
+        t = i * 0.05
+        d -= true_v(t) * 0.05
+        g.add_est(t, est_v(t), a_pedals(t))
+        if i % 10 == 0:
+            x = round(d / 10.0) * 10.0
+            if jump_at is not None and t >= jump_at:
+                x += 900.0
+            g.add_gt(t, misread(i // 10, x) if misread else x)
+        out.append((t, g.floor(t)))
+    return g, out
+
+
+def test_route_speed_guard_catches_an_estimate_that_is_far_too_low():
+    g, out = _route_guard_run(lambda t: 17.0, lambda t: 3.0)
+    first = next(t for t, f in out if f is not None)
+    assert first < 5.0 and abs(out[-1][1] - 17.0) < 2.0 and g.activations == 1
+
+
+def test_route_speed_guard_helps_on_the_motorway():
+    # D44 (2026-12-20): true 18.5 m/s, estimate 14 for seconds without usable flow -> steered too little, ran along the guard rail
+    g, out = _route_guard_run(lambda t: 18.5, lambda t: 14.0)
+    assert g.activations == 1 and all(abs(f - 18.5) < 2.0 for _, f in out if f is not None)  # 10 m steps: +-1.5
+    # slow traffic, where the route speed is mostly stop and go: the old, wide limits (4 m/s) still hold
+    g, out = _route_guard_run(lambda t: 8.0, lambda t: 4.5)
+    assert g.activations == 0
+    # an exact estimate never triggers it, whatever the phase of the 10 m steps
+    for v in (11.0, 14.0, 17.0, 20.5, 24.0, 28.0):
+        g, out = _route_guard_run(lambda t, v=v: v, lambda t, v=v: v)
+        assert g.activations == 0, v
+
+
+def test_route_speed_guard_stays_out_of_the_way():
+    # ordinary scale error (12 %): may step in since 2026-12-20, but must end up closer to the truth than the estimate was
+    g, out = _route_guard_run(lambda t: 16.0, lambda t: 14.0)
+    assert all(abs(f - 16.0) < 1.5 for _, f in out if f is not None)
+    for true_v, est_v in ((lambda t: 5.0, lambda t: 16.0),  # estimate too high: the route cannot prove that
+                          (lambda t: min(17.0, 3.0 * t), lambda t: min(17.0, 3.0 * t)),  # pulling away
+                          (lambda t: max(0.0, 17.0 - 6.0 * t), lambda t: max(0.0, 17.0 - 6.0 * t)),  # braking hard
+                          (lambda t: -8.0, lambda t: 8.0)):  # driving away from the destination
+        g, out = _route_guard_run(true_v, est_v)
+        assert g.activations == 0 and all(f is None for _, f in out)
+
+
+def test_route_speed_guard_survives_misreads_and_reroutes():
+    # one reading in five loses its decimal point; the estimate is right -> no false alarm
+    g, _ = _route_guard_run(lambda t: 16.0, lambda t: 15.5, misread=lambda k, x: x / 100.0 if k % 5 == 3 else x)
+    assert g.activations == 0
+    g, _ = _route_guard_run(lambda t: 16.0, lambda t: 15.5, jump_at=10.0)  # rerouted: +900 m
+    assert g.activations == 0
+    # misreads do not hide a real problem either, and it lets go once the estimate recovers
+    g, out = _route_guard_run(lambda t: 17.0, lambda t: 3.0 if t < 12 else 16.5, seconds=24.0,
+                              misread=lambda k, x: x / 100.0 if k % 7 == 3 else x)
+    assert g.activations == 1 and any(f for t, f in out if t < 10) and out[-1][1] is None
+
+
+def test_route_speed_guard_drops_readings_the_car_cannot_have_reached():
+    """2026-12-20, D54: 2530, 2920, 2910, 2510, 2, 2490, 2, 2460 m within 3 s; the guard let go and needed 7 s to come back."""
+    from opbridge.routeodo import RouteSpeedGuard
+
+    g, lost = RouteSpeedGuard(), 0
+    for i in range(400):
+        t = i * 0.05
+        g.add_est(t, 8.0)
+        if i % 8 == 0:
+            d = round((5000.0 - 20.0 * t) / 10.0) * 10.0
+            g.add_gt(t, {30: d + 400.0, 31: d + 400.0, 34: 2.0, 36: 2.0, 38: d + 200.0}.get(i // 8, d))
+        lost += t > 6.0 and g.floor(t) is None
+    assert g.activations == 1 and lost == 0 and abs(g.v_route - 20.0) < 1.5
+    for i in range(400, 520):  # a real new route: three readings in a row that fit together
+        g.add_est(i * 0.05, 8.0)
+        if i % 8 == 0:
+            g.add_gt(i * 0.05, 9000.0 - 20.0 * (i - 400) * 0.05)
+    assert g.gt[0][1] > 8000.0 and abs(g.v_route - 20.0) < 1.0
+
+
+def test_route_speed_guard_does_not_hold_the_speed_up_while_we_brake():
+    # 2026-12-19 live: the car had all but stopped and the estimate was still held at 33-44 km/h
+    from opbridge.state import pedal_decel
+
+    def true_v(t):
+        return 16.0 if t < 8.0 else max(0.0, 16.0 + pedal_decel(0.0, 0.12) * (t - 8.0))
+
+    _, out = _route_guard_run(true_v, lambda t: 3.0, seconds=16.0,
+                              a_pedals=lambda t: 0.0 if t < 8.0 else pedal_decel(0.0, 0.12))
+    late = [f - true_v(t) for t, f in out if f is not None and t > 8.0]
+    assert late and max(late) < 2.5
+    assert min(f - true_v(t) for t, f in out if f is not None and 4.0 < t <= 8.0) > -2.5
+
+
+def test_route_floor_rises_and_falls_gently():
+    from opbridge.state import MotionEstimator
+
+    m = MotionEstimator()
+    t, v = 0.0, []
+    for i in range(400):
+        t += 0.05
+        m.update(t, 3.0, 0.0)
+        est = m.apply_floor(17.0 if i < 200 else None, 0.05)  # the readings stop after 10 s
+        assert est == pytest.approx(3.0, abs=0.01)  # the estimate itself stays untouched
+        v.append(m.m.v)
+    step = [b - a for a, b in zip(v[5:], v[6:])]
+    assert max(step) <= 3.0 * 0.05 + 1e-6 and min(step) >= -2.0 * 0.05 - 1e-6
+    assert v[199] == pytest.approx(17.0) and v[210] > 15.0 and v[-1] == pytest.approx(3.0, abs=0.01)
+
+
+def test_route_floor_never_lowers_the_speed():
+    from opbridge.state import MotionEstimator
+
+    m = MotionEstimator()
+    for i in range(100):
+        m.update(0.05 * (i + 1), 15.0, 0.0)
+        m.apply_floor(9.0, 0.05)
+    assert m.m.v == pytest.approx(15.0, abs=0.01)
+
+
+def _aeb_run(cars, v=5.0, dt=0.1):
+    """cars = [(gap, box half-width, box centre x)] every dt; returns the mode after each detection."""
+    from opbridge.aeb import Aeb, Obstacle
+
+    a, out = Aeb(), []
+    for i, (gap, hw, cx) in enumerate(cars):
+        a.observe(i * dt, [Obstacle("car", 0.8, gap, 0.2, "ground", (cx - hw, 0.5 - hw, cx + hw, 0.5 + hw))])
+        out.append(a.update(i * dt, v))
+    return out
+
+
+def test_aeb_does_not_brake_for_a_car_that_is_pulling_away():
+    # live 2026-12-19: overtaken, the car cuts in 2 m ahead and leaves; AEB braked to a standstill
+    modes = _aeb_run([(2.0, 0.080, 0.5), (3.0, 0.074, 0.5), (4.4, 0.067, 0.5), (6.0, 0.060, 0.5), (8.0, 0.054, 0.5)])
+    assert modes[:2] == ["brake", "brake"] and modes[2:] == ["cut", "cut", "cut"]
+
+
+def test_aeb_still_brakes_when_the_car_is_not_really_pulling_away():
+    assert _aeb_run([(3.0, 0.06, 0.5)] * 6)[-1] == "brake"  # stopped lead, we are close
+    assert set(_aeb_run([(7.5 - 0.4 * i, 0.05 + 0.004 * i, 0.5) for i in range(10)])) == {"brake"}  # closing in
+    # the distance grows (measurement switches from width to ground contact) but the car does not get any smaller
+    assert _aeb_run([(2.0, 0.06, 0.5), (4.5, 0.06, 0.5), (6.5, 0.06, 0.5), (7.0, 0.06, 0.5)])[-1] == "brake"
+    assert _aeb_run([(1.5, 0.080, 0.5), (2.2, 0.074, 0.5), (3.0, 0.068, 0.5), (3.8, 0.062, 0.5)])[-1] == "brake"  # < 4 m
+    # it leaves, then another car appears close by, or the same one brakes in front of us -> brake again at once
+    away = [(2.0, 0.080, 0.5), (3.0, 0.074, 0.5), (4.4, 0.067, 0.5), (6.0, 0.060, 0.5)]
+    assert _aeb_run([*away, (5.0, 0.07, 0.75)])[-2:] == ["cut", "brake"]
+    assert _aeb_run([*away, (5.2, 0.064, 0.5)])[-2:] == ["cut", "brake"]
+
+
+def test_people_behind_our_windscreen_are_not_on_foot_while_looking_back():
+    from types import SimpleNamespace
+
+    from opbridge.egocar import on_foot
+
+    W, H = 1920, 1080
+
+    def person(x0, y0, x1, y1):
+        return SimpleNamespace(name="person", conf=0.8, xyxy=np.array([x0 * W, y0 * H, x1 * W, y1 * H]))
+
+    # real boxes of 2026-12-19: R3 held during a reverse recovery, the car body itself was not detected
+    seated = [person(0.336, 0.701, 0.471, 0.980), person(0.512, 0.674, 0.692, 0.976)]
+    assert not on_foot(seated, W, H, looking_back=True)
+    assert on_foot(seated, W, H)  # camera behind the car: as before
+    # the player really outside during a recovery (shapes measured in recordings): standing, close to the camera, knocked down
+    for box in ((0.40, 0.13, 0.638, 0.99), (0.45, 0.53, 0.496, 0.80), (0.40, 0.01, 0.606, 1.0), (0.33, 0.50, 0.67, 0.76)):
+        assert on_foot([person(*box)], W, H, looking_back=True)
+    assert on_foot([*seated, person(0.45, 0.30, 0.55, 0.95)], W, H, looking_back=True)  # someone standing in front counts

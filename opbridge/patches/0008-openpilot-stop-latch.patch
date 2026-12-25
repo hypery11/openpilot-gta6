@@ -1,6 +1,8 @@
+diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
+index 285d0b8..074e903 100644
 --- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 +++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-@@ -23,6 +23,8 @@
+@@ -24,6 +24,8 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
  OPGTA6_E2E_LONG = int(os.getenv("OPGTA6_E2E_LONG", "1"))
  OPGTA6_E2E_BRAKE = float(os.getenv("OPGTA6_E2E_BRAKE", "-0.2"))
  from openpilot.selfdrive.controls.lib.opgta6_veto import lead_veto_max_x  # openpilot-gta6: e2e brakes for the vetoed artifact too
@@ -9,15 +11,15 @@
  from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
  from openpilot.common.swaglog import cloudlog
  
-@@ -48,6 +50,7 @@
-     self.fcw = False
+@@ -50,6 +52,7 @@ class LongitudinalPlanner:
      self.dt = dt
+     self.accel_boost = AccelBoost()
      self.curve_speed = CurveSpeed(dt)
 +    self.opgta6_stop = StopLatch()
  
      self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
      self.a_cruise = init_a
-@@ -117,7 +120,14 @@
+@@ -126,7 +129,14 @@ class LongitudinalPlanner:
  
      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
@@ -33,6 +35,9 @@
        pass
      elif OPGTA6_E2E_LONG == 1 or (OPGTA6_E2E_LONG == 2 and (v_ego > 1.0 or output_a_target_e2e < -0.3)) or \
         (OPGTA6_E2E_LONG == 3 and output_a_target_e2e < (OPGTA6_E2E_BRAKE if v_ego > 1.0 else -0.3)):
+diff --git a/openpilot/selfdrive/controls/lib/opgta6_stop.py b/openpilot/selfdrive/controls/lib/opgta6_stop.py
+new file mode 100644
+index 0000000..60a244d
 --- /dev/null
 +++ b/openpilot/selfdrive/controls/lib/opgta6_stop.py
 @@ -0,0 +1,56 @@

@@ -26,8 +26,9 @@ PATCHES="$ROOT/opbridge/patches"
 
 # ---------------- pinned versions ----------------
 OPENPILOT_REPO="https://github.com/commaai/openpilot.git"
-OPENPILOT_COMMIT="4973478a5dcaa9c37f3f145a57e0c47f33d43852"
-# Patches applied in order: <repo-relative dir>:<patch file>. 0006 (experimental nav model) is not part of the default set.
+OPENPILOT_COMMIT="8773a6b3f7a92479638e2e97829a10d067f61e27"  # v1.0
+# Patches applied in order: <repo-relative dir>:<patch file>. 0006 (experimental nav model) is not part of the set: it was made
+# for commit 4973478a5 (before 1.0) and does not apply to 1.0.
 PATCH_SET=(
   ".:0001-quote-build-paths.patch"
   ".:0002-openpilot-opgta6-env.patch"

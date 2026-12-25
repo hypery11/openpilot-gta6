@@ -12,35 +12,58 @@ import time
 import cv2
 import numpy as np
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad
+from opbridge.fuel import red_pump
 from opbridge.navinstr import arrow_heading, read_turn, rotate_route, route_cues
-from opbridge.routeodo import read_route_distance, save_scale
-from opbridge.turnassist import (lane_line_offset, offset_path, route_is_behind, route_side)
+from opbridge.routeodo import read_route_distance, save_ratio, save_scale
+from opbridge.supervisor import line_beside, route_shift
+from opbridge.turnassist import (ForwardEnd, kept_offset, lane_line_offset, offset_path, real_path, route_is_behind, route_side)
 from opbridge.wrongway import recovery_path
 from opbridge.minimap_dest import road_around_arrow
 from opbridge.state import (lane_heading_deg)
 from opbridge.common import EGO_X_M
 
 
+def arrow_doubtful(a: float | None, jumped: bool, since_press: float) -> bool:
+    """The minimap has swung round but the new arrow angle is not known yet: turned with the old one, the GPS line would point backwards
+    (2026-12-20: in 99 % of 453 R3 presses while following the route the target jumped by more than 30 deg, median 163).
+    a: accepted angle; jumped: read, but far from the last one and not confirmed; since_press: seconds since we pressed R3."""
+    return a is None and (jumped or since_press < 1.2)
+
+
 class NavMixin:
+    def _say_water(self) -> None:
+        if time.monotonic() - getattr(self, "_water_said", -1e9) > 10.0:
+            self._water_said = time.monotonic()
+            print("[opbridge] the way to the GPS line leads through water -> not going there", flush=True)
+
     def odo_loop(self) -> None:
         """Background (2 Hz): navigation OCR. Turn instruction → TurnAssist; remaining distance → speed scale calibrator
         (the scale is replaced whenever a window yields a result)."""
         while not self.exit.is_set():
+            self.odo_step = ("idle", time.monotonic())
             try:
                 t, nv12 = self.odo_q.get(timeout=0.5)
             except queue.Empty:
                 continue
+            self.odo_step = ("fuel light", time.monotonic())
             bgr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+            if t - self.fuel_t >= 0.4:
+                self.fuel_t = t
+                if self.fuel.see(t, red_pump(bgr)):
+                    print("[opbridge] LOW FUEL: the pump light above the minimap is on", flush=True)
             if self.turn is not None:
                 self.odo_n += 1
                 follow = self.turn.manual
                 # when route following (10 Hz), OCR runs on only a third of the samples
                 if not follow or self.odo_n % 3 == 0:
                     try:
-                        self.turn_instr = (time.monotonic(), read_turn(bgr))
+                        now = time.monotonic()
+                        self.odo_step = ("turn instruction OCR", now)
+                        self.turn_instr = (now, self.dist_check.update(now, read_turn(bgr)))
                     except Exception:  # noqa: BLE001  unreadable = no instruction
                         self.turn_instr = (time.monotonic(), None)
                     try:
+                        self.odo_step = ("route cues", time.monotonic())
                         self.route_cue = (time.monotonic(), route_cues(bgr, self.nav_minimap))
                     except Exception:  # noqa: BLE001
                         self.route_cue = (time.monotonic(), None)
@@ -48,6 +71,7 @@ class NavMixin:
                 # rotation = direction of the player arrow on the minimap
                 res = None
                 try:
+                    self.odo_step = ("minimap arrow and route", time.monotonic())
                     a = arrow_heading(bgr)
                     res = self.nav_route.process(bgr)
                     rc = res.route_xy if res.found else None
@@ -70,6 +94,9 @@ class NavMixin:
                         n_ap = max(2, int(L_ap))
                         ux, uy = ap[0] / d_ap, ap[1] / d_ap
                         rc = np.stack([np.linspace(0.0, ux * L_ap, n_ap), np.linspace(0.0, uy * L_ap, n_ap)], axis=1)
+                    if rc is not None and self.nav_route.over_water(rc):
+                        self._say_water()
+                        rc, across = None, True
                     if rc is not None:
                         self.real_route_t = time.monotonic()
                     elif time.monotonic() - self.real_route_t > 8.0 and a is not None and abs(a) < 35.0 and not across:
@@ -90,6 +117,9 @@ class NavMixin:
                             th = math.radians(cd[0])  # camera frame (right positive)
                             rc = np.stack([np.linspace(0.0, 15.0 * math.cos(th), 15),
                                            np.linspace(0.0, -15.0 * math.sin(th), 15)], axis=1)
+                            if self.nav_route.over_water(rc):
+                                self._say_water()
+                                rc = None
                 except Exception as e:  # noqa: BLE001
                     a, rc = None, None
                     res = None
@@ -100,19 +130,22 @@ class NavMixin:
                     self._route_dbg_t = time.monotonic()
                     print(f"[opbridge] minimap route: none ({res.reason}, approach {res.approach_xy})", flush=True)
                 tn = time.monotonic()
+                jumped = False
                 if a is not None and abs((a - self.arrow_deg + 180.0) % 360.0 - 180.0) > 40.0:
                     # Jump of 40° or more: accept only if the next reading is close too (detection misreads now and
                     # then; a real turn, e.g. an R3 camera reset, is confirmed by the next reading)
                     pend, self.arrow_pending = self.arrow_pending, a
                     if pend is None or abs((a - pend + 180.0) % 360.0 - 180.0) > 15.0:
-                        a = None
+                        a, jumped = None, True
                 else:
                     self.arrow_pending = None
                 self.arrow = (tn, a)
+                self.odo_done_t = tn
+                self.odo_step = ("route line in the car frame", tn)
                 if a is not None:
                     self.arrow_deg = a
                     self.hud_seen_t = tn  # minimap player arrow readable = HUD shown (not during cutscene cameras)
-                    ring = road_around_arrow(bgr)  # arrow readable = minimap is drawn
+                    ring = road_around_arrow(bgr, night_blue=True, blocks=True)  # arrow readable = minimap is drawn; D157: sidewalk = block colour
                     if self.offroad.update(tn, ring):
                         print(f"[opbridge] minimap: {'off the road' if self.offroad.state else 'back on the road'} "
                               f"(road {ring[0]:.2f}, terrain {ring[1]:.2f})", flush=True)
@@ -125,7 +158,17 @@ class NavMixin:
                         car = np.stack([mp[1] + 1.0, -mp[2]], axis=1)
                         pc = self.nav_route.path_terrain(rotate_route(car, -a))
                         self.path_off = (tn, None if pc is None else pc[0])
-                self.route_xy = (tn, rotate_route(rc, self.arrow_deg) if rc is not None else None)
+                if follow and arrow_doubtful(a, jumped, tn - self.cam_reset_t):
+                    rc = None  # the follower carries the last line along (RouteFollower.step)
+                rx_car = rotate_route(rc, self.arrow_deg) if rc is not None else None
+                side = route_shift(rx_car)
+                self.route_strip = (self.nav_route.strip_between(rx_car, self.arrow_deg)
+                                    if (side is not None and side < -2.0) or (line_beside(rx_car) or 0.0) < -2.0 else None)
+                self.route_xy = (tn, rx_car)
+                # straight fill from the car to the first point the minimap draws: only for the drawn route itself (a connector,
+                # approach or cyan-direction path is not one)
+                self.route_fill = float(res.start_gap_m or 0.0) if (rx_car is not None and res is not None and res.found
+                                                                   and rc is res.route_xy) else 0.0
                 if rc is not None:
                     self.route_seen_t = tn
                 if self.route_xy[1] is not None and self.lane_hold and not follow:
@@ -135,6 +178,7 @@ class NavMixin:
                         self.line_samples.append((tn, yl))
                 if follow:
                     continue  # no distance calibration while route following (saves time)
+            self.odo_step = ("distance OCR", time.monotonic())
             self.odo_k += 1
             if self.odo_k % 4 == 0 or not (self.calib is None or self.rec_phase):
                 # remaining distance on the minimap: readable = destination set (for route probing)
@@ -143,15 +187,42 @@ class NavMixin:
                     self.dest_seen_t = time.monotonic()
             else:
                 lab = None
+            if self.rec_phase and self.true_ratio is not None:
+                self.true_ratio.drop()
             if self.calib is None or self.rec_phase:
                 continue  # reverse recovery: navigation distance grows
+            # D173 (2026-12-23): the cyan route line behind the text left the guard without readings for 4 s on a ramp; the
+            # darkest-channel reading goes to the guard only (it drops readings that do not continue the line), not to the
+            # speed scale, the true-speed ratio or "destination set". Replay of 56 recordings: route speed +5.8 % of the time,
+            # 7 of 8 extra take-overs on readings that continue the line, 1 from a misread (35 km/h taken for 42)
+            lab_g = lab if lab is not None or self.route_guard is None else read_route_distance(bgr, darkest=True)
+            if lab_g is None:
+                continue
+            if self.route_guard is not None:
+                with self.lock:
+                    n0 = self.route_guard.activations
+                    self.route_guard.add_gt(t, lab_g[0])
+                    n1, vr = self.route_guard.activations, self.route_guard.v_route
+                    q = self.true_ratio.add_gt(t, lab[0]) if lab is not None else None
+                if q is not None:
+                    save_ratio(q, self.profile.name)
+                    print(f"[opbridge] true speed is {q:.2f} x the estimate with this vehicle -> set speed "
+                          f"{self.true_ratio.set_speed(self.args.cruise_kph)} km/h", flush=True)
+                if n1 > n0:
+                    print(f"[opbridge] speed estimate far too low: the GPS route says {3.6 * (vr or 0.0):.0f} km/h "
+                          f"-> throttle off, speed corrected", flush=True)
             if lab is None:
+                continue  # a darkest-channel reading only: not for learning
+            if self.true_ratio is not None and self.true_ratio.ratio != 1.0:
+                # A tall vehicle: the set speed is corrected instead. The calibrator would creep up window by window (D35:
+                # 0.854 -> 0.905), and that speed also steers: right speed with the too tight curvature = oversteer.
+                self.calib.reset_window(t)
                 continue
             old = self.speed_scale
             new = self.calib.add_gt(t, lab[0])
             if new is not None:
                 self.speed_scale = new
-                save_scale(new, self.profile.name)
+                save_scale(self.calib.keep, self.profile.name)
                 print(f"[opbridge] speed scale {old:.3f} -> {new:.3f} ({self.calib.last_info})", flush=True)
 
     def _junction_hold(self, now: float, v: float, sd) -> None:
@@ -203,18 +274,35 @@ class NavMixin:
                 [list(ln.x) for ln in md.laneLines], [list(ln.y) for ln in md.laneLines], list(md.laneLineProbs),
                 [list(e.x) for e in md.roadEdges], [list(e.y) for e in md.roadEdges], list(md.roadEdgeStds), x0=EGO_X_M,
                 min_prob=self.args.gate_lane_prob)
+            if len(md.laneLineProbs) == 4:
+                # our own lane for the wrong-side check (vision thread): right ego line at the car (m, right positive), the
+                # lower probability of the two ego lines
+                rl = float(np.interp(EGO_X_M, list(md.laneLines[2].x), list(md.laneLines[2].y)))
+                self.ego_lane = (time.monotonic(), rl, float(min(md.laneLineProbs[1], md.laneLineProbs[2])))
         else:
             self.lane_deg, self.lane_src = None, "none"
 
-    def _follow_path(self, now: float):
+    def _follow_path(self, now: float, real: bool = True):
         """Route-follow path: the route line (car-heading frame) shifted into our lane (line_y = route line position
-        measured before route following began). No fresh route → None."""
+        measured before route following began). No fresh route → None. real: in real metres (opbridge/mapscale.py), for
+        steering; otherwise in the minimap's configured metres, which the "route is behind us" checks were tuned with."""
         rx = self.route_xy
         fresh_route = rx is not None and rx[1] is not None and now - rx[0] <= 0.6
         # Wrong-way but the route is behind us (needs a U-turn): on the wrong side of a divided highway, right of the
         # yellow line is the median, not our lane (2026-11-21 run 40: driving right of the yellow line → onto the
         # median's dirt slope, the trailer got stuck) → no right shift, follow the route's U-turn
-        wrong_carriageway = self.ww_latched and fresh_route and route_is_behind(rx[1])
+        wrong = self.ww_latched or self.oncoming.wrong
+        behind = fresh_route and route_is_behind(rx[1])
+        # A yellow line on our right alone does not tell the wrong carriageway from the left shoulder of a one-way road (US
+        # motorways and ramps have a yellow left edge line). "Route behind us" is judged once, from the first route reading
+        # after the yellow-line latch, while the car still points along the road: our own way back to the right turns the
+        # car, and the route then reads as behind (2026-12-22 D127: on the left shoulder of a ramp, route ahead at the latch
+        # ("GPS line +0.0 m, arrow +1 deg"); 6 s later it read 90-120 deg behind, the turn-around at full lock and 3 km/h
+        # spun the car into another car and the guard rail. Same in D45 and D46: 4 of the 7 turn-arounds in live drives were
+        # on one-way roads with all traffic going our way). Vehicles coming towards us (oncoming.wrong) need no such check.
+        if self.ww_latched and getattr(self, "ww_behind", None) is None and fresh_route:
+            self.ww_behind = bool(behind)
+        wrong_carriageway = wrong and behind and (self.oncoming.wrong or bool(getattr(self, "ww_behind", None)))
         if wrong_carriageway and not self.ww_uturn_said:
             self.ww_uturn_said = True
             print("[opbridge] wrong side and the GPS route is behind us (wrong carriageway) -> turning around "
@@ -226,27 +314,30 @@ class NavMixin:
         if not fresh_route:
             return None
         off = -self.line_y
-        if self.ww_latched and not wrong_carriageway:
+        if wrong and not wrong_carriageway:
             off -= 2.0  # wrong-way and no yellow line in this frame: shift the route line (about mid-road) 2 m right
         if self.turn is not None and self.turn.phase == "manual" and self.turn.side == "right":
-            # GTA6 draws the route line from the player's position with sharp corners (radius about 2 m); pure pursuit
-            # cuts the inside of a corner by 1 m or more = right turns clip the curb
+            # Pure pursuit cuts the inside of a corner = right turns clip the curb
             off += 0.6
-        return offset_path(rx[1], off)
+        k = self.map_scale.k
+        return real_path(rx[1], off, k) if real else offset_path(rx[1], off / k)
+
+    def _follow_fill(self, now: float) -> float:
+        """Real metres from the car to the first point the minimap draws of the route (RouteFollower.step fill_m); 0 when the
+        route is stale or not the drawn route."""
+        rx = self.route_xy
+        if rx is None or rx[1] is None or now - rx[0] > 0.6:
+            return 0.0
+        return self.route_fill * self.map_scale.k
 
     def _start_follow(self, now: float) -> None:
-        """Start route following: freeze the route line's lateral position relative to the lane (median measured while
-        openpilot keeps the lane; none measured → drive along the line)."""
-        # GTA6 draws the route line from the player's position, so the usual measured offset is ~0; use it only with enough
-        # consistent samples (measured: 3 samples gave +4 m; the return leg of a U-turn route was taken as the line
-        # beside the car → route following shifted 4 m right onto the sidewalk)
-        ys = [y for t, y in self.line_samples if now - t < 8.0]
-        ok = len(ys) >= 12 and float(np.median(np.abs(np.asarray(ys) - np.median(ys)))) < 0.6
-        self.line_y = float(np.clip(np.median(ys), -3.0, 3.0)) if ok else 0.0
+        """Start route following: keep the route line's lateral position relative to the lane (kept_offset; none measured →
+        drive along the line)."""
+        self.line_y = kept_offset(self.line_samples, now, self.map_scale.k, self.turn is not None and self.turn.phase == "manual")
         self.follower.reset()
         self.follower.u = self.out[0]  # continue from the current steering, no jump
         self.follow_lost_t = None
-        print(f"[opbridge] route following: GPS line is {self.line_y:+.1f} m from our lane ({len(ys)} samples), "
+        print(f"[opbridge] route following: GPS line is {self.line_y:+.1f} m from our lane ({len(self.line_samples)} samples), "
               f"arrow {self.arrow_deg:+.0f} deg", flush=True)
 
     def _outer_gap(self, side: str | None) -> float | None:
@@ -267,6 +358,7 @@ class NavMixin:
         """Route behind us but in traffic: no U-turn (a K-turn, or a U-turn after R3 finds the route, crashes in
         traffic: runs 93 and 95); drive straight ahead for supervisor.go_forward_s instead."""
         self.fwd_until = now + self.sup.go_forward_s
+        self.fwd_end = ForwardEnd()
         print(f"[opbridge] {why} but we are in traffic -> no turnaround; going straight ahead for "
               f"{self.sup.go_forward_s:g} s "
               "(openpilot takes over at a lane, GTA reroutes)", flush=True)
@@ -276,7 +368,7 @@ class NavMixin:
         visible within 5 s. Parking lots full of parked cars and no lane lines → no (a car facing the wrong way at start
         must be able to K-turn out). Minimap shows off-road (woods, fields,
         medians) → no: an openpilot "engage" there mistook road edges in bushes."""
-        if self.offroad.active(now):
+        if self.offroad.active(now) or self.oncoming.wrong:  # against the traffic: going on is worse than turning around
             return False
         return now - self.engaged_t < self.sup.traffic_after_engaged_s or (now - self.traffic_t < 3.0 and now - self.lane_seen_t < 5.0)
 

@@ -52,6 +52,14 @@ def ensure_binary() -> Path:
     return BIN
 
 
+def _warm_up_picture() -> np.ndarray:
+    import cv2
+
+    img = np.zeros((120, 480, 3), np.uint8)
+    cv2.putText(img, "MAP 123", (30, 85), cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255, 255, 255), 6, cv2.LINE_AA)
+    return img
+
+
 class Ocr:
     def __init__(self, timeout_s: float = 3.0, cold_timeout_s: float = 40.0) -> None:
         """timeout_s: limit per call after warm-up; cold_timeout_s: the first call right after start (Vision model loading).
@@ -66,7 +74,7 @@ class Ocr:
         self.proc: subprocess.Popen | None = None
         self.cold = True
         self._start()
-        self.read(np.zeros((64, 64, 3), np.uint8))  # warm-up (load the Vision model)
+        self.read(_warm_up_picture())  # load the Vision model
 
     def _start(self) -> None:
         self.proc = subprocess.Popen([str(ensure_binary()), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -114,7 +122,9 @@ class Ocr:
                 raise TimeoutError
             line = self.proc.stdout.readline()
             arr = json.loads(line)
-            self.cold = False
+            # Only text proves that the recognizer is loaded. 2026-12-20: warmed up with a black picture, the first real one took
+            # more than 3 s -> killed -> cold again, and a crop without text ended "cold" each time: nothing was read for good
+            self.cold = self.cold and not arr
         except (OSError, ValueError, TimeoutError):
             if self.proc is not None:
                 self.proc.kill()

@@ -8,11 +8,14 @@ from __future__ import annotations
 import queue
 import time
 import cv2
-from opbridge.aeb import Cam as AebCam, obstacles as aeb_obstacles
+from opbridge.aeb import AebConfig, Cam as AebCam, obstacles as aeb_obstacles, own_box, whole_ego
+from opbridge.redlight import EVERY_S, MIN_CONF, red_light, still_red
+from opbridge.supervisor import VEH_PASSING, PassingTraffic
 from opbridge.egocar import door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
 from opbridge.egocar import fmt as fmt_rect
-from opbridge.wrongway import yellow_lines
+from opbridge.wrongway import yellow_left_relaxed, yellow_lines, yellow_lines_dim
 from opbridge.common import box_iou
+from opbridge.crossing import camera_yaw_rate
 
 
 class VisionMixin:
@@ -21,7 +24,7 @@ class VisionMixin:
         - AEB: cars/people on the path ahead → distance → Aeb.observe;
         - ego occlusion: while driving forward, sample our own car box every 5th run → stable and different from the current
           one → virtual camera background rebuild table."""
-        det = None
+        det, light_t = None, -1e9
         ego_cfg = self.ego_finder.cfg if self.ego_finder is not None else self.settings["ego_finder"]
         while not self.exit.is_set():
             try:
@@ -44,7 +47,47 @@ class VisionMixin:
                 self.vis_failed = True
                 self.vis_q = None
                 return
+            if self.map_start.waiting:
+                continue  # a picture of the map
+            pitch = self.packer.src_pitch_deg if self.profile.vcam is not None else self.chase.pitch_deg
+            cam = AebCam(focal=self.chase.focal * w / self.chase.width, width=w, height=h,
+                         height_m=self.chase.height_m, pitch_deg=pitch)
             ego_now = pick_ego(dets, w, h, ego_cfg)
+            self.pass_ego = ego_now or getattr(self, "pass_ego", None)  # as measured in start_overtakers.py: the last one seen
+            if ego_now is not None:
+                ego_now = whole_ego(dets, ego_now, cam, AebConfig() if self.aeb is None else self.aeb.cfg)
+            # Start hold (RedHold before the car has driven): vehicles that drive past us and on ahead
+            if self.red_hold.holding and not self.red_hold.driven:
+                boxes = []
+                for d in dets:
+                    if d.name not in VEH_PASSING or d.conf < 0.35:
+                        continue
+                    z = tuple(float(c) / s for c, s in zip(d.xyxy, (w, h, w, h)))
+                    if self.pass_ego is not None and PassingTraffic._iou(z, self.pass_ego) > 0.35:
+                        continue
+                    boxes.append(z)
+                self.passing.update(t, boxes)
+            elif self.passing.tracks or self.passing.passes:
+                self.passing.reset()
+            if self.want_light and time.monotonic() - light_t > EVERY_S:  # only while standing: AEB can wait 20 ms there
+                light_t = time.monotonic()
+                try:
+                    green_s = self.green_light.update(light_t, bgr)
+                    if green_s:
+                        if light_t > self.green_until:
+                            print("[opbridge] the traffic light is green" + (" now" if green_s > 2.0 else ""), flush=True)
+                        self.green_until = max(self.green_until, light_t + green_s)
+                        self.red_light_t, self.red_lamp = -1e9, None
+                    if light_t > self.green_until:
+                        conf, lamp = red_light(bgr, det.detect_lights)
+                        known = self.red_lamp  # cleared by the main loop as soon as the car moves
+                        self.red_conf, self.red_by_colour = conf, False
+                        if conf >= MIN_CONF:
+                            self.red_light_t, self.red_lamp = light_t, lamp
+                        elif known is not None and still_red(bgr, known):
+                            self.red_light_t, self.red_by_colour = light_t, True
+                except Exception:  # noqa: BLE001  a broken light check must not take AEB down
+                    pass
             # Traffic cones / construction barriers (YOLO has no such class): color-detected boxes go only to AEB and
             # the HUD, not to the ego-car or on-foot logic
             cones = []
@@ -60,7 +103,9 @@ class VisionMixin:
                     cones = cone_boxes(bgr, ego_c or (0.38, 0.48, 0.62, 0.90), dets)
                 except Exception:  # noqa: BLE001  a broken color detector must not take AEB down
                     cones = []
-            if self.args.exit_on_wanted_s > 0 and time.monotonic() - self.wanted_check_t > 1.0:
+            # Always, not only with --exit-on-wanted-s: the anti-carjack rule needs it too (2026-12-20, D82: an officer with his
+            # gun drawn stood at the door, a star was on, and the car drove off from him)
+            if time.monotonic() - self.wanted_check_t > 1.0:
                 self.wanted_check_t = time.monotonic()
                 try:
                     from tools.wanted import is_wanted  # noqa: PLC0415
@@ -82,7 +127,14 @@ class VisionMixin:
             # "one person in the middle" (2026-11-22, Beach Island intersection: taken as on foot while riding, run
             # ended after 45 s). Seen riding a two-wheeler in the last 20 s → on-foot needs 6 s straight
             foot_need = 15.0 if self.args.bike else 6.0 if tv - self.bike_t < 20.0 else 1.0
-            if on_foot(dets, w, h):
+            looking_back = tv <= self.ego_hold_until or self._cam_misaligned(tv, 120.0)
+            # Already on foot: not used, or standing next to a parked car would count as being back in ours
+            own_place = None if self.on_foot else getattr(self.packer, "ego_rect", None)
+            if not self.on_foot and own_place is None:
+                # not measured while driving yet: where our car stood at the start (D205, egocar.StartPlace)
+                self.start_place.add(tv, ego_now, on_foot(dets, w, h, looking_back, None))
+                own_place = self.start_place.place
+            if on_foot(dets, w, h, looking_back, own_place):
                 self.foot_since = self.foot_since or tv
                 self.veh_since = None
                 # --bike: from behind, a rider already looks like "one person in the middle" (stopped or riding slowly)
@@ -92,6 +144,7 @@ class VisionMixin:
                 bike_hold = self.args.bike and getattr(self, "_fall_fs", None) != self.foot_since
                 if not self.on_foot and tv - self.foot_since > foot_need and not bike_hold:
                     self.on_foot = True
+                    self.start_place.reset()  # back in a car may be another car, another place
                     print("[opbridge] player is on foot (not in a vehicle): no output until back in a car", flush=True)
             else:
                 self.foot_since = None
@@ -109,6 +162,10 @@ class VisionMixin:
                         self.ap_reset_why = "back in a vehicle"
                         self.steer_id_reset = True  # steering characteristics may differ too
                         self.gain_adapt_reset = True
+                        if self.true_ratio is not None:
+                            self.true_ratio.reset()
+                        if self.ego_finder is not None:
+                            self.ego_finder.reset()
                         print("[opbridge] player is back in a vehicle", flush=True)
                 else:
                     self.veh_since = None
@@ -121,10 +178,32 @@ class VisionMixin:
                     continue
                 boxes.append((d.name, round(float(d.conf), 2), [round(q, 3) for q in b]))
             self.vis_dets = (time.monotonic(), boxes[:20], None)
+            onc, v_own = self.oncoming, self.oncoming_v
+            passing = v_own is not None
+            if v_own is None:
+                v_own = getattr(self, "sameway_v", None)  # wrong-side latch: only watch for traffic going our way (D365, run.py)
+            if v_own is None or self.recovery.active or self._cam_misaligned(time.monotonic(), 25.0):
+                onc.tracks.clear()  # not driving, or the camera looks elsewhere
+            else:
+                onc.update(time.monotonic(), boxes, v_own, focal_w=cam.focal / w, aspect=w / h, height_m=cam.height_m,
+                           pitch_deg=cam.pitch_deg, cam_x=self.chase.x_m, passing=passing, curv=self.path_curv)
             ego_bb = ego_now
             if ego_bb is None and getattr(self.packer, "ego_rect", None) is not None:
                 x0e, y0e, x1e, y1e = self.packer.ego_rect
                 ego_bb = (x0e + ego_cfg.margin_x, y0e + ego_cfg.margin_top, x1e - ego_cfg.margin_x, y1e - ego_cfg.margin_bottom)
+            v_cross = self.cross_v
+            if v_cross is None or self.recovery.active or ego_bb is None or self._cam_misaligned(time.monotonic(), 60.0):
+                self.cross.reset()
+                self.side_hold.reset()
+            else:
+                self.cross.update(time.monotonic(), [(n_, c_, b_) for n_, c_, b_ in boxes], ego_bb, v_cross,
+                                  camera_yaw_rate(self.arrow_deg), focal_w=cam.focal / w, aspect=w / h,
+                                  height_m=cam.height_m, pitch_deg=cam.pitch_deg,
+                                  ego_len_m=AebConfig.ego_len_m if self.aeb is None else self.aeb.cfg.ego_len_m,
+                                  heading_deg=self.arrow_deg or 0.0, curv=self.path_curv)
+                turn = self.turn
+                self.side_hold.update(time.monotonic(), boxes, turn.side if turn is not None and turn.phase == "manual" else None, v_cross,
+                                      route=True)
             self.bb_dets = (time.monotonic(), [(d.name, float(d.conf), tuple(float(q) for q in d.xyxy)) for d in dets],
                             ego_bb or (0.40, 0.52, 0.60, 0.84))
             # A police car with its lights on is visible: anti-carjack must not drive off (driving off while an officer
@@ -158,25 +237,12 @@ class VisionMixin:
                         print(f"[opbridge] ego-car mask -> {fmt_rect(rect)} (seen {self.ego_finder.n_seen}, "
                               f"missed {self.ego_finder.n_miss})", flush=True)
             if self.aeb is not None:
-                ego = ego_now
                 mr = None
                 if getattr(self.packer, "ego_rect", None) is not None:
                     # the occlusion box has extra margin → subtract it to get the YOLO box
                     x0, y0, x1, y1 = self.packer.ego_rect
                     mr = (x0 + ego_cfg.margin_x, y0 + ego_cfg.margin_top, x1 - ego_cfg.margin_x, y1 - ego_cfg.margin_bottom)
-                if ego is None:
-                    ego = mr
-                elif mr is not None and box_iou(list(ego), list(mr)) > 0.2:
-                    # This frame's ego box ∪ the long-term measured ego box: YOLO splits a semi truck's cab into two
-                    # boxes (lower "car", upper sleeper "truck"); picking only one leaves the other half seen as "a lead
-                    # car hidden by our roof" at 0 m → AEB keeps braking (2026-11-21 run 55: the semi stood before an
-                    # intersection for 3 minutes). A real lead car shows above the
-                    # roof line, mostly outside the union box, so it is unaffected
-                    ego = (min(ego[0], mr[0]), min(ego[1], mr[1]), max(ego[2], mr[2]), max(ego[3], mr[3]))
-                ego = ego or (0.40, 0.52, 0.60, 0.84)  # not measured yet: typical sedan box
-                pitch = self.packer.src_pitch_deg if self.profile.vcam is not None else self.chase.pitch_deg
-                cam = AebCam(focal=self.chase.focal * w / self.chase.width, width=w, height=h,
-                             height_m=self.chase.height_m, pitch_deg=pitch)
+                ego = own_box(ego_now, mr, cam, self.aeb.cfg)
                 # The corridor follows the car's heading (minimap arrow angle) and bends with the current path curvature
                 # (openpilot's or route following's)
                 self.aeb.observe(time.monotonic(), aeb_obstacles(list(dets) + cones, ego, cam, self.aeb.cfg, heading_deg=self.arrow_deg,
@@ -190,15 +256,24 @@ class VisionMixin:
                         pitch = self.packer.src_pitch_deg
                         others = [(float(d.xyxy[0]) / w, float(d.xyxy[1]) / h, float(d.xyxy[2]) / w, float(d.xyxy[3]) / h)
                                   for d in dets if d.name in ("car", "truck", "bus", "person", "motorcycle", "bicycle")]
-                        lines = yellow_lines(bgr, self.chase.hfov_deg, self.chase.height_m, self.chase.x_m, pitch,
-                                             ego_bb, self.arrow_deg, self.wrongway.cfg, exclude=others)
+                        view = (bgr, self.chase.hfov_deg, self.chase.height_m, self.chase.x_m, pitch, ego_bb, self.arrow_deg)
+                        self.ww_dim = yellow_lines_dim(*view, cfg=self.wrongway.cfg, exclude=others)
+                        lines = self.ww_dim if self.ww_both else yellow_lines(*view, self.wrongway.cfg, exclude=others)
+                        c = self.wrongway.cfg
+                        # yellow only on the right: is there yellow paint on the left after all (looser test)? Then we are
+                        # right of the centre line and a white line was read as yellow (D231, WrongWayConfig.left_relaxed)
+                        self.ww_left = (yellow_left_relaxed(*view, cfg=c, exclude=others)
+                                        if c.left_relaxed and not self.ww_both and lines and all(q.y_m < -c.side_m for q in lines)
+                                        else [])  # not while YellowAndLine holds it (not replayed)
                     except Exception as e:  # noqa: BLE001  a broken detector must not take AEB down
                         print(f"[opbridge] wrong-way check failed ({e}): off", flush=True)
                         self.wrongway = None
                         continue
                     tw = time.monotonic()
                     was = self.wrongway.active
-                    self.wrongway.update(tw, lines)
+                    el = self.ego_lane  # openpilot's own lane, if fresh: a yellow line well beyond it is not the center line
+                    lane = (el[1], el[2]) if el is not None and tw - el[0] < 0.3 else None
+                    self.wrongway.update(tw, lines + self.ww_left, self.own_v, lane=lane)
                     self.ww_lines, self.ww_t = lines, tw
                     if self.wrongway.active != was:
                         print("[opbridge] wrong side of the road: yellow line on our right" if self.wrongway.active

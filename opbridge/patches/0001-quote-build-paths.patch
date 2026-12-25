@@ -1,5 +1,5 @@
 diff --git a/openpilot/selfdrive/modeld/SConscript b/openpilot/selfdrive/modeld/SConscript
-index e5cd6617c..597944285 100644
+index e5cd661..5979442 100644
 --- a/openpilot/selfdrive/modeld/SConscript
 +++ b/openpilot/selfdrive/modeld/SConscript
 @@ -59,7 +59,7 @@ for cam_w, cam_h in camera_configs:

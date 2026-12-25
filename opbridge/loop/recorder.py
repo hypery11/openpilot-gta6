@@ -10,9 +10,17 @@ import time
 import cv2
 import numpy as np
 from opbridge.common import EGO_X_M, KPH
+from opbridge.supervisor import route_shift
 
 
 class RecorderMixin:
+    def _route_side_log(self) -> list | None:
+        """[shift of the GPS line (m, left positive), strip that is not road in between (m), on the wrong side]: RouteSide."""
+        if self.route_xy is None or time.monotonic() - self.route_xy[0] > 1.0:
+            return None
+        y = route_shift(self.route_xy[1])
+        return None if y is None else [round(y, 1), None if self.route_strip is None else round(self.route_strip, 1), int(self.route_side.wrong)]
+
     def record_loop(self) -> None:
         """Frames sent to openpilot → frames.mp4 (hardware H.264);
         per-frame time and motion → frames.jsonl (for replay A/B)."""
@@ -81,7 +89,7 @@ class RecorderMixin:
         rec = {
             "t": round(t, 3), "tm": round(time.monotonic(), 3), "frame": self.frame_id, "v": round(v, 3), "a": round(a, 3), "yaw": round(yaw, 4),
             "active": sd.active, "engageable": sd.engageable, "state": str(sd.state), "alert": sd.alertText1,
-            "guard": self.guard, "v_cruise": float(cs.vCruise), "v_ego": round(float(cs.vEgo), 3),
+            "guard": self.guard, "video_age": round(self._video_age(time.monotonic()), 2), "v_cruise": float(cs.vCruise), "v_ego": round(float(cs.vEgo), 3),
             "curv": float(cc.actuators.curvature), "accel": float(cc.actuators.accel),
             "a_tgt": float(self.sm["longitudinalPlan"].aTarget),
             "md_curv": float(md.action.desiredCurvature), "md_accel": float(md.action.desiredAcceleration),
@@ -95,6 +103,10 @@ class RecorderMixin:
                                                    round(float(lead_m.v[0]), 2), round(float(lead_m.prob), 3)],
             "lead": [round(float(lo.dRel), 2), round(float(lo.yRel), 2), round(float(lo.vLead), 2), round(float(lo.modelProb), 3)]
             if lo.present else None,
+            # the model's path: sideways position 10 / 20 / 30 m ahead (None beyond its end), to judge the "GPS line bends away" rule
+            "mp": [round(float(np.interp(xq, list(md.position.x), list(md.position.y))), 2)
+                   if len(md.position.x) > 1 and xq <= float(md.position.x[-1]) else None for xq in (10.0, 20.0, 30.0)],
+            "bend": None if self.bend_away.diff_m is None else round(float(self.bend_away.diff_m), 1),
             "events": [str(e.name) for e in self.sm["onroadEvents"]],
             "lat_delay": float(self.sm["lateralDelay"].lateralDelay),
             "vyaw": round(self.vyaw, 2),
@@ -105,16 +117,31 @@ class RecorderMixin:
             "cam_miss": self.stats["cam_miss"],
             "v_replaced": self.speed_xc.replaced, "co_ratio": round(self.speed_xc.ratio(), 3),
             "co_rejected": self.speed_xc.rejected,
+            "v_route": None if self.route_floor is None else round(self.route_floor, 2),
+            "v_ratio": None if self.true_ratio is None else round(self.true_ratio.ratio, 2),
+            "stands": int(self.stands.on),
             "v_flow": None if self.v_flow_raw is None else round(float(self.v_flow_raw), 3),
-            "rec": self.rec_phase, "rec_count": self.recovery.count, "rec_lv": self.recovery.level, "rec_hint": self._stuck_side(time.monotonic()),
+            "v_sure": int(self.flow_doubt.sure(time.monotonic())),
+            "fuel": 2 if self.fuel.empty else int(self.fuel.low), "rec": self.rec_phase, "rec_count": self.recovery.count, "rec_lv": self.recovery.level, "rec_hint": self._stuck_side(time.monotonic()),
             "block": self.engage_block, "lane_deg": None if self.lane_deg is None else round(self.lane_deg, 1),
             "lane_src": self.lane_src, "route_deg": None if self.route_deg is None else round(self.route_deg, 1),
             "offroad": (None if self.offroad.last is None else
                         [round(self.offroad.last[0], 2), round(self.offroad.last[1], 2), self.offroad.active(time.monotonic())]),
             "path_off": (None if self.path_off[1] is None or time.monotonic() - self.path_off[0] > 0.5
                          else round(self.path_off[1], 1)),
+            "route_side": self._route_side_log(),
+            "oncoming": [int(self.oncoming.wrong), *(self.oncoming.count(time.monotonic(), s) for s in ("right", "left"))],
+            # seconds since a vehicle went our way on our left / in our lane (None: not within a minute; oncoming.py same_min_u)
+            "same_age": (None if time.monotonic() - getattr(self.oncoming, "last_same", -1e9) > 60.0
+                         else round(time.monotonic() - self.oncoming.last_same, 1)),
+            "cross": int(self.cross.hold),
+            "side_hold": int(self.side_hold.hold),
+            "side_guard": int(self.side_hold.guard),
+            "red": int(time.monotonic() - self.red_light_t < 1.5), "red_conf": round(self.red_conf, 2), "red_colour": int(self.red_by_colour), "green": int(time.monotonic() < self.green_until), "red_hold": int(self.red_hold.holding), "passes": self.passing.count(), "red_wait": int(self.stopped_blind.waiting), "crawl_stop": int(self.crawl_stop.holding), "in_junction": int(self.in_junction),
             "yaw_src": self.yaw_src,
             "src_pitch": round(self.packer.src_pitch_deg, 2) if self.profile.vcam is not None else None,
+            # virtual camera metres left of the car's centre line: the car sits this much right of openpilot's lane lines
+            "vcam_y": round(self.packer.vc.y_m, 3) if self.profile.vcam is not None else None,
             "ego_rect": ([round(x, 3) for x in self.packer.ego_rect] if self.profile.vcam is not None
                          and self.packer.ego_rect is not None else None),
             "v_tgt": round(self.v_tgt, 2), "v_corr": round(self.speed_pred.corr, 2) if self.speed_pred is not None else None, "thr_i": round(self.speed_tracker.i, 3), "spd_scale": round(self.speed_scale, 3),
@@ -122,10 +149,13 @@ class RecorderMixin:
                                                    round(self.turn.turned_deg, 1)],
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
-            "line_y": round(self.line_y, 2), "veto": round(self.veto_x, 1),
+            "odo_age": round(time.monotonic() - self.odo_done_t, 2),  # seconds since the minimap reader's last reading
+            "line_y": round(self.line_y, 2), "map_k": round(self.map_scale.k, 2), "veto": round(self.veto_x, 1),
             "fol": self.follower.info if self.turn is not None and self.turn.manual else None,
             # Route line: updated how many seconds ago, present or not,
             # point count (tells "no route" apart: unreadable vs stale)
+            "tbias": None if self.turn_bias is None else round(1000 * self.turn_bias.value, 3),
+            "tgain": None if self.turn_bias is None else round(self.turn_bias.gain, 3),  # TurnBias curve share
             "lga": None if self.gain_adapt is None else [round(x, 3) for x in self.gain_adapt.scales],
             "sid": None if self.steer_id.lag is None else [round(self.steer_id.lag, 2), round(self.steer_id.gain, 2),
                                                            round(self.steer_id.corr, 2), self.steer_id.n],
@@ -134,7 +164,8 @@ class RecorderMixin:
             # Wrong-way detection: this frame (left/right/both/on/none), pending,
             # takeover active, yellow line lateral position (m, left positive)
             "ww": None if self.wrongway is None else [self.wrongway.last, int(self.wrongway.active), int(self.ww_latched),
-                                                      [round(q.y_m, 1) for q in self.ww_lines]],
+                                                      [round(q.y_m, 1) for q in self.ww_lines], [round(q.y_m, 1) for q in self.ww_dim],
+                                                      [round(q.y_m, 1) for q in self.ww_left]],
             "blinker": [bool(cs.leftBlinker), bool(cs.rightBlinker)],
             "desire": [round(float(q), 2) for q in self.sm["modelV2"].meta.desireState],
             "aeb": None if self.aeb is None or self.aeb.obs is None else
@@ -177,7 +208,7 @@ class RecorderMixin:
             "hold": (self.engage_block if not sd.active
                      else "Driver gas override: openpilot still steering" if self.gas_override
                      else f"No lane markings: max {self.args.unmarked_kph:.0f} km/h"
-                     if (self.unmarked or time.monotonic() - self.lane_seen_t > 3.0) else ""),
+                     if (self.unmarked or time.monotonic() - max(self.lane_seen_t, self.lane_one_t) > 3.0) else ""),
             "alert": sd.alertText1,
             "notice": self.settings.notice_text(time.monotonic()),
             "pitch": round(self.packer.src_pitch_deg if vc is not None else self.chase.pitch_deg, 2),
@@ -208,6 +239,11 @@ class RecorderMixin:
 
     def _print(self, t: float, sd, v: float, yaw: float, engaged_once: bool) -> None:
         cc = self.car.sm["carControl"]
+        step, since = self.odo_step
+        if self.odo_q is not None and step != "idle" and time.monotonic() - since > 1.5 and since != self.odo_stall_said:
+            self.odo_stall_said = since  # once per stuck step
+            print(f"[opbridge] minimap reader: step '{step}' has taken {time.monotonic() - since:.1f} s so far "
+                  f"(last reading {time.monotonic() - self.odo_done_t:.1f} s ago)", flush=True)
         lo = self.sm["radarState"].leadOne
         ev = ",".join(str(e.name) for e in self.sm["onroadEvents"])[:90]
         lead = f"lead {lo.dRel:4.1f}m" if lo.present else "no lead"

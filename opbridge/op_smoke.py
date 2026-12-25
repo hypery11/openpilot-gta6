@@ -24,6 +24,14 @@ def main() -> int:
     planner = LongitudinalPlanner(cp)
     sm = {s: getattr(messaging.new_message(s), s)
           for s in ("carState", "controlsState", "radarState", "modelV2", "selfdriveState", "vehicleParameters")}
+    # modeld always publishes 3 leads; openpilot 1.0's lead MPC reads leadsV3[0] and [1] on every update
+    for lead in sm["modelV2"].init("leadsV3", 3):
+        lead.a = [0.0] * 6
+    for _ in range(3):
+        planner.update(sm)
+    # with a vision lead (1.0 blends the model's predicted lead acceleration into the radar track)
+    lead = sm["radarState"].leadOne
+    lead.present, lead.modelProb, lead.dRel, lead.vLead = True, 0.9, 30.0, 10.0
     for _ in range(3):
         planner.update(sm)
     # radard lead veto (patch 0007)

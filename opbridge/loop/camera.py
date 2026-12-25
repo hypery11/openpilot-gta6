@@ -10,9 +10,9 @@ import time
 import cv2
 import numpy as np
 from opbridge.hud import view_thumbnail
-from opbridge.navinstr import arrow_heading_luma
+from opbridge.navinstr import arrow_heading_luma, camera_turn
 from opbridge.frames import SendPacer
-from opbridge.state import (accel_bounds)
+from opbridge.state import accel_bounds, pedal_decel
 from opbridge.sources import letterbox
 
 
@@ -36,7 +36,7 @@ class CameraMixin:
             if self.profile.vcam is not None:
                 # Virtual camera gap fill: ego motion from the previous frame to this
                 # one (latest speed and yaw rate from the main loop, left positive)
-                if self.rec_phase:
+                if self.rec_phase or self.map_start.waiting:
                     # in recovery (R3 held so the camera faces back, reversing): no history, clean pre-fill when it ends
                     self.packer.reset_fill()
                 motion = None
@@ -66,6 +66,9 @@ class CameraMixin:
             self.stats["frames"] += 1
 
             y = nv12[:1080]
+            if self.map_start.waiting:
+                self._map_frame(nv12, t_src)
+                continue
             lb_n = lb_n + 1 if letterbox(y) else 0
             self.stats["letterbox"] = lb_n
             if meta is not None and "v" in meta:
@@ -75,21 +78,42 @@ class CameraMixin:
                     self.cam = self.cam.replace(pitch_deg=self.flow_pitch_pending)
                     self.flow.set_camera(self.cam)
                     self.flow_pitch_pending = None
-                t0 = time.perf_counter()
-                res = self.flow.process(y, t_ns=int(t_src * 1e9))
-                self.stats["flow_ms"] = (time.perf_counter() - t0) * 1000.0
-                v = res.v_mps * self.speed_scale if res.valid and res.v_mps is not None else None
-                r = res.yaw_rate_rps if res.valid else None
-                if v is None and getattr(res, "duplicate", False):
-                    v, r = 0.0, 0.0  # frame completely unchanged (no estimate yet) = car is stopped
+                if self._video_age(time.monotonic()) > self.sup.frozen_ease_s:
+                    v = r = None  # stream stalled: the same old picture says nothing about the speed
+                else:
+                    t0 = time.perf_counter()
+                    res = self.flow.process(y, t_ns=int(t_src * 1e9))
+                    self.stats["flow_ms"] = (time.perf_counter() - t0) * 1000.0
+                    v = res.v_mps * self.speed_scale if res.valid and res.v_mps is not None else None
+                    r = res.yaw_rate_rps if res.valid else None
+                    if v is None and getattr(res, "duplicate", False):
+                        v, r = 0.0, 0.0  # frame completely unchanged (no estimate yet) = car is stopped
             # "Are we moving" for stuck recovery: absolute optical-flow speed (when reversing with R3 held the camera
             # faces back, so the sign is unreliable; the speed filter clamps negatives to 0)
             if v is not None:
                 self.v_abs += 0.3 * (abs(v) - self.v_abs)
+                self.v_abs_t = time.monotonic()
             # Optical-flow outlier → replace with the model's camera odometry (with learned scale)
             self.v_flow_raw = v
-            if meta is None and time.monotonic() - self.co_v_t < 0.3:
-                v = self.speed_xc.check(v, self.co_v, self.co_vstd)
+            if self.calib is not None:
+                self.calib.see_flow(v is not None)
+            self.flow_doubt.see(time.monotonic(), v, self.motion.m.v)
+            if meta is None:
+                self.speed_xc.turning = (self.turn is not None and self.turn.manual and not self.rec_phase
+                                         and time.monotonic() - self.co_v_t < 0.3)
+                # near 0 under openpilot's throttle: taken as missing (D107); negative under throttle: missing, or the
+                # odometry while the estimate is still low (D349, see SpeedCrossCheck.doubt)
+                co_fresh = time.monotonic() - self.co_v_t < 0.3
+                v = self.speed_xc.doubt(v, self.motion.speed.v, self.out[1], self.out[2],
+                                        self.op_was_active and self.driving and not self.rec_phase,
+                                        v_co=self.co_v if co_fresh else None, v_co_std=self.co_vstd if co_fresh else None)
+                carried = self.speed_xc.carry_on(v, self.motion.speed.v, self.out[1], self.out[2], t_src - self.motion.m.t)
+                if carried is not None and self.driving and not self.rec_phase:
+                    v = carried  # almost no flow: the few values left are wrong
+                elif time.monotonic() - self.co_v_t < 0.3:
+                    v = self.speed_xc.check(v, self.co_v, self.co_vstd)
+            if self.stands.on:
+                v = 0.0  # braked to a standstill: a moving picture is somebody else's car
             if self.rec_phase:
                 self.ego_hold_until = time.monotonic() + 2.0  # R3 reverse view faces back: what we see is the car's front
             ego_ok = (self.ego_finder is not None and v is not None and v >= self.ego_finder.cfg.v_min
@@ -129,18 +153,46 @@ class CameraMixin:
                 # Driving ourselves (openpilot engaged, not in recovery) → use the sent
                 # pedals to bound changes in the speed estimate (see state.accel_bounds)
                 ab = accel_bounds(self.out[1], self.out[2]) if (self.driving and not self.rec_phase) else None
+                t_prev = self.motion.m.t
                 self.motion.update(t_src, v, r, ab)
                 if v is not None:
                     self.motion_wall_t = time.monotonic()
+                    v_est = self.motion.m.v
+                    if self.route_guard is not None:
+                        q = self.true_ratio.ratio  # the guard works in true speed, the car's estimate does not
+                        fl = None if self.rec_phase else self.route_guard.floor(time.monotonic())
+                        self.route_floor = None if fl is None else fl / q
+                        v_est = self.motion.apply_floor(self.route_floor, t_src - t_prev if t_prev else 0.0)
+                        # compared without its own correction
+                        self.route_guard.add_est(time.monotonic(), v_est * q, pedal_decel(self.out[1], self.out[2]))
+                        if not self.rec_phase:
+                            now = time.monotonic()
+                            self.true_ratio.add_est(now, self.v_flow_raw, self.flow_doubt.sure(now))
                     if self.calib is not None and not self.rec_phase:
-                        self.calib.add_est(time.monotonic(), self.motion.m.v)
+                        self.calib.add_est(time.monotonic(), v_est)
+
+    def _map_frame(self, nv12: np.ndarray, t_src: float) -> None:
+        """--start-from-map: only openpilot gets the pictures of the map. For everything else the car stands still; no speed, route,
+        calibration or recording from them. YOLO runs now and then so that it is loaded when the drive begins."""
+        if self.frame_id % 2 == 0:
+            try:
+                self.map_view = arrow_heading_luma(nv12[: nv12.shape[0] * 2 // 3]) is not None
+            except Exception:  # noqa: BLE001
+                self.map_view = None
+        with self.lock:
+            self.motion.update(t_src, 0.0, 0.0, None)
+            self.motion_wall_t = time.monotonic()
+        if self.vis_q is not None and self.frame_id % 20 == 0:
+            try:
+                self.vis_q.put_nowait((t_src, nv12, False))
+            except queue.Full:
+                pass
 
     def _vcam_yaw(self, nv12: np.ndarray) -> float:
-        """How far to turn the virtual camera (degrees, right positive) = heading of the car relative to the chase
-        camera (minimap arrow). In curves the camera lags the car (median 4°, p90 8–17°); uncompensated, the lane angle
-        the model measures is ≈ 1.05 × this angle (2026-11-20). Read every other frame (about 2 ms), exponentially
-        smoothed; when unreadable, over 25° (camera turned away, R3 looking back)
-        or in recovery → ease back to 0 (no compensation; camera guard takes over)."""
+        """How far to turn the virtual camera (degrees, right positive): in tight curves the chase camera lags the car,
+        the minimap arrow shows by how much. Small arrow angles are mostly wrong, so only a share of them is used
+        (navinstr.camera_turn). Read every other frame (about 2 ms), exponentially smoothed; when unreadable, over 25°
+        (camera turned away, R3 looking back) or in recovery → ease back to 0 (camera guard takes over)."""
         if self.args.vcam_yaw != "on" or self.rec_phase:
             self.vyaw = 0.0
             return 0.0
@@ -153,7 +205,7 @@ class CameraMixin:
                 self.vyaw *= 0.7
             else:
                 self.vyaw += 0.5 * (a - self.vyaw)
-        return self.vyaw if abs(self.vyaw) >= 0.5 else 0.0
+        return camera_turn(self.vyaw)
 
     def _billboards(self) -> list | None:
         """Upright vehicle planes for the virtual camera (--vcam-bb): vehicle boxes from the latest YOLO run (≤ 0.25 s)
