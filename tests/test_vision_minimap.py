@@ -1,5 +1,6 @@
 """Minimap route: synthetic HUD (pink route, known geometry) -> heading error, turn ahead, behaviour when no route is found, config save/load."""
 
+import os
 import math
 import time
 
@@ -202,7 +203,8 @@ def test_draw_and_timing():
         t0 = time.perf_counter()
         mr.process(img)
         ts.append(time.perf_counter() - t0)
-    assert np.median(ts) < 0.010  # measured about 1.5-2.5 ms (M4 Pro); this only catches obvious regressions
+    # measured about 1.5-2.5 ms (M4 Pro); this only catches obvious regressions. GitHub's shared machines are up to 5 times slower (10.9 ms once)
+    assert np.median(ts) < (0.030 if os.environ.get("CI") else 0.010)
 
 
 def test_plan_fields():
