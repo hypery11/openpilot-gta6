@@ -109,13 +109,16 @@ def test_camera_source_latest_frame_semantics() -> None:
         assert late is not None and late.seq > frames[-1].seq + 5
         st = cam.stats()
         assert st["dropped"] >= 5 and st["returned"] == 6 and st["width"] == 64 and st["reported_fps"] == 30.0
-        # the reported rate is the measured capture rate (not the 30 fps the driver claims): compare with the fake camera's actual grab interval, independent of machine speed
-        actual = 1e9 / float(np.median(np.diff(fake.grab_ns[-20:])))
-        assert 0.5 * actual < cam.fps < 1.5 * actual
     finally:
         cam.stop()
     assert fake.released.is_set()
     assert cam.read(0.01) is None  # no new frames after stop
+    # the reported rate is the measured capture rate, not the 30 fps the driver claims: the same moving average over the fake
+    # camera's own grab times. (Its median interval is another number when a busy machine stalls now and then.)
+    expected = 0.0
+    for dt in np.diff(fake.grab_ns[: cam._seq]):
+        expected = 1e9 / dt if expected == 0 else 0.9 * expected + 0.1 * 1e9 / dt
+    assert 0.5 * expected < cam.fps < 1.5 * expected
 
 
 def test_camera_read_timeout_returns_none() -> None:
