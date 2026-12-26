@@ -32,7 +32,8 @@ uv run python -m opbridge.settings check        # validate the files without sta
 ```
 
 Sections: `aeb`, `recovery`, `speed`, `pedals`, `follow`, `turn`, `keep`, `lead_veto`, `autopitch`, `wrong_way`, `oncoming`, `crossing`,
-`steer_id`, `gain_adapt`, `engage`, `ego_finder`, `route_calib`, `supervisor` (when to hand over, wait, give up and
+`steer_id`, `gain_adapt`, `turn_bias`, `side_hold`, `engage`, `picture`, `ego_finder`, `route_calib`,
+`supervisor` (when to hand over, wait, give up and
 reset the camera), plus `[run]`. Which file each section belongs to: [MODULES.md](MODULES.md).
 
 ## Mistakes are errors

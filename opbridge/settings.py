@@ -61,6 +61,7 @@ from opbridge.aeb import AebConfig  # noqa: E402
 from opbridge.autopitch import AutoPitchConfig  # noqa: E402
 from opbridge.egocar import EgoFinderConfig  # noqa: E402
 from opbridge.engage import EngageConfig  # noqa: E402
+from opbridge.frames import PictureConfig  # noqa: E402
 from opbridge.leadveto import LeadVetoConfig  # noqa: E402
 from opbridge.crossing import CrossConfig, SideConfig  # noqa: E402
 from opbridge.oncoming import OncomingConfig  # noqa: E402
@@ -89,6 +90,7 @@ SECTIONS: dict[str, type] = {
     "gain_adapt": GainAdaptConfig,  # steering gain correction while openpilot is engaged
     "turn_bias": TurnBiasConfig,  # constant steering error to one side while openpilot is engaged
     "engage": EngageConfig,  # double-press Create to take over / hand back
+    "picture": PictureConfig,  # when pictures go to openpilot, and the road moved to that moment
     "ego_finder": EgoFinderConfig,  # YOLO measures our own car's box (virtual camera mask)
     "route_calib": CalibConfig,  # GPS route distance → speed scale calibration
     "supervisor": SupervisorConfig,  # decision timing: switch to route following, wait, give up, camera R3 reset

@@ -10,6 +10,8 @@ Pure numpy, no openpilot dependency; unit tests call it directly.
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 
 OP_W, OP_H = 1928, 1208
@@ -88,6 +90,7 @@ class FramePacker:
 # ------------------------------------------------------------------
 # virtual camera (chase camera → camera at the windshield position)
 import math  # noqa: E402
+import time  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 
 
@@ -386,9 +389,11 @@ class VirtualCamera:
         return K @ R @ np.linalg.inv(K)
 
     def pack(self, nv12: np.ndarray, motion: tuple[float, float] | None = None, yaw_deg: float = 0.0,
-             billboards: list | None = None) -> bytes:
+             billboards: list | None = None, ahead: tuple[float, float] | None = None) -> bytes:
         """motion = (metres forward, radians left): ego motion from the previous frame to this one, for temporal hole
         filling; None = treat as not moving.
+        ahead = the same from this frame to the moment it is shown (PictureLead): the road is moved by it, the far scenery
+        only turned; vehicles stay where they were seen (they drive too).
         yaw_deg = car heading relative to the chase camera (right positive; minimap arrow). In curves the camera lags the
         heading (median 4°, p90 8–17°); uncompensated, the "lane relative to heading" angle the model measured ≈ 1.05 × this
         angle (measured 2026-11-20, correlation 0.8) → it thought the car was misaligned and kept correcting.
@@ -434,23 +439,43 @@ class VirtualCamera:
                 if a > 0 and self.band is not None:
                     self._fade_fill(y, uv, a)
             self.comp_y, self.comp_uv = y, uv
+        turn = abs(yaw_deg) >= 0.2
+        if turn or ahead is not None:
+            y, uv = self._show(y, uv, yaw_deg if turn else 0.0, ahead)
         if billboards:
-            # keep only ground in the hole-filling history (upright planes pushed along as ground would smear)
+            # not written into the hole-filling history (upright planes pushed along as ground would smear)
             y, uv = y.copy(), uv.copy()
-            self._render_billboards(y, uv, nv12, billboards)
-        if abs(yaw_deg) >= 0.2:
-            H = self.yaw_h(yaw_deg)
-            S = np.array([[2.0, 0.0, 0.5], [0.0, 2.0, 0.5], [0.0, 0.0, 1.0]])
-            y = cv2.warpPerspective(y, H, (self.dst_w, self.dst_h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                    borderMode=cv2.BORDER_CONSTANT, borderValue=self.fill_y)
-            uv = cv2.warpPerspective(uv, np.linalg.inv(S) @ H @ S, (self.dst_w // 2, self.dst_h // 2),
-                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT,
-                                     borderValue=(128, 128))
+            self._render_billboards(y, uv, nv12, billboards, np.linalg.inv(self.yaw_h(yaw_deg)) if turn else None)
         if self.auto_exposure:
             y = self._expose(y)
         self.y[: self.dst_h, : self.dst_w] = y
         self.uv[: self.dst_h // 2, : self.dst_w] = uv.reshape(self.dst_h // 2, self.dst_w)
         return self.buf.tobytes()
+
+    def _show(self, y: np.ndarray, uv: np.ndarray, yaw_deg: float, ahead: tuple[float, float] | None) -> tuple[np.ndarray, np.ndarray]:
+        """The picture seen from where the car is when it is shown, with the camera turned to the car's heading: the road
+        (below the horizon) by the ground homography, everything above by the rotation only. One resampling for both."""
+        import cv2
+
+        R = self.yaw_h(yaw_deg)
+        sky = ground = R
+        if ahead is not None:
+            sky = self.yaw_h(-math.degrees(ahead[1])) @ R
+            ground = self.motion_h(*ahead) @ R
+        hz = int(round(0.5 * self.dst_h - self.f * math.tan(math.radians(self.vc.pitch_deg)))) // 2 * 2
+        S = np.array([[2.0, 0.0, 0.5], [0.0, 2.0, 0.5], [0.0, 0.0, 1.0]])
+        S_inv = np.linalg.inv(S)
+
+        def warp(src: np.ndarray, conv, w: int, h: int, split: int, border) -> np.ndarray:
+            out = np.empty_like(src)
+            for H, r0, r1 in ((sky, 0, split), (ground, split, h)):
+                T = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, r0], [0.0, 0.0, 1.0]])
+                out[r0:r1] = cv2.warpPerspective(src, conv(H) @ T, (w, r1 - r0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                                 borderMode=cv2.BORDER_CONSTANT, borderValue=border)
+            return out
+
+        return (warp(y, lambda H: H, self.dst_w, self.dst_h, hz, self.fill_y),
+                warp(uv, lambda H: S_inv @ H @ S, self.dst_w // 2, self.dst_h // 2, hz // 2, (128, 128)))
 
     def _expose(self, y: np.ndarray) -> np.ndarray:
         """Auto exposure (brightness only): mean road brightness below
@@ -596,9 +621,10 @@ class VirtualCamera:
             return None
         return self.f * q[0] / q[2] + 0.5 * self.dst_w, self.f * q[1] / q[2] + 0.5 * self.dst_h
 
-    def _render_billboards(self, y: np.ndarray, uv: np.ndarray, nv12: np.ndarray, boxes) -> None:
+    def _render_billboards(self, y: np.ndarray, uv: np.ndarray, nv12: np.ndarray, boxes, turn: np.ndarray | None = None) -> None:
         """Each box = a plane standing at distance d, perpendicular to forward: four
         corners → virtual camera → plane homography, paste the source box content.
+        turn: unturned virtual camera pixel → output pixel (None = camera not turned).
         Boxes whose bottom is hidden by our own car get a strip from the box bottom down to the ground
         (repeating the bottom row, which looks like the lower body), so no car floats in mid-air."""
         import cv2
@@ -627,6 +653,8 @@ class VirtualCamera:
                 if any(q is None for q in dst):
                     continue
                 dpts = np.array(dst, np.float32)
+                if turn is not None:
+                    dpts = cv2.perspectiveTransform(dpts.reshape(1, -1, 2), turn).reshape(-1, 2)
                 bx0, by0 = max(0, int(math.floor(dpts[:, 0].min()))), max(0, int(math.floor(dpts[:, 1].min())))
                 bx1 = min(self.dst_w, int(math.ceil(dpts[:, 0].max())) + 1)
                 by1 = min(self.dst_h, int(math.ceil(dpts[:, 1].max())) + 1)
@@ -661,6 +689,78 @@ class VirtualCamera:
         """Pixel of the same ground point (virtual camera coordinates) in the source frame."""
         u, v, _ = self._project_src(self.src, np.array([x + self.T]), np.array([y + self.vc.y_m]), np.array([0.0]))
         return float(u[0]), float(v[0])
+
+
+def picture_motion(vy: tuple[float, float] | None, scale: float, dt: float) -> tuple[float, float] | None:
+    """(metres, radians left) the road in the picture moves in dt. vy = (speed openpilot gets, yaw rate): that speed is already
+    multiplied by the learned speed scale, the virtual camera works in the unscaled geometry (chase camera at height_m).
+    With the scaled speed the hole filling was pushed too short (median of 10 drives: the road moved 1.15x further)."""
+    if vy is None:
+        return None
+    return vy[0] / (scale if scale > 0.1 else 1.0) * dt, vy[1] * dt
+
+
+def sleep_until(t: float, clock=time.monotonic, sleep=time.sleep) -> None:
+    """Sleep to the time t in shorter and shorter steps. macOS sleeps too long, the more the longer the sleep (15 ms: 5 ms late,
+    30 ms: 7 ms, up to 10); like this 0.3 ms (D374: 19.5 instead of 20 pictures a second with one sleep)."""
+    while (left := t - clock()) > 0:
+        sleep(0.7 * left if left > 0.0015 else left)
+
+
+@dataclass
+class PictureConfig:
+    """When pictures go to openpilot."""
+
+    even: bool = True  # one picture every 50 ms with the road in it moved to that moment; false: the newest picture as it is, at least 48 ms after the last
+
+
+class EvenClock:
+    """When the next picture leaves for openpilot: every step_s, which is what modeld counts for each picture. After a late
+    picture it goes on from there and never sends two back to back (see SendPacer).
+
+    Until 2026-12-26 the newest picture was sent as soon as 48 ms had passed: 18.2 a second in 253 drives, 33 or 66 ms apart.
+    Recordings through the 1.0 model (16 segments): even pictures with the road moved to that moment (PictureLead) halve the
+    noise of the model's own speed (4.8 -> 2.3 %, 16 of 16)."""
+
+    LATE_S = 0.004
+
+    def __init__(self, step_s: float = 0.05, min_gap_s: float = 0.048) -> None:
+        self.step_s, self.min_gap_s = step_s, min_gap_s
+        self.next: float | None = None
+        self.last: float | None = None
+
+    def due(self, now: float) -> float:
+        """Time the next picture is meant for (in the past when we are late)."""
+        return now if self.next is None else self.next
+
+    def sent(self, now: float) -> float:
+        """Record the send time; returns the interval since the previous picture (s; 0 for the first)."""
+        gap = 0.0 if self.last is None else now - self.last
+        self.last = now
+        due = now if self.next is None else self.next
+        # a little late (sleep is not exact): keep the beat; really late, or before its time: a new beat from here
+        self.next = max(due + self.step_s, now + self.min_gap_s) if 0.0 <= now - due < self.LATE_S else now + self.step_s
+        return gap
+
+
+class PictureLead:
+    """How much older (+) or newer (-) than usual a picture is when it is shown, in seconds, plus LEAD_S: the road in it is moved
+    by the distance driven in that time. Only the uneven part is taken out: the usual age (mean of the last 5 s without outliers) stays, so
+    the delay openpilot's steering is tuned for does not change, and the two clocks may differ by any constant."""
+
+    LEAD_S = 0.010  # a picture now waits for its turn, about this much longer than before
+    MAX_S = 0.05  # a stalled stream: do not run ahead of the last picture
+
+    def __init__(self, window: int = 100) -> None:
+        self.ages: deque[float] = deque(maxlen=window)
+
+    def seconds(self, due: float, t_picture: float) -> float:
+        age = due - t_picture
+        self.ages.append(age)
+        a = np.fromiter(self.ages, float)
+        middle = np.sort(a)[len(a) // 2]  # one of the ages itself: never between two groups, where none is near
+        usual = float(a[np.abs(a - middle) <= self.MAX_S].mean())
+        return min(self.MAX_S, max(-self.MAX_S, age - usual + self.LEAD_S))
 
 
 class SendPacer:

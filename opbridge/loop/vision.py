@@ -17,6 +17,8 @@ from opbridge.wrongway import yellow_left_relaxed, yellow_lines, yellow_lines_di
 from opbridge.common import box_iou
 from opbridge.crossing import camera_yaw_rate
 
+ROOF_V_MIN = 6.0  # m/s: below this the road between two samples hardly moves and looks as still as our own car
+
 
 class VisionMixin:
     def vision_loop(self) -> None:
@@ -198,7 +200,7 @@ class VisionMixin:
             ego_bb = ego_now
             if ego_bb is None and getattr(self.packer, "ego_rect", None) is not None:
                 x0e, y0e, x1e, y1e = self.packer.ego_rect
-                ego_bb = (x0e + ego_cfg.margin_x, y0e + ego_cfg.margin_top, x1e - ego_cfg.margin_x, y1e - ego_cfg.margin_bottom)
+                ego_bb = (x0e + ego_cfg.margin_x, y0e + self.mask_margin_top, x1e - ego_cfg.margin_x, y1e - ego_cfg.margin_bottom)
             v_cross = self.cross_v
             if v_cross is None or self.recovery.active or ego_bb is None or self._cam_misaligned(time.monotonic(), 60.0):
                 self.cross.reset()
@@ -240,8 +242,13 @@ class VisionMixin:
                 self.vis_n += 1
                 if self.vis_n % 5 == 0:
                     self.ego_finder.add(t, ego_now)
+                    vy = self.vc_vy
+                    if ego_cfg.roof and self.ego_finder.whole is not None and vy is not None and vy[0] >= ROOF_V_MIN \
+                            and abs(vy[1]) <= 0.04 and abs(self.arrow_deg) <= 3.0:  # straight: our car stays in its place
+                        self.ego_finder.roof.add(nv12[:h], self.ego_finder.whole)
                     rect = self.ego_finder.estimate(t)
                     if self.ego_finder.changed(rect, self.packer.ego_rect_wanted) and self.packer.set_ego_rect(rect):
+                        self.mask_margin_top = self.ego_finder.margin_top
                         print(f"[opbridge] ego-car mask -> {fmt_rect(rect)} (seen {self.ego_finder.n_seen}, "
                               f"missed {self.ego_finder.n_miss})", flush=True)
             if self.aeb is not None:
@@ -249,7 +256,7 @@ class VisionMixin:
                 if getattr(self.packer, "ego_rect", None) is not None:
                     # the occlusion box has extra margin → subtract it to get the YOLO box
                     x0, y0, x1, y1 = self.packer.ego_rect
-                    mr = (x0 + ego_cfg.margin_x, y0 + ego_cfg.margin_top, x1 - ego_cfg.margin_x, y1 - ego_cfg.margin_bottom)
+                    mr = (x0 + ego_cfg.margin_x, y0 + self.mask_margin_top, x1 - ego_cfg.margin_x, y1 - ego_cfg.margin_bottom)
                 ego = own_box(ego_now, mr, cam, self.aeb.cfg)
                 # The corridor follows the car's heading (minimap arrow angle) and bends with the current path curvature
                 # (openpilot's or route following's)

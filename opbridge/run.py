@@ -345,6 +345,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         mask = tuple(args.mask) if args.mask else None
         self.chase = ChaseCam(hfov_deg=pc.cam_hfov_deg, height_m=pc.cam_height_m, pitch_deg=pc.cam_pitch_deg, x_m=pc.cam_x_m)
         self.ego_finder: EgoCarFinder | None = None
+        self.mask_margin_top = S["ego_finder"].margin_top  # top margin inside packer.ego_rect (YOLO box top = its top + this)
         self.ego_hold_until = 0.0
         # the car's own AEB: YOLO on the raw chase view (about 10 Hz) finds vehicles /
         # people in the path ahead and lifts off / brakes when too close (opbridge/aeb.py)

@@ -33,6 +33,7 @@ class LiveFrames:
             raise SystemExit(f"[opbridge] shared memory {shm or '/rpb_frames'} not found: start scripts/run_bridge.sh (or opgta6.sim) first")
         self.last_key: int | None = None
         self.latest = None  # last frame read (may be duplicate content)
+        self.picture_t = 0.0  # when the content handed out last first appeared (a duplicate keeps its first time)
         self.done = False
         self._capture_ns: int | None = None
         self._arrived = time.monotonic()
@@ -56,6 +57,7 @@ class LiveFrames:
                 key = f.t_source_ns or f.t_capture_ns
                 if key != self.last_key:
                     self.last_key = key
+                    self.picture_t = key / 1e9
                     return f.data, key / 1e9, None
             if time.monotonic() >= deadline:
                 if self.latest is None or not self.r.writer_alive(1.0):

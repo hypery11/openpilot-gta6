@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
-  <a href="#status-v02-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+  <a href="#status-v03-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
 </p>
 
 ## What this is
@@ -102,9 +102,10 @@ played offline in story mode.
 - **[rpbridge](https://github.com/hypery11/rpbridge)**, its own repository: a headless PS5 Remote Play client built on
   [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng). Hardware video decode, frames into shared memory, controller
   commands over UDP. Your physical controller always wins.
-- **opbridge** (`opbridge/`): makes the game look like a car to openpilot. Virtual camera, speed and yaw from the
-  video, minimap route following, vision emergency braking front and rear, stuck recovery (reverse while holding R3
-  to look back), and handling for being on foot or wanted by the police.
+- **opbridge** (`opbridge/`): makes the game look like a car to openpilot. Virtual camera with one picture every 50 ms,
+  as in a car, and the own car masked by its measured outline; speed and yaw from the video, minimap route following,
+  vision emergency braking front and rear, stuck recovery (reverse while holding R3 to look back), and handling for
+  being on foot or wanted by the police.
 - **openpilot**: comma.ai's driving model, planner and controls, running on the Mac with Metal.
 
 Every tunable has a setting, and most of them reload while you drive: [docs/CONFIG.md](docs/CONFIG.md).
@@ -127,13 +128,13 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.2, on openpilot 1.0)
+## Status (v0.3, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 194 recorded test drives on openpilot 1.0 (23 to 25 December 2026): **160 reached the destination (82%)**. Read it with
+- 198 recorded test drives on openpilot 1.0 (23 to 26 December 2026): **164 reached the destination (83%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).

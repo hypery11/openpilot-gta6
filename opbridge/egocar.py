@@ -47,6 +47,8 @@ class EgoFinderConfig:
     margin_x: float = 0.02  # extra outer margin (mirrors, antennas, detection error)
     margin_top: float = 0.03
     margin_bottom: float = 0.02
+    roof: bool = True  # measure the real top of our car (RoofEdge) instead of the fixed margin_top
+    roof_margin: float = 0.008  # above the measured roof (RoofEdge); margin_top only until it is measured
     change_min: float = 0.008  # rebuild the virtual camera tables only when an edge moves more than this
     v_min: float = 2.0  # sample only while driving forward (m/s)
     # The same car in the same chase camera keeps its size: a much lower box inside the known one is only a part of it.
@@ -252,6 +254,84 @@ def police_lights(bgr: np.ndarray, box: tuple[float, float, float, float], min_p
     return int(((b > 200) & (r < 110) & (g < 170) & (b - r > 110)).sum()) >= min_px
 
 
+class RoofEdge:
+    """The highest part of our own car in the chase picture (roof, roof lights, racks): `top` as a fraction of the picture
+    height, None until measured.
+
+    While we drive straight the road moves and our own car stays still: edges that are at the same place in the last pictures
+    belong to the car. They are followed upwards from the roof YOLO sees, so a car ahead at a constant distance is not taken
+    for ours. Eight recordings (small car and pickup, day and night): nothing at all above the car, 16-67 still pixels in its
+    first rows; the pickup's roof lights stand 0.011-0.019 above the YOLO box, the small car's roof is where the box says."""
+
+    X0, X1, Y0, Y1 = 0.34375, 0.65625, 0.39815, 0.66667  # part of the picture looked at (half size: 300 x 145)
+    KEEP = 20  # pictures (two a second)
+    MIN_N = 16
+    EVERY = 4  # measure again after this many new ones
+    MIDDLE = 0.6  # share of the box width looked at: lane lines beside the car can stand still too
+    EDGE = 7.5  # brightness steps per pixel: our own headlight glow on the road stands still too (95 % below 6.2, roof lights 95 % above 8.9)
+    MIN_PX = 6  # still pixels in a row
+    GAP = 2  # rows without enough of them before the car has ended
+    UP_MAX = 0.06  # never further above the box than this
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.pics: deque[np.ndarray] = deque(maxlen=self.KEEP)
+        self.tops: deque[float] = deque(maxlen=6)
+        self.n_new = 0
+        self.top: float | None = None
+
+    def add(self, luma: np.ndarray, box: Rect) -> None:
+        """luma: the whole chase picture; box: our car without margin. Call only while driving straight."""
+        import cv2
+
+        h, w = luma.shape[:2]
+        a = luma[int(self.Y0 * h):int(self.Y1 * h), int(self.X0 * w):int(self.X1 * w)]
+        self.pics.append(cv2.resize(a, (300, 145), interpolation=cv2.INTER_AREA))
+        self.n_new += 1
+        if len(self.pics) >= self.MIN_N and self.n_new >= self.EVERY:
+            self.n_new = 0
+            t = self._measure(box)
+            if t is not None:
+                self.note(t)
+
+    def note(self, top: float) -> None:
+        self.tops.append(top)
+        self.top = float(np.median(self.tops))  # the camera's small zoom with speed (0.002) is inside roof_margin
+
+    def _measure(self, box: Rect) -> float | None:
+        import cv2
+
+        a = np.array(self.pics, np.float32)
+        med = np.median(a, axis=0)
+        moving = cv2.blur(np.median(np.abs(a - med), axis=0), (3, 3))
+        edge = np.hypot(cv2.Sobel(med, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(med, cv2.CV_32F, 0, 1, ksize=3)) / 8.0
+        cx, half = 0.5 * (box[0] + box[2]), 0.5 * self.MIDDLE * (box[2] - box[0])
+        c0, c1 = (int((x - self.X0) / (self.X1 - self.X0) * 300) for x in (cx - half, cx + half))
+        still = (edge > self.EDGE) & (edge > 0.8 * moving)
+        ry = (self.Y1 - self.Y0) / 145
+        roof = int((box[1] - self.Y0) / ry)
+        start, end = roof + 4, max(0, int((box[1] - self.UP_MAX - self.Y0) / ry))  # just below the roof of the box ... highest
+        if not end + 2 < roof or start >= 145:
+            return None
+        # A solid lane line beside a car that keeps its place in the lane stands still too, but it goes on upwards out of the
+        # part looked at; roof lights end
+        above = still[end:roof - 1]
+        _, lab = cv2.connectedComponents(above.astype(np.uint8), connectivity=8)
+        above &= ~np.isin(lab, np.unique(lab[:2][above[:2]]))
+        rows = still[:, max(0, c0):c1].sum(axis=1) >= self.MIN_PX
+        found, gap = None, 0
+        for r in range(start, end - 1, -1):
+            if rows[r]:
+                found, gap = r, 0
+            else:
+                gap += 1
+                if gap > (self.GAP if found is not None else 8):
+                    break
+        return None if found is None else self.Y0 + found * ry
+
+
 class EgoCarFinder:
     def __init__(self, cfg: EgoFinderConfig | None = None, detector=None) -> None:
         self.cfg = cfg or EgoFinderConfig()
@@ -261,10 +341,13 @@ class EgoCarFinder:
         self.n_miss = 0
         self.whole: Rect | None = None  # this car's measured box, without margin
         self.n_part = 0  # parts of it seen in a row
+        self.roof = RoofEdge()
+        self.margin_top = self.cfg.margin_top  # top margin in the last estimate
 
     def reset(self) -> None:
         """Another car: measure from the beginning."""
         self.boxes.clear()
+        self.roof.reset()
         self.whole, self.n_part = None, 0
 
     def is_part(self, r: Rect) -> bool:
@@ -315,7 +398,8 @@ class EgoCarFinder:
         x0, y0 = (float(np.quantile(a[:, i], c.q_lo)) for i in (0, 1))
         x1, y1 = (float(np.quantile(a[:, i], 1.0 - c.q_lo)) for i in (2, 3))
         self.whole = (x0, y0, x1, y1)
-        return (max(0.0, x0 - c.margin_x), max(0.0, y0 - c.margin_top), min(1.0, x1 + c.margin_x),
+        self.margin_top = c.margin_top if self.roof.top is None or not c.roof else y0 - self.roof.top + c.roof_margin
+        return (max(0.0, x0 - c.margin_x), max(0.0, y0 - self.margin_top), min(1.0, x1 + c.margin_x),
                 min(1.0, y1 + c.margin_bottom))
 
     def changed(self, new: Rect | None, cur: Rect | None) -> bool:

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import queue
 import time
+from collections import deque
 import cv2
 import numpy as np
 from opbridge.hud import view_thumbnail
 from opbridge.navinstr import arrow_heading_luma, camera_turn
-from opbridge.frames import SendPacer
+from opbridge.frames import EvenClock, PictureLead, SendPacer, picture_motion, sleep_until
 from opbridge.state import accel_bounds, pedal_decel
 from opbridge.sources import letterbox
 
@@ -19,12 +20,19 @@ from opbridge.sources import letterbox
 class CameraMixin:
     # ---------------------------------------------------------------- camera thread
     def camera_loop(self) -> None:
-        # at least 48 ms between frames, no catch-up (see
-        # frames.SendPacer: bursts make modeld skip frame ids → commIssue)
-        pacer = SendPacer(0.048)
+        # one picture every 50 ms, the road in it moved to that moment (frames.EvenClock, PictureLead); [picture] even = false:
+        # the newest picture at least 48 ms after the last one, as it is. Never a burst: modeld skips frame ids → commIssue
+        cfg = self.settings["picture"]
+        pacer, clock, lead = SendPacer(0.048), EvenClock(), PictureLead()
+        work_ms: deque[float] = deque([12.0], maxlen=40)  # time to get and convert a picture
         lb_n = 0
         while not self.exit.is_set():
-            got = self.frames.get(timeout_s=0.045)
+            if even := cfg.even:
+                # start as late as possible: the picture is then as new as possible when it leaves
+                now = time.monotonic()
+                sleep_until(min(now + 0.05, clock.due(now) - 0.001 * min(35.0, max(work_ms) + 2.0)))
+            t_work = time.perf_counter()
+            got = self.frames.get(timeout_s=0.010 if even else 0.045)
             if got is None:
                 if self.frames.done:
                     print("[opbridge] replay finished")
@@ -39,13 +47,21 @@ class CameraMixin:
                 if self.rec_phase or self.map_start.waiting:
                     # in recovery (R3 held so the camera faces back, reversing): no history, clean pre-fill when it ends
                     self.packer.reset_fill()
-                motion = None
-                if self.vc_last_t is not None and self.vc_vy is not None:
-                    dt = min(0.2, max(0.0, t_src - self.vc_last_t))
-                    motion = (self.vc_vy[0] * dt, self.vc_vy[1] * dt)
-                self.vc_last_t = t_src
+                t_picture = getattr(self.frames, "picture_t", None)  # replays have none: their pictures are evenly spaced
+                # the same picture once more: the road in it has not moved (t_src itself goes on, for the optical flow)
+                t_road = t_picture if even and t_picture is not None else t_src
+                scale = self.speed_scale if even else 1.0
+                motion = ahead = None
+                if self.vc_last_t is not None:
+                    motion = picture_motion(self.vc_vy, scale, min(0.2, max(0.0, t_road - self.vc_last_t)))
+                self.vc_last_t = t_road
+                if even and t_picture is not None:
+                    s = lead.seconds(clock.due(time.monotonic()), t_picture)
+                    self.stats["lead_ms"] = s * 1000.0
+                    if not (self.rec_phase or self.map_start.waiting):  # camera facing back or a map: nothing to move
+                        ahead = picture_motion(self.vc_vy, scale, s)
                 tp = time.perf_counter()
-                packed = self.packer.pack(nv12, motion, self._vcam_yaw(nv12), billboards=self._billboards())
+                packed = self.packer.pack(nv12, motion, self._vcam_yaw(nv12), billboards=self._billboards(), ahead=ahead)
                 self.stats["pack_ms"] = (time.perf_counter() - tp) * 1000.0
                 if self.frame_id % 4 == 0:  # 5 Hz: thumbnail of what openpilot sees, for tools/rp_view.py
                     try:
@@ -56,11 +72,14 @@ class CameraMixin:
                         pass
             else:
                 packed = self.packer.pack(nv12)
+            work_ms.append((time.perf_counter() - t_work) * 1000.0)
             # wait only right before sending: interval = max(48 ms, per-frame processing time)
-            wait = pacer.wait_s(time.monotonic())
-            if wait > 0:
-                time.sleep(wait)
-            self.stats["send_gap_ms"] = pacer.sent(time.monotonic()) * 1000.0
+            now = time.monotonic()
+            wait = max(clock.due(now) - now if even else 0.0, pacer.wait_s(now))
+            sleep_until(now + wait)
+            now = time.monotonic()
+            clock.sent(now)
+            self.stats["send_gap_ms"] = pacer.sent(now) * 1000.0
             self.sensors.camerad.cam_send_yuv_road(packed)
             self.frame_id = self.sensors.camerad.frame_road_id
             self.stats["frames"] += 1

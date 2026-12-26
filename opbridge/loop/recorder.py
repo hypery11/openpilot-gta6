@@ -114,6 +114,7 @@ class RecorderMixin:
             "cal": str(self.sm["extrinsicsCalibration"].calStatus),
             "out": [round(o, 3) for o in self.out], "flow_ms": round(self.stats["flow_ms"], 1),
             "pack_ms": round(self.stats.get("pack_ms", 0.0), 1), "gap_ms": round(self.stats.get("send_gap_ms", 0.0), 1),
+            "lead_ms": round(self.stats.get("lead_ms", 0.0), 1), "even": int(self.settings["picture"].even), "roof_on": int(self.settings["ego_finder"].roof),
             "cam_miss": self.stats["cam_miss"],
             "v_replaced": self.speed_xc.replaced, "co_ratio": round(self.speed_xc.ratio(), 3),
             "co_rejected": self.speed_xc.rejected,
@@ -144,6 +145,8 @@ class RecorderMixin:
             "vcam_y": round(self.packer.vc.y_m, 3) if self.profile.vcam is not None else None,
             "ego_rect": ([round(x, 3) for x in self.packer.ego_rect] if self.profile.vcam is not None
                          and self.packer.ego_rect is not None else None),
+            "roof": round(self.ego_finder.roof.top, 4) if self.ego_finder is not None and self.ego_finder.roof.top is not None else None,
+            "mask_top": round(self.mask_margin_top, 4),
             "v_tgt": round(self.v_tgt, 2), "v_corr": round(self.speed_pred.corr, 2) if self.speed_pred is not None else None, "thr_i": round(self.speed_tracker.i, 3), "spd_scale": round(self.speed_scale, 3),
             "nav": None if self.turn is None else [self.turn.phase, self.turn.side, self.turn.dist,
                                                    round(self.turn.turned_deg, 1)],
