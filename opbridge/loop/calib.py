@@ -5,8 +5,12 @@ Part of GTA6Bridge split out of opbridge/run.py: self is the GTA6Bridge; all sta
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import numpy as np
+from opbridge.camheight import WIDTH_K, geometry
+from opbridge.profiles import VCAM
+from opbridge.routeodo import SpeedScaleCalibrator, save_body, save_own_box, save_ratio, save_scale
 from opbridge.steerid import SteerId
 
 
@@ -64,6 +68,62 @@ class CalibMixin:
                   f"(model road slope {self.ap.last_slope:+.2f} deg)"
                   + (f"; at the calibration limit {self.ap.lo:.1f}-{self.ap.hi:.1f} deg" if self.ap.at_limit else ""),
                   flush=True)
+
+    def _camera_height(self, now: float, v: float, yaw: float) -> None:
+        """Once per model picture: another vehicle, whose chase camera is higher or lower (opbridge/camheight.py)? Then the speed
+        scale, the virtual camera and everything measured from the chase picture go over to it."""
+        ch = self.cam_height
+        if ch is None:
+            return
+        if self.geo_want is not None and self.packer.set_src_geometry(self.chase_ref.height_m * self.geo_want, self.chase_ref.x_m * self.geo_want):
+            self.geo_k, self.geo_want = self.geo_want, None
+            self.chase = dataclasses.replace(self.chase, height_m=self.chase_ref.height_m * self.geo_k, x_m=self.chase_ref.x_m * self.geo_k)
+            self.ap_skip_until = now + 1.0  # as after a pitch change: the model has to forget the old view
+        if ch.done:
+            self._remember_own_box()
+            return
+        if self.rec_phase or self.on_foot or not self._chase_view(now):
+            return
+        md = self.sm["modelV2"]
+        if len(md.laneLines) != 4 or len(md.laneLineProbs) != 4:
+            return
+        left, right = md.laneLines[1], md.laneLines[2]
+        width = float(np.mean([np.interp(xq, list(right.x), list(right.y)) - np.interp(xq, list(left.x), list(left.y)) for xq in (10.0, 30.0)]))
+        # the width depends on how high the virtual camera really is: back to the geometry camheight.WIDTH_K was measured in
+        width *= self.packer.vc.height_m / VCAM.height_m / self.geo_k
+        s = ch.see(now, width, float(min(md.laneLineProbs[1], md.laneLineProbs[2])), v, yaw)
+        keep = not self.profile.sim  # the simulator's camera changes from run to run: every run starts from its configuration
+        if (ch.done or s is not None) and ch.body_now is not None and keep:
+            ch.body = ch.body_now
+            save_body(ch.body, self.profile.name)
+        if s is None:
+            return
+        with self.lock:
+            old, self.speed_scale = self.speed_scale, s
+            if self.calib is not None:
+                self.calib = SpeedScaleCalibrator(s, self.calib.cfg)
+            if self.true_ratio is not None:
+                self.true_ratio.ratio = 1.0  # the scale is right now; the correction of the set speed would count it twice
+                self.true_ratio.reset()
+        if keep:
+            save_scale(s, self.profile.name)
+            save_ratio(1.0, self.profile.name)
+            save_own_box(None, self.profile.name)  # the other vehicle's; this one's follows when it is measured
+        k = geometry(s, self.profile.ref_scale)
+        self.geo_want = k if k != self.geo_k else None
+        if ch.again == 1:
+            self.gain_adapt_reset = True
+        print(f"[opbridge] this vehicle's chase camera is {s * self.chase_ref.height_m:.1f} m high (lanes look {WIDTH_K / s:.2f} m wide in the default geometry): "
+              f"speed scale {old:.2f} -> {s:.2f}" + (f", picture for openpilot x{k:.2f}" if self.geo_want else ""), flush=True)
+
+    def _remember_own_box(self) -> None:
+        """Keep the measured place of our own car in the chase picture for the next start. 2026-12-28 (D378): the pickup's camera height
+        was remembered, its roof was not: until it was measured again openpilot saw it as a car 7 m ahead and stopped."""
+        ef, box = self.ego_finder, self.packer.ego_rect_wanted
+        if self.profile.sim or ef is None or box is None or ef.n_seen < 15 or box == self.own_box_saved:
+            return
+        self.own_box_saved = box
+        save_own_box((*box, self.mask_margin_top), self.profile.name)
 
     def _autopitch_reset(self, now: float, why: str) -> bool:
         """Reset pitch to its start value and recalibrate (car

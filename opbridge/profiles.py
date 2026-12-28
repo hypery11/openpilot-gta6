@@ -58,6 +58,9 @@ class Profile:
     # With GTA's 0.8 the simulator has openpilot turn in 0.35 s early (3–4 m early
     # at 10 m/s); in the R30 curve it cut into the inner lane and stayed there
     steer_delay_s: float = 0.8
+    # Speed scale (= true chase camera height / the configuration's) of the vehicle all distances were tuned with. 0.80 = the small
+    # car; another vehicle's chase camera is moved by its own scale / this one (opbridge/camheight.py)
+    ref_scale: float = 1.0
     note: str = ""
 
     def chase(self) -> ChaseCam:
@@ -91,7 +94,7 @@ class Profile:
         cam = self.chase()
         if cam.x_m >= 0:
             return "hood"
-        return f"chase:h={cam.height_m:g},back={-cam.x_m:g},pitch={cam.pitch_deg:g},hfov={cam.hfov_deg:g}"
+        return f"chase:h={cam.height_m:g},back={-cam.x_m:g},pitch={cam.pitch_deg:g},hfov={cam.hfov_deg:g},tau={SIM_CAM_LAG_S:g}"
 
     def sim_args(self) -> list[str]:
         return ["--res", "1920x1080", "--camera", self.sim_camera(), "--shm", SIM_SHM, "--cmd-port", str(SIM_CMD_PORT),
@@ -99,6 +102,12 @@ class Profile:
 
 
 SIM_STEER_DELAY = 0.45  # see Profile.steer_delay_s
+# How far the simulator's chase camera turns behind the car in a curve (s). Measured in GTA6 on 2026-12-27: the direction of
+# travel that openpilot's model itself feels, 15 curves of recorded drives: 0.09 s (95 %: 0.05-0.13). The minimap arrow shows
+# 0.40 s in 248 drives, but turning the picture by that much makes the model ask for too little (0.90x the real turn instead
+# of 1.06x): the arrow is the car's nose, not its direction of travel. With the simulator's own 0.25 s the car cut a 300 m
+# curve 0.68 m to the inside instead of 0.41 m.
+SIM_CAM_LAG_S = 0.1
 # simulator: 1.5 m straight-road RMS 0.12–0.16 m (2.2 m: 0.27–0.53; 3.1 m fails)
 VCAM = VCamSpec(x_m=1.0, height_m=1.5, pitch_deg=0.0)
 PROFILES: dict[str, Profile] = {p.name: p for p in (
@@ -107,7 +116,7 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
     # / model road slope measured 5.4–7.4°; the config's 9.3° is too large);
     # assuming too much hurts far more than too little (simulator +1°: lane centering
     # 96% → 64%; −1°: 100%) → start at 6.5°, online calibration corrects it
-    Profile("gta-vcam", GTA_CONFIGS, VCAM, src_pitch_deg=6.5, note="GTA6 chase cam -> virtual windshield camera"),
+    Profile("gta-vcam", GTA_CONFIGS, VCAM, src_pitch_deg=6.5, ref_scale=0.80, note="GTA6 chase cam -> virtual windshield camera"),
     Profile("sim", ("configs/default.toml",), sim=True, ego_front_m=2.3, ego_boxes=SIM_BOXES, steer_delay_s=SIM_STEER_DELAY),
     Profile("sim-vcam", ("configs/default.toml",), VCAM, sim=True, ego_front_m=2.3, ego_boxes=SIM_BOXES, steer_delay_s=SIM_STEER_DELAY),
     Profile("sim-hood", ("configs/default.toml", "configs/sim_hood.toml"), sim=True, ego_front_m=2.3, ego_boxes=SIM_BOXES, steer_delay_s=SIM_STEER_DELAY),

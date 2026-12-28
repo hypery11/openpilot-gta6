@@ -65,7 +65,8 @@ from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
 from opbridge.picrate import PictureRate  # noqa: E402
 from opbridge.opready import wait_until_ready  # noqa: E402
-from opbridge.routeodo import RouteSpeedGuard, TrueSpeedRatio, SpeedScaleCalibrator, load_ratio, load_scale  # noqa: E402
+from opbridge.routeodo import RouteSpeedGuard, TrueSpeedRatio, SpeedScaleCalibrator, load_body, load_own_box, load_ratio, load_scale, stored  # noqa: E402
+from opbridge.camheight import CameraHeight, geometry  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
 from opbridge.redlight import LIGHT_M, GreenLight  # noqa: E402
 from opbridge.sideroad import SideRoad  # noqa: E402
@@ -195,6 +196,21 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                     print(f"[opbridge] true speed was {self.true_ratio.ratio:.2f} x the estimate on the last drive -> set speed "
                           f"{self.true_ratio.set_speed(args.cruise_kph)} km/h until measured again", flush=True)
             print(f"[opbridge] speed scale {self.speed_scale:.3f} (learning from the GPS route distance)", flush=True)
+        # How high this vehicle's chase camera is (opbridge/camheight.py). geo_k: its height and distance / the configuration's
+        self.cam_height: CameraHeight | None = None
+        self.geo_k, self.geo_want = 1.0, None
+        self.own_box_saved: tuple | None = None
+        if self.calib is not None and S["camera_height"].enabled:
+            known = stored(self.profile.name)
+            if known is None and self.profile.sim:
+                known = self.speed_scale  # the simulator's camera is known exactly
+            self.cam_height = CameraHeight(known, S["camera_height"], load_body(self.profile.name))
+            if known is not None:
+                self.geo_k = geometry(self.speed_scale, self.profile.ref_scale)
+            pc.cam_height_m, pc.cam_x_m = pc.cam_height_m * self.geo_k, pc.cam_x_m * self.geo_k
+        own = None  # a vehicle with another camera height: start with its own place in the picture, the default boxes are a small car's
+        if self.geo_k != 1.0 and args.ego_mask == "auto" and not args.ego_rect and not self.profile.sim:
+            own = load_own_box(self.profile.name)
         # navigation turns (opbridge/turnassist.py): read the game GPS
         # turn instructions → slow down → signal → openpilot turn desire
         self.turn = TurnAssist(S["turn"]) if args.turn_assist == "on" else None
@@ -320,6 +336,11 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                                       gain_key(self.profile.name, args.game_deadzone, self.mapper.cfg.lane_edge_below))
         self.gain_adapt_said: list[float] | None = None
         self.gain_adapt_reset = False
+        if own is not None and self.gain_adapt is not None:
+            m = S["ego_finder"]
+            if self.gain_memory.presume((own[0] + m.margin_x, own[1] + own[4], own[2] - m.margin_x, own[3] - m.margin_bottom), self.gain_adapt):
+                print(f"[opbridge] same vehicle as on the last drive, until measured -> steering gain starts at "
+                      f"{[round(x, 2) for x in self.gain_adapt.scales]}", flush=True)
         self.steer_id_said: tuple[float, float] | None = None
         stc = S["speed"]
         if args.speed_gains:  # A/B: --speed-gains KP KI BAND (or --set speed.kp=...)
@@ -344,6 +365,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
 
         mask = tuple(args.mask) if args.mask else None
         self.chase = ChaseCam(hfov_deg=pc.cam_hfov_deg, height_m=pc.cam_height_m, pitch_deg=pc.cam_pitch_deg, x_m=pc.cam_x_m)
+        self.chase_ref = ChaseCam(height_m=pc.cam_height_m / self.geo_k, x_m=pc.cam_x_m / self.geo_k)  # as configured
         self.ego_finder: EgoCarFinder | None = None
         self.mask_margin_top = S["ego_finder"].margin_top  # top margin inside packer.ego_rect (YOLO box top = its top + this)
         self.ego_hold_until = 0.0
@@ -379,8 +401,11 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 import dataclasses
 
                 vspec = dataclasses.replace(vspec, y_m=float(args.vcam_y))
+            if own is not None:
+                self.mask_margin_top = own[4]
             self.packer = VirtualCamera(chase, vspec, ego_boxes=boxes, temporal=not args.no_temporal,
-                                        ego_rect=tuple(args.ego_rect) if args.ego_rect else None)
+                                        ego_rect=tuple(args.ego_rect) if args.ego_rect else own and own[:4],
+                                        boxes_h=pc.cam_height_m / self.geo_k)
             if args.auto_exposure:
                 self.packer.auto_exposure = float(args.auto_exposure)
                 print(f"[opbridge] virtual camera auto-exposure: road brightness -> Y {args.auto_exposure:.0f}", flush=True)
@@ -390,8 +415,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # YOLO while driving forward (background thread) and replace the default boxes once measured
             if args.ego_mask == "auto" and not args.ego_rect:
                 self.ego_finder = EgoCarFinder(S["ego_finder"])
-                print("[opbridge] ego-car mask: profile boxes until the car is measured (YOLO, while driving forward)",
-                      flush=True)
+                print(f"[opbridge] ego-car mask: {'as measured on the last drive' if own else 'profile boxes'} until the car is measured "
+                      "(YOLO, while driving forward)", flush=True)
         else:
             self.packer = FramePacker(mask=mask)
             print(f"[opbridge] profile {name}: camera frames as-is", flush=True)
@@ -850,6 +875,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.cruise.target = self.turn.cruise_kph or (kph if self.true_ratio is None else self.true_ratio.set_speed(kph))
             else:
                 st.user_torque = self.human_torque
+            if self.sm.updated["modelV2"] and fresh and not self.map_start.waiting:
+                self._camera_height(now, v, yaw)
             if self.sm.updated["modelV2"]:
                 self._update_lane()
                 pos = self.sm["modelV2"].position

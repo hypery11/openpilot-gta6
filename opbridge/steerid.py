@@ -327,6 +327,7 @@ class GainMemory:
       GainAdapter goes on learning from there either way."""
 
     min_n, every_s, tol, v_min = 12, 0.5, 0.08, 2.0
+    presume_tol = 0.15  # one remembered box instead of 12 measurements; the pickup and the small car are 0.27 apart
 
     def __init__(self, path: Path | None, key: str) -> None:
         self.path, self.key = path, key
@@ -339,6 +340,7 @@ class GainMemory:
         self.t_last = -1e9
         self.saved = self._read()
         self.matched = False
+        self.presumed: list[float] | None = None  # ratios put in at the start, not confirmed by the shape yet
 
     def _read(self) -> tuple[list[float], float] | None:
         try:
@@ -347,6 +349,24 @@ class GainMemory:
         except (AttributeError, OSError, ValueError, KeyError, TypeError):
             return None
         return (scales, shape) if all(0.5 <= x <= 2.6 for x in scales) and 0.1 < shape < 5.0 else None
+
+    def presume(self, box: tuple[float, float, float, float], ga: GainAdapter) -> bool:
+        """The drive starts with the camera height and the place in the picture (box) of the last vehicle: with its steering ratios as
+        well, if they were learned with a car of that shape. see() confirms them or takes them back.
+
+        2026-12-28 (D378): the pickup turned 0.58-0.67x the request in the first curve and drifted 3 m to the outside; its 0.74 was
+        known, but only came in after 13 s of driving, and only above 43 km/h. Here all bands get it (see GainAdapter)."""
+        w, h = box[2] - box[0], box[3] - box[1]
+        if self.shape is not None or self.saved is None or len(self.saved[0]) != len(ga.scales) or w <= 0.0 or h <= 0.0 \
+                or abs(w / h / self.saved[1] - 1.0) > self.presume_tol:
+            return False
+        known = [math.log(x) for x in self.saved[0] if x != 1.0]
+        if not known:
+            return False
+        rest = math.exp(0.5 * sum(known) / len(known))
+        self.presumed = [rest if x == 1.0 else math.sqrt(x) for x in self.saved[0]]
+        ga.scales = list(self.presumed)
+        return True
 
     def see(self, t: float, v: float, box: tuple[float, float, float, float] | None, ga: GainAdapter) -> bool:
         """box: our own car in the picture (EgoCarFinder.whole). True once, when remembered ratios were put into ga."""
@@ -361,8 +381,15 @@ class GainMemory:
             return False
         self.shape = float(np.median(self.samples))
         if self.saved is None or len(self.saved[0]) != len(ga.scales) or abs(self.shape / self.saved[1] - 1.0) > self.tol:
+            if self.presumed is not None:  # another car after all
+                for i, x in enumerate(self.presumed):
+                    if ga.needed[i] is None and ga.scales[i] == x:
+                        ga.scales[i] = 1.0
+                        ga.bufs[i].clear()
             return False
         self.matched = True
+        if self.presumed is not None:
+            return False  # already in use
         used = False
         for i, x in enumerate(self.saved[0]):
             if ga.needed[i] is None and x != 1.0:  # a band already learned in this drive knows better

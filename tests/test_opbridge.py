@@ -305,7 +305,7 @@ def test_profiles_keep_gta_defaults():
     v = profiles.get("gta-vcam")
     assert v.op_env()["OPGTA6_PITCH_DEG"] == "0.00" and v.op_env()["OPGTA6_LEAD_MIN_X"] == "0.00"
     assert abs(v.ego_x_m() + 1.0) < 1e-9 and abs(profiles.get("gta").ego_x_m() - 9.6) < 1e-9
-    assert profiles.get("simgta").sim_camera() == "chase:h=3.1,back=9.6,pitch=9.3,hfov=70"
+    assert profiles.get("simgta").sim_camera() == "chase:h=3.1,back=9.6,pitch=9.3,hfov=70,tau=0.1"
 
 
 def test_sim_camera_override():

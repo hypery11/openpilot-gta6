@@ -19,6 +19,7 @@ the car leaves the route (distance doesn't decrease steadily) are discarded.
 from __future__ import annotations
 
 import json
+import threading
 import os
 import re
 import subprocess
@@ -467,12 +468,49 @@ class TrueSpeedRatio:
         return q
 
 
+_STATE_LOCK = threading.Lock()
+
+
 def _read_state() -> dict:
     try:
         d = json.loads(STATE.read_text())
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def stored(profile: str = "gta-vcam") -> float | None:
+    """The scale of the previous drive, None = never measured."""
+    v = load_scale(-1.0, profile)
+    return v if v > 0.0 else None
+
+
+def load_body(profile: str = "gta-vcam") -> float | None:
+    """Width of the car the stored scale belongs to (share of the picture), None = not known (opbridge/camheight.py)."""
+    try:
+        v = float(_read_state().get(f"{profile}:body"))
+    except (TypeError, ValueError):
+        return None
+    return v if 0.05 < v < 0.6 else None
+
+
+def save_body(width: float, profile: str = "gta-vcam") -> None:
+    save_scale(width, f"{profile}:body")
+
+
+def load_own_box(profile: str = "gta-vcam") -> tuple[float, ...] | None:
+    """Our own car in the chase picture when the stored scale was measured: x0, y0, x1, y1 (shares of the picture, with the margins of
+    the mask) and the margin at the top. None = not known."""
+    try:
+        v = tuple(float(x) for x in _read_state().get(f"{profile}:own_box"))
+    except (TypeError, ValueError):
+        return None
+    return v if len(v) == 5 and 0.0 <= v[0] < v[2] <= 1.0 and 0.0 <= v[1] < v[3] <= 1.0 and abs(v[4]) < 0.2 else None
+
+
+def save_own_box(box, profile: str = "gta-vcam") -> None:
+    """box None: forget it (another vehicle, not measured yet)."""
+    _save(f"{profile}:own_box", None if box is None else [round(float(x), 4) for x in box])
 
 
 def load_scale(default: float = 1.0, profile: str = "gta-vcam") -> float:
@@ -504,13 +542,21 @@ def save_ratio(ratio: float, profile: str = "gta-vcam") -> None:
 
 
 def save_scale(scale: float, profile: str = "gta-vcam") -> None:
+    _save(profile, round(scale, 4))
+
+
+def _save(key: str, value) -> None:
+    """Change one entry of the state file. The navigation thread and the main loop both write: one at a time, and never half a file."""
     try:
-        d = _read_state()
-        if "scale" in d and "gta-vcam" not in d:
-            d["gta-vcam"] = d["scale"]
-        d.pop("scale", None)
-        d[profile] = round(scale, 4)
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps(d))
+        with _STATE_LOCK:
+            d = _read_state()
+            if "scale" in d and "gta-vcam" not in d:
+                d["gta-vcam"] = d["scale"]
+            d.pop("scale", None)
+            d[key] = value
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d))
+            tmp.replace(STATE)
     except OSError:
         pass

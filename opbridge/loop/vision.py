@@ -174,6 +174,9 @@ class VisionMixin:
                         self.gain_adapt_reset = True
                         if self.true_ratio is not None:
                             self.true_ratio.reset()
+                        if self.cam_height is not None:
+                            self.cam_height.reset(self.speed_scale)
+                            self.cam_height.body_now = None
                         if self.ego_finder is not None:
                             self.ego_finder.reset()
                         print("[opbridge] player is back in a vehicle", flush=True)
@@ -247,6 +250,8 @@ class VisionMixin:
                             and abs(vy[1]) <= 0.04 and abs(self.arrow_deg) <= 3.0:  # straight: our car stays in its place
                         self.ego_finder.roof.add(nv12[:h], self.ego_finder.whole)
                     rect = self.ego_finder.estimate(t)
+                    if self.cam_height is not None and self.ego_finder.whole is not None:
+                        self.cam_height.body_now = float(self.ego_finder.whole[2] - self.ego_finder.whole[0])
                     if self.ego_finder.changed(rect, self.packer.ego_rect_wanted) and self.packer.set_ego_rect(rect):
                         self.mask_margin_top = self.ego_finder.margin_top
                         print(f"[opbridge] ego-car mask -> {fmt_rect(rect)} (seen {self.ego_finder.n_seen}, "

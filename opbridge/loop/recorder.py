@@ -120,6 +120,9 @@ class RecorderMixin:
             "co_rejected": self.speed_xc.rejected,
             "v_route": None if self.route_floor is None else round(self.route_floor, 2),
             "v_ratio": None if self.true_ratio is None else round(self.true_ratio.ratio, 2),
+            # chase camera of this vehicle against the profile's (1 = the same), and the speed scale the lane width alone gives
+            "geo_k": round(self.geo_k, 3),
+            "s_width": None if self.cam_height is None or self.cam_height.by_width is None else round(self.cam_height.by_width, 3),
             "stands": int(self.stands.on),
             "v_flow": None if self.v_flow_raw is None else round(float(self.v_flow_raw), 3),
             "v_sure": int(self.flow_doubt.sure(time.monotonic())),

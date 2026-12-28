@@ -50,7 +50,7 @@ class CameraMixin:
                 t_picture = getattr(self.frames, "picture_t", None)  # replays have none: their pictures are evenly spaced
                 # the same picture once more: the road in it has not moved (t_src itself goes on, for the optical flow)
                 t_road = t_picture if even and t_picture is not None else t_src
-                scale = self.speed_scale if even else 1.0
+                scale = self.speed_scale / self.geo_k if even else 1.0
                 motion = ahead = None
                 if self.vc_last_t is not None:
                     motion = picture_motion(self.vc_vy, scale, min(0.2, max(0.0, t_road - self.vc_last_t)))

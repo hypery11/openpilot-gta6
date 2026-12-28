@@ -59,6 +59,7 @@ from opgta6.control.recovery import RecoveryConfig  # noqa: E402
 from opbridge.actuators import PedalConfig, SpeedTrackConfig  # noqa: E402
 from opbridge.aeb import AebConfig  # noqa: E402
 from opbridge.autopitch import AutoPitchConfig  # noqa: E402
+from opbridge.camheight import CameraHeightConfig  # noqa: E402
 from opbridge.egocar import EgoFinderConfig  # noqa: E402
 from opbridge.engage import EngageConfig  # noqa: E402
 from opbridge.frames import PictureConfig  # noqa: E402
@@ -82,6 +83,7 @@ SECTIONS: dict[str, type] = {
     "keep": KeepConfig,  # keep left / keep right (lane change)
     "lead_veto": LeadVetoConfig,  # close leads not confirmed by YOLO → openpilot ignores them
     "autopitch": AutoPitchConfig,  # online chase camera pitch calibration for the virtual camera
+    "camera_height": CameraHeightConfig,  # another vehicle with a higher or lower chase camera, from the lane width
     "wrong_way": WrongWayConfig,  # wrong-way detection (yellow line on the right)
     "oncoming": OncomingConfig,  # wrong carriageway: oncoming vehicles pass on our right
     "crossing": CrossConfig,  # cross traffic while the bridge drives through a junction

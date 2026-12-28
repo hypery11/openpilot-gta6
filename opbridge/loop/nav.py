@@ -219,8 +219,9 @@ class NavMixin:
                 self.calib.reset_window(t)
                 continue
             old = self.speed_scale
-            new = self.calib.add_gt(t, lab[0])
-            if new is not None:
+            cal = self.calib
+            new = cal.add_gt(t, lab[0])
+            if new is not None and cal is self.calib:  # not replaced meanwhile (another vehicle, _camera_height)
                 self.speed_scale = new
                 save_scale(self.calib.keep, self.profile.name)
                 print(f"[opbridge] speed scale {old:.3f} -> {new:.3f} ({self.calib.last_info})", flush=True)

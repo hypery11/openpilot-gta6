@@ -162,9 +162,12 @@ class VirtualCamera:
     def __init__(self, src: ChaseCam, vc: VCamSpec, dst_w: int = OP_W, dst_h: int = OP_H,
                  ego_boxes: tuple[tuple[float, float, float, float], ...] | None = None, fill_y: int = 70,
                  temporal: bool = True, ego_rect: tuple[float, float, float, float] | None = None,
-                 dst_focal: float | None = None) -> None:
+                 dst_focal: float | None = None, boxes_h: float | None = None) -> None:
 
         self.src, self.vc = src, vc
+        # chase camera height the 3D ego boxes were made for: with another one they grow or shrink with it, so that they hide the
+        # same part of the picture (2026-12-28: a pickup's farther camera made them smaller and its roof was taken for a car ahead)
+        self.boxes_h = float(boxes_h) if boxes_h else src.height_m
         self.dst_w, self.dst_h = dst_w, dst_h
         # default focal length = source focal length (= openpilot pc intrinsics).
         # dst_focal: FOV wanted by another model (e.g. a 120° wide front camera)
@@ -177,7 +180,6 @@ class VirtualCamera:
         self.uv = self.buf[uv0: uv0 + self.stride * self.uv_height].reshape(self.uv_height, self.stride)
         self.y[:] = 16
         self.uv[:] = 128
-        self.T = vc.x_m - src.x_m  # how many metres the virtual camera is ahead of the source camera
         self.ego_boxes = tuple(ego_boxes or self.EGO_BOXES)
         # model input region (3° above to 12.9° below the horizon, ±25° left/right):
         # fill_frac_model = fraction of it filled with grey (0 = our own car not visible)
@@ -260,6 +262,11 @@ class VirtualCamera:
         self.fill_frac_model = m["fill_frac_model"]
 
     @property
+    def T(self) -> float:
+        """How many metres the virtual camera is ahead of the source camera."""
+        return self.vc.x_m - self.src.x_m
+
+    @property
     def ego_rect_wanted(self) -> tuple[float, float, float, float] | None:
         """Latest requested ego box (including one being rebuilt in the background)."""
         return self._want[1]
@@ -298,6 +305,13 @@ class VirtualCamera:
         src, rect = self._want
         return self._rebuild(dataclasses.replace(src, pitch_deg=float(pitch_deg)), rect, background)
 
+    def set_src_geometry(self, height_m: float, x_m: float, background: bool = True) -> bool:
+        """Another vehicle: its chase camera is higher or lower, and farther back or closer (opbridge/camheight.py)."""
+        import dataclasses
+
+        src, rect = self._want
+        return self._rebuild(dataclasses.replace(src, height_m=float(height_m), x_m=float(x_m)), rect, background)
+
     def set_ego_rect(self, rect: tuple[float, float, float, float] | None, background: bool = True) -> bool:
         """Ego box on the source frame (normalized x0, y0, x1, y1; None = back
         to the 3D boxes): road inside the box is treated as hidden by the body."""
@@ -311,7 +325,7 @@ class VirtualCamera:
         occ = np.zeros(X.shape, bool)
         xc = -src.x_m
         with np.errstate(divide="ignore", invalid="ignore"):
-            for bx0, bx1, hw, H in self.ego_boxes:
+            for bx0, bx1, hw, H in np.array(self.ego_boxes, float) * (h / self.boxes_h):
                 x0, x1 = xc + bx0, xc + bx1
                 lo = np.maximum(x0, X * (1.0 - H / h))  # where the ray drops below the box top
                 hi = np.minimum(np.minimum(x1, X), np.where(np.abs(Y) > 1e-9, hw * X / np.abs(Y), np.inf))
@@ -342,14 +356,15 @@ class VirtualCamera:
             s = np.where(ground, -self.vc.height_m / dZ, 0.0)
         # ground point relative to the chase camera (which sits on the car's centre line): the virtual camera is vc.y_m to the left
         gY = self.vc.y_m + s * dY
-        gu, gv, gq = self._project_src(src, self.T + s * dX, gY, np.zeros_like(s))
+        T = self.vc.x_m - src.x_m  # of the tables being built, not of those in use
+        gu, gv, gq = self._project_src(src, T + s * dX, gY, np.zeros_like(s))
         su, sv, sq = self._project_src(src, dX, dY, dZ, direction=True)
         u = np.where(ground, gu, su)
         v = np.where(ground, gv, sv)
         ok = np.where(ground, gq > 0.1, sq > 1e-6)
         w, h = src.width, src.height
         if rect is None:
-            on_ego = ground & self._occluded(src, self.T + s * dX, gY)
+            on_ego = ground & self._occluded(src, T + s * dX, gY)
         else:
             x0, y0, x1, y1 = rect
             on_ego = ground & (gu >= x0 * w) & (gu <= x1 * w) & (gv >= y0 * h) & (gv <= y1 * h)

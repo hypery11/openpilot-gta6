@@ -144,3 +144,37 @@ def test_a_ratio_learned_with_another_stick_edge_is_not_used(tmp_path):
     assert GainMemory(p, new).saved is None
     drive(p, SMALL, 1.2, 120, key=new)
     assert GainMemory(p, new).saved is not None and GainMemory(p, "gta-vcam").saved is not None  # the old entry stays
+
+
+def _saved(p, scales, box):
+    w, h = box[2] - box[0], box[3] - box[1]
+    p.write_text(json.dumps({"gta-vcam": {"scales": scales, "shape": round(w / h, 3)}}))
+
+
+def test_a_remembered_vehicle_starts_with_its_ratio_in_all_bands(tmp_path):
+    """D378: the pickup's 0.74 was known, but came in after 13 s of driving and only above 43 km/h."""
+    p = tmp_path / "g.json"
+    _saved(p, [1.0, 1.0, 0.741, 1.0], PICKUP)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    assert mem.presume(PICKUP, ga) and ga.scales == pytest.approx([math.sqrt(0.741)] * 4)
+    assert not any(mem.see(i * 0.5, V, PICKUP, ga) for i in range(40)) and mem.matched
+    assert ga.scales == pytest.approx([math.sqrt(0.741)] * 4)
+
+
+def test_another_vehicle_gives_the_presumed_ratio_back(tmp_path):
+    p = tmp_path / "g.json"
+    _saved(p, [1.0, 0.8, 0.741, 1.0], PICKUP)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    assert mem.presume(PICKUP, ga)
+    ga.needed[2], ga.scales[2] = 1.3, 1.2  # learned in this drive meanwhile: stays
+    for i in range(40):
+        mem.see(i * 0.5, V, SMALL, ga)
+    assert ga.scales == [1.0, 1.0, 1.2, 1.0] and not mem.matched
+
+
+def test_ratios_of_another_shape_are_not_presumed(tmp_path):
+    p = tmp_path / "g.json"
+    _saved(p, [1.0, 1.0, 1.36, 1.0], SMALL)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    assert not mem.presume(PICKUP, ga) and ga.scales == [1.0] * 4
+    assert not GainMemory(None, "x").presume(PICKUP, ga)

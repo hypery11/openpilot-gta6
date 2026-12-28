@@ -8,6 +8,8 @@ simulator has no GTA HUD, so it fired every 6 s and swung the camera).
 
 from types import SimpleNamespace
 
+from opgta6.sim.camera import CameraSpec
+from opbridge import profiles
 from opbridge.cli import GAME_DEADZONE, build_parser, game_deadzone
 from opbridge.loop.drive import DriveMixin
 
@@ -38,3 +40,9 @@ def test_cutscene_nudge_fires_in_the_game():
 
 def test_cutscene_nudge_never_fires_in_the_simulator():
     assert DriveMixin._wake_rx(_loop(sim=True), 10.0) == 0
+
+
+def test_simulated_camera_lags_like_the_game():
+    # 0.25 s (the simulator's own default) made the car cut every curve 0.3 m further inside than the game's camera does
+    for name in ("simgta", "simgta-vcam"):
+        assert CameraSpec.by_name(profiles.get(name).sim_camera()).yaw_tau_s == profiles.SIM_CAM_LAG_S == 0.1

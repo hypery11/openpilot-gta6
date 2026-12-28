@@ -103,7 +103,7 @@ played offline in story mode.
   [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng). Hardware video decode, frames into shared memory, controller
   commands over UDP. Your physical controller always wins.
 - **opbridge** (`opbridge/`): makes the game look like a car to openpilot. Virtual camera with one picture every 50 ms,
-  as in a car, and the own car masked by its measured outline; speed and yaw from the video, minimap route following,
+  as in a car, its geometry fitted to the vehicle you drive, and the own car masked by its measured outline; speed and yaw from the video, minimap route following,
   vision emergency braking front and rear, stuck recovery (reverse while holding R3 to look back), and handling for
   being on foot or wanted by the police.
 - **openpilot**: comma.ai's driving model, planner and controls, running on the Mac with Metal.
@@ -128,15 +128,17 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.3, on openpilot 1.0)
+## Status (v0.4, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 198 recorded test drives on openpilot 1.0 (23 to 26 December 2026): **164 reached the destination (83%)**. Read it with
+- 202 recorded test drives on openpilot 1.0 (23 to 28 December 2026): **168 reached the destination (83%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
+- Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
+  geometry and speed follow; that was tried live with one lifted pickup (three drives) and a change back.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp for a traffic light and

@@ -32,6 +32,15 @@ fi
 if pgrep -f "opgta6.sim" >/dev/null; then
   echo "[simtest] a simulator is already running: stop it first" >&2; exit 1
 fi
+# Same driving model as on the console: big when it is installed (it reacts differently from the small one). OPGTA6_MODEL wins
+# shellcheck source=../scripts/opdir.sh
+source "$ROOT/scripts/opdir.sh"
+case "$OP" in /Volumes/opdev/*) "$ROOT/scripts/opdev_mount.sh" >/dev/null ;; esac
+if [ -z "${OPGTA6_MODEL:-}" ]; then
+  OPGTA6_MODEL=small
+  [ -f "$OP/openpilot/selfdrive/modeld/models/driving_tinygrad.big.pkl" ] && OPGTA6_MODEL=big
+fi
+export OPGTA6_MODEL
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/simtest.XXXXXX")"
 OPGTA6_E2E_LONG="$E2E" OPGTA6_PROFILE="$PROFILE" "$ROOT/opbridge/launch_op.sh" > "$OUT/op.log" 2>&1 &
 OP_PID=$!
@@ -50,7 +59,7 @@ for _ in $(seq 1 180); do
 done
 grep -q "openpilot longitudinal on" "$OUT/op.log" || { echo "[simtest] openpilot did not start (see $OUT/op.log)" >&2; exit 1; }
 sleep 3
-echo "[simtest] profile $PROFILE, e2e $E2E, ${DUR} s, cruise $CRUISE, sim extra '$SIM_EXTRA', run.py $* (logs $OUT)"
+echo "[simtest] profile $PROFILE, model $OPGTA6_MODEL, e2e $E2E, ${DUR} s, cruise $CRUISE, sim extra '$SIM_EXTRA', run.py $* (logs $OUT)"
 "$ROOT/opbridge/run.sh" --live --drive --cruise-kph "$CRUISE" --throttle-max 0.8 --engage-gate off --engage-delay-s 1.0 \
   --duration-s "$DUR" "$@" > "$OUT/run.log" 2>&1 || echo "[simtest] run.py exited non-zero (see $OUT/run.log)" >&2
 D="$(ls -td "$ROOT"/logs/opbridge_* | sed -n 1p)"
