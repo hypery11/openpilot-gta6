@@ -35,8 +35,8 @@ uv run python tools/fetch_openpilot_model.py || echo "(openpilot model download 
 if ls models/yolo/*.mlpackage >/dev/null 2>&1; then
   say "YOLO Core ML model already exists, skipping export"
 else
-  say "Exporting the YOLO Core ML model (downloads ultralytics + PyTorch, about 1 GB; you can also copy models/yolo/ from another Mac)"
-  uv run --with ultralytics python tools/export_yolo_coreml.py || echo "(YOLO export failed: the detector will be disabled, everything else works)"
+  say "Exporting the YOLO Core ML model (downloads PyTorch and ultralytics, about 1 GB; you can also copy models/yolo/ from another Mac)"
+  uv run python tools/export_yolo_coreml.py || echo "(YOLO export failed: openpilot will not engage without it, because nothing would brake for obstacles. Run this again later: uv run python tools/export_yolo_coreml.py)"
 fi
 
 say "Running unit tests"

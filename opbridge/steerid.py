@@ -227,85 +227,79 @@ class GainAdapter:
 
 
 @dataclass
-class TurnBiasConfig:
-    """Constant part of the steering error while openpilot is engaged: the car turns to one side against the request."""
-    # Time constant; 5-60 s tried, shorter ones weave when the gain is wrong as well. 2026-12-24 (D309): 12 -> 8 s. On banked
-    # roads the pull changes sign from one curve to the next (I-297 west of Millport: -1.3..-1.9 /km in the left curve, +1.0..+1.3
-    # after the right one, 20 s apart), and 12 s was too slow. Replay of 255 drives (5 s turning error) 0.663 -> 0.645, each
-    # of the 9 drives with a strong pull better; 6 s was better still but weaves 0.20 m in the closed-loop test (8 s: 0.08 m).
-    tau_s: float = 8.0
-    lag_s: float = 1.0  # the car follows the stick this much later
-    limit: float = 0.0008  # largest correction, 1/m
-    min_v: float = 8.0  # m/s; below: keep the value, do not learn
-    fade_v: float = 4.0  # m/s; the correction fades out between min_v and this speed
+class TurnLoopConfig:
+    """The car does what openpilot asks: compare its turn rate with what was sent, correct the difference at once."""
+    tau_s: float = 1.5  # how fast the difference is learned
+    # The car follows the stick 0.76-0.86 s later (273 drives). Assuming a little more costs nothing in the replay and keeps a
+    # car that turns 25 % too much from weaving even when it answers after 1.0 s
+    lag_s: float = 0.9
+    limit: float = 0.03  # largest correction, rad/s (0.5 m/s² at 60 km/h); 0.02 was reached in two of the first three live drives
+    # A truck passing close makes the camera odometry read a false turn of 0.13-0.16 rad/s for 0.8 s (2026-12-25, D333)
+    clip: float = 0.03  # one reading counts at most this much, rad/s
+    skip: float = 0.08  # ... and not at all beyond this
     max_yaw: float = 0.25  # rad/s; more is a collision or a wrong reading
+    min_v: float = 8.0  # m/s; below: keep the value, do not learn
+    fade_v: float = 4.0  # m/s; everything here fades out between min_v and this speed
     settle_s: float = 2.0  # after openpilot took over, before learning starts
-    # Part of the error that grows with the curve (2026-12-25, D323): on I-297 the car turned 20-30 % more than asked in
-    # curves of both directions (banked roads), and the constant part alone sat at its limit in left curves, then pushed the
-    # wrong way after the next right curve (D312). Learned only in curves of at least curve_min, fast, per drive.
-    # Replay of 200 drives (5 s turning error, as for tau_s): 0.644 -> 0.608, 113 drives better, 30 worse (D309/D317 worse,
-    # D306/D315/D318/D319 much better); 2 s was better still (0.601) but faster learning is riskier with the 1 s delay.
-    # Over 156 drives the learned value centres on 0 (quartiles -0.09 / +0.05), at the limit 4 % of the time.
-    curve_tau_s: float = 3.0  # 0 = off
-    curve_min: float = 0.0015  # 1/m
-    curve_limit: float = 0.2  # largest share of the request taken off or added
-    # 2026-12-25 (D333): a semi truck overtaking close on the left filled half the picture and openpilot's camera odometry read
-    # it as a 0.13-0.16 rad/s right turn for ~0.8 s at 30 km/h (stick: small left; the picture: straight). The error, 15-23 /km,
-    # was 20x the limit and filled the whole correction in 0.5 s; it then pushed the car 1.1-1.4 m left onto the lane line for
-    # 10 s, beside that truck. A real pull is 0.3-1.9 /km. Each reading now counts at most err_clip, and readings beyond
-    # err_skip (no car turns that far off its request) not at all. Closed-loop simulation with such a spike: 0.74 -> 0.28 m
-    # (0.98 -> 0.37 m when openpilot pulls back weakly), real pulls of 0.35 and 1.0 /km unchanged; causal replay of D333: the
-    # value at 12 s 0.77 -> 0.32 /km. Replay of 184 drives since 12-21 (which scores against the same odometry, false turns
-    # included): 0.511 -> 0.512. Live, 32 jumps of >= 0.4 /km within 1 s while driving in 281 drives.
-    err_clip: float = 0.003  # 1/m
-    err_skip: float = 0.010  # 1/m
+    speed_tau_s: float = 0.5  # smoothing of the model's own speed
+    speed_ratio: tuple[float, float] = (0.75, 1.35)  # model speed / our speed believed
 
 
-class TurnBias:
-    """What GainAdapter cannot see: it compares how request and turning vary, so a constant error stays. The car then runs along
-    one side of the lane, because only an offset makes openpilot ask for enough to balance it.
+class TurnLoop:
+    """openpilot corrects its steering in the same way (latcontrol_torque.py: what was asked one delay ago against what the car
+    does now), but its gains are made for cars that answer within 0.2-0.3 s; the game takes 0.8 s.
 
-    2026-12-20, D53-D60: the car turned up to 0.39 1/km more to one side than requested (our yaw rate agrees with the compass on
-    the minimap within 0.1), and this explains where it sat in the lane (correlation 0.80 over 183 windows of 10 s; D60:
-    0.43 m right of the middle, 9 % of the time on the line). Real cars have the same loop in the steering rack.
-    Replay: turning error over 5 s 0.66 -> 0.57 1/km, mean per drive 0.17 -> 0.02, none of 18 drives worse."""
+    Why: over 121 recorded drives (2026-12-28) two thirds of the lane offset came from the car not turning as asked, by only
+    0.05-0.2 m/s²; where it did, it was more than 0.6 m off the middle in 2 % of the time. Two causes, both handled here:
+    - Pull of the road, wrong steering table: the difference between the measured turn rate and what was sent.
+    - The model gives a lateral acceleration, openpilot divides it by our speed squared. The model worked it out with the speed it
+      sees itself (its camera odometry), so the turn rate it wants is acceleration / that speed, whatever errors our speed
+      estimate and the size of the picture have.
+    Replay of 158 drives against the slow integrator it replaces: error 66 -> 37 mm/s², 142 drives better, 11 worse."""
 
-    def __init__(self, cfg: TurnBiasConfig | None = None) -> None:
-        self.cfg = cfg or TurnBiasConfig()
+    def __init__(self, cfg: TurnLoopConfig | None = None) -> None:
+        self.cfg = cfg or TurnLoopConfig()
         self.reset()
 
     def reset(self) -> None:
-        self.value = 0.0  # 1/m, right positive: how much more than asked the car turns to the right
-        self.gain = 0.0  # share of the request the car turns too much in curves (both directions)
-        self.asked: deque = deque()
-        self.t0 = self.t_add = -1e9
+        self.value = 0.0  # rad/s, right positive: how much more the car turns than it was sent
+        self.ratio = 1.0  # model speed / our speed
+        self.sent: deque = deque()  # (time, turn rate sent)
+        self.t0 = self.t_out = self.t_add = -1e9
 
-    def add(self, t: float, k_req: float, yaw_rate: float | None, v: float) -> None:
-        """k_req: curvature openpilot wants (1/m, right positive); yaw_rate: measured (rad/s, left positive)."""
+    def _fade(self, v: float) -> float:
         c = self.cfg
-        if t - self.t_add > 1.0:  # openpilot was not driving: start again
+        return max(0.0, min(1.0, (v - c.fade_v) / (c.min_v - c.fade_v)))
+
+    def curvature(self, t: float, k_req: float, v_op: float, v: float, v_model: float | None) -> float:
+        """Curvature to send (1/m, right positive). k_req: openpilot's request; v_op: speed openpilot worked with; v: our speed;
+        v_model: speed the model sees itself (None = not known)."""
+        c = self.cfg
+        if t - self.t_out > 1.0:  # openpilot was not driving: start again
             self.reset()
             self.t0 = t
-        dt, self.t_add = min(t - self.t_add, 0.2), t
-        self.asked.append((t, float(k_req)))
-        while len(self.asked) > 1 and self.asked[1][0] <= t - c.lag_s:
-            self.asked.popleft()
-        if t - self.t0 < c.settle_s or v < c.min_v or yaw_rate is None or not math.isfinite(yaw_rate) or abs(yaw_rate) > c.max_yaw:
-            return
-        a = self.asked[0][1]
-        err = -yaw_rate / v - a
-        if abs(err) > c.err_skip:  # a wrong yaw reading (D333) or a slide, not the car's steering
-            return
-        # The request sent already contains the correction, so what is left is added up (not averaged)
-        if c.curve_tau_s > 0.0 and abs(a) > c.curve_min:
-            self.gain = min(c.curve_limit, max(-c.curve_limit, self.gain + max(-1.0, min(1.0, err / a)) * dt / c.curve_tau_s))
-        e = max(-c.err_clip, min(c.err_clip, err))
-        self.value = min(c.limit, max(-c.limit, self.value + e * dt / c.tau_s))
+        dt, self.t_out = min(max(0.0, t - self.t_out), 0.2), t
+        if v_model is not None and math.isfinite(v_model) and v > c.fade_v:
+            r = min(c.speed_ratio[1], max(c.speed_ratio[0], v_model / v))
+            self.ratio += (r - self.ratio) * min(1.0, dt / c.speed_tau_s)
+        f = self._fade(v)
+        rate = k_req * ((1.0 - f) * v + f * v_op * v_op / (self.ratio * max(v, 0.5))) - f * self.value
+        self.sent.append((t, rate))
+        return rate / max(v, 0.5)
 
-    def correction(self, v: float, k_req: float = 0.0) -> float:
-        """To subtract from openpilot's curvature (1/m); k_req: the curvature openpilot asks for now."""
+    def add(self, t: float, yaw_rate: float | None, v: float) -> None:
+        """yaw_rate: measured turn rate of the car (rad/s, left positive)."""
         c = self.cfg
-        return (self.value + self.gain * k_req) * max(0.0, min(1.0, (v - c.fade_v) / (c.min_v - c.fade_v)))
+        while len(self.sent) > 1 and self.sent[1][0] <= t - c.lag_s:
+            self.sent.popleft()
+        dt, self.t_add = min(max(0.0, t - self.t_add), 0.2), t
+        if (not self.sent or self.sent[0][0] > t - c.lag_s or t - self.t0 < c.settle_s or v < c.min_v or yaw_rate is None
+                or not math.isfinite(yaw_rate) or abs(yaw_rate) > c.max_yaw):
+            return
+        err = -yaw_rate - self.sent[0][1]
+        if abs(err) <= c.skip:
+            self.value += (max(-c.clip, min(c.clip, err)) - self.value) * dt / c.tau_s
+            self.value = max(-c.limit, min(c.limit, self.value))
 
 
 def gain_key(profile: str, deadzone: float, edge_below: float) -> str:

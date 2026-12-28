@@ -154,7 +154,7 @@ class ObjectDetector:
         path = Path(self.cfg.model_path) if self.cfg.model_path else find_model()
         if path is None or not path.exists():
             raise FileNotFoundError(
-                "YOLO Core ML model not found; run uv run --with ultralytics python tools/export_yolo_coreml.py first"
+                "YOLO Core ML model not found; run uv run python tools/export_yolo_coreml.py first"
             )
         self.model_path = path
         cu = getattr(ct.ComputeUnit, self.cfg.compute_units)

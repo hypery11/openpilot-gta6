@@ -9,7 +9,7 @@ import time
 from dataclasses import replace
 from opbridge.actuators import anti_deadzone
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad, stick_from_float, trigger_from_float
-from opbridge.supervisor import RED_GAP_S, cam_needs_reset
+from opbridge.supervisor import RED_GAP_S, ParkStop, cam_needs_reset
 from opbridge.turnassist import (route_is_behind, route_side)
 
 
@@ -220,33 +220,30 @@ class DriveMixin:
         self.path_curv = curv if active else 0.0
         thr = brk = steer = 0.0
         if active:
-            # The low-speed lateral gate (--lat-min-speed) suppresses steering from curvature noise just after moving off.
-            # It was 6 m/s until 2026-12-19 (1.5 only in navigation turns): below 14 km/h the stick was exactly 0, so in
-            # junctions and queues the car went straight whatever openpilot wanted. The present model is calm there: at
-            # 4-14 km/h it asks for 0.5 deg/s in the median, 13 deg/s in the 99th percentile (19,637 samples)
-            turning = self.turn is not None and self.turn.phase == "turn"
-            self.mapper.cfg.lat_min_speed = min(self.args.lat_min_speed, 1.5) if turning else self.args.lat_min_speed
-            self.mapper.cfg.lat_blend_mps = 1.0 if turning else 2.0
             ga = self.gain_adapt
             if ga is not None:
                 if self.gain_adapt_reset:
                     self.gain_adapt_reset = False
                     self.gain_adapt_said = None
                     ga.reset()  # car change
-                    if self.turn_bias is not None:
-                        self.turn_bias.reset()
+                    if self.turn_loop is not None:
+                        self.turn_loop.reset()
                     self.gain_memory.restart()
                 if self.ego_finder is not None and self.gain_memory.see(now, v, self.ego_finder.whole, ga):
                     print(f"[opbridge] same car as on an earlier drive (shape {self.gain_memory.shape:.2f}) -> steering gain "
                           f"starts at {[round(x, 2) for x in ga.scales]}", flush=True)
                 self.mapper.gain_scale = ga.scale(v)
-            tb = self.turn_bias
-            if tb is not None and fresh and self.vc_vy is not None and not self.human_torque:
-                tb.add(now, curv, self.vc_vy[1], v)
-            steer = self.mapper.steer(curv - (tb.correction(v, curv) if tb is not None else 0.0), v, 0.01)
-            if ga is not None and fresh and self.vc_vy is not None and v >= (self.mapper.cfg.lat_min_speed if turning else max(self.mapper.cfg.lat_min_speed, 6.0)) \
+            loop, sent = self.turn_loop, curv
+            if loop is not None:
+                if fresh and self.vc_vy is not None and not self.human_torque:
+                    loop.add(now, self.vc_vy[1], v)
+                sent = loop.curvature(now, curv, float(self.sm["carState"].vEgo) if self.sm.alive["carState"] else v, v,
+                                    self.co_v if self.co_v is not None and now - self.co_v_t < 0.3 else None)
+            self.k_sent = sent
+            steer = self.mapper.steer(sent, v, 0.01)
+            if ga is not None and fresh and self.vc_vy is not None and v >= max(self.mapper.cfg.lat_min_speed, 6.0) \
                     and abs(steer) < 0.95 * self.mapper.cfg.stick_max:
-                ga.add(now, curv, self.vc_vy[1], v)
+                ga.add(now, sent, self.vc_vy[1], v)
                 if ga.update(now):
                     self.gain_memory.save(ga)
                     sc = [round(x, 2) for x in ga.scales]
@@ -589,10 +586,15 @@ class DriveMixin:
         driver drives (assist on standby) we never brake their car."""
         if self.sender is None or not self.args.drive or not self.driving or self.v_abs < 1.0:
             return
-        steer = float(self.out[0])
-        t_end = time.monotonic() + min(5.0, 0.8 + self.v_abs / 3.0)
-        while time.monotonic() < t_end and self.v_abs >= 0.5:
+        steer, brk, stop = float(self.out[0]), 0.6, ParkStop()
+        while True:
+            now = time.monotonic()
+            with self.lock:
+                v = self.motion.m.v
+            if stop.update(now, v, self.v_abs if now - self.v_abs_t < 0.3 else None, brk):
+                break
             steer *= 0.9  # slowly center the steering
-            self.sender.send(Pad(lx=self._lx(steer), l2=trigger_from_float(0.6)), CMD_AUTOPILOT)
+            self.sender.send(Pad(lx=self._lx(steer), l2=trigger_from_float(brk)), CMD_AUTOPILOT)
+            self.out = (steer, 0.0, brk)  # the speed estimate goes by the pedals too
             time.sleep(0.05)
         print(f"[opbridge] parked before exit (speed {self.v_abs * 3.6:.0f} km/h)", flush=True)

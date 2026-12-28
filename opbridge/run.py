@@ -45,6 +45,7 @@ from openpilot.tools.sim.lib.simulated_sensors import SimulatedSensors  # noqa: 
 
 from opgta6.app.config import load_config  # noqa: E402
 from opgta6.control.recovery import StuckRecovery  # noqa: E402
+from opgta6.ipc.stopflag import StopFlag  # noqa: E402
 from opgta6.protocol import BTN_CIRCLE, BTN_CROSS, CMD_AUTOPILOT, Pad  # noqa: E402
 from opgta6.vision.camera_model import CameraModel  # noqa: E402
 from opgta6.vision.flow import FlowSpeedEstimator  # noqa: E402
@@ -95,7 +96,7 @@ from opbridge.mapstart import MapStart  # noqa: E402
 from opbridge.turnassist import (ForwardEnd, KeepAssist, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
                                  )
 from opbridge.frames import ChaseCam, FramePacker, VirtualCamera  # noqa: E402
-from opbridge.steerid import GainAdapter, GainMemory, SteerId, TurnBias, gain_key  # noqa: E402
+from opbridge.steerid import GainAdapter, GainMemory, SteerId, TurnLoop, gain_key  # noqa: E402
 from opgta6.paths import config_dir  # noqa: E402
 from opbridge.wrongway import LeftYellow, WrongWay, left_line_is_yellow  # noqa: E402
 from opbridge.state import (MotionEstimator, SpeedCrossCheck, gyro_from_camodo, imu_sensor_vectors,  # noqa: E402
@@ -127,7 +128,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.settings = S = settings if settings is not None else Settings()
         self.sup = S["supervisor"]  # decision timing (opbridge/supervisor.py; hot-reloadable)
         self.args = args
-        self.exit = threading.Event()
+        self.quit = StopFlag()  # asked to end: the car is braked to a stop first, the speed still being measured
+        self.exit = threading.Event()  # all threads end
         self.lock = threading.Lock()
         # profile: which one openpilot is running (state file written by launch_op.sh);
         # run.py must use the same one (consistent camera geometry and calibration pitch)
@@ -291,6 +293,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.frozen: tuple[float, float, float] | None = None  # (speed, steering, brake) when the picture froze
         # steering while braking to a stop (last steering before disengaging, slowly returned to center)
         self.stop_steer = 0.0
+        self.k_sent = 0.0  # curvature sent to the stick table while openpilot steers (1/m, right positive)
         self.path_curv = 0.0  # current path curvature (1/m, right positive): the AEB corridor bends along it
         self.op_was_active = False
         self.on_foot = False
@@ -315,6 +318,10 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                                                     pedals=S["pedals"], stick_slew_per_s=args.steer_slew,
                                                     steer_boost=args.steer_boost))
         S.pin("pedals.throttle_max", args.throttle_max, "--throttle-max / [run] throttle_max")
+        # The low-speed lateral gate suppresses steering from curvature noise just after moving off. It was 6 m/s until
+        # 2026-12-19: below 14 km/h the stick was exactly 0, so in junctions and queues the car went straight whatever
+        # openpilot wanted. The present model is calm there: at 4-14 km/h it asks for 0.5 deg/s in the median, 13 deg/s in
+        # the 99th percentile (19,637 samples)
         self.mapper.cfg.lat_min_speed = args.lat_min_speed
         # the adapter follows the route line itself (turns at intersections, after a
         # turn until a lane is visible, stopped at an intersection with no visible lane)
@@ -330,7 +337,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # online steering gain correction while openpilot is engaged (per speed band; reset on car change)
         self.gain_adapt = GainAdapter(S["gain_adapt"]) if args.lat_gain_adapt == "on" else None
         # the part of the steering error the gain cannot explain: the car pulls to one side
-        self.turn_bias = TurnBias(S["turn_bias"]) if args.lat_turn_bias == "on" else None
+        self.turn_loop = TurnLoop(S["turn_loop"]) if args.lat_turn_loop == "on" else None
         # ... and what was learned on earlier drives, if it looks like the same car
         self.gain_memory = GainMemory(None if self.profile.sim else config_dir() / "steer_gain.json",
                                       gain_key(self.profile.name, args.game_deadzone, self.mapper.cfg.lane_edge_below))
@@ -611,7 +618,9 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # throttle openpilot did not know → excessiveActuation locked out until restart
             from opgta6.ipc.udp import TelemetryReceiver
 
-            self.telem = TelemetryReceiver(takeover=True).start()
+            # The simulator has its own port: on the console's port, every controller tool used for the game stopped the
+            # simulator run, and a simulator run would have stopped a live drive (2026-12-28)
+            self.telem = TelemetryReceiver(port=self.profile.telem_port, takeover=True).start()
         if args.arm == "gesture" and self.sender is not None:
             S.pin("engage.arm_button", ARM_BUTTONS[args.arm_button], "--arm-button")
             self.arm_sw = EngageSwitch(S["engage"])
@@ -681,7 +690,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         engaged_once = False
         last_print = 0.0
         t_start = time.monotonic()
-        while not self.exit.is_set():
+        while not (self.exit.is_set() or self.quit.is_set()):
             now = time.monotonic()
             st = self.state
             st.cruise_button = 0
@@ -1487,8 +1496,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
     def shutdown(self) -> None:
         try:
             self._park()
-        except Exception:  # noqa: BLE001  finish normally even if parking fails
-            pass
+        except Exception as e:  # noqa: BLE001  finish normally even if parking fails
+            print(f"[opbridge] WARNING: the car was not braked to a stop: {e!r}", flush=True)
         self.exit.set()
         if self.sender is not None:
             for _ in range(3):
@@ -1531,8 +1540,8 @@ def main() -> None:
     args = ap.parse_args()
 
     br = GTA6Bridge(args, settings)
-    signal.signal(signal.SIGINT, lambda *_: br.exit.set())
-    signal.signal(signal.SIGTERM, lambda *_: br.exit.set())
+    signal.signal(signal.SIGINT, lambda *_: br.quit.set())
+    signal.signal(signal.SIGTERM, lambda *_: br.quit.set())
     br.run()
     sys.exit(br.exit_code)
 

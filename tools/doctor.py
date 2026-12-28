@@ -76,8 +76,8 @@ def main() -> None:
     line(OK if op.exists() else WARN, f"openpilot model {'OK' if op.exists() else 'missing'}",
          "" if op.exists() else "uv run python tools/fetch_openpilot_model.py")
     yolo = sorted((ROOT / "models" / "yolo").glob("*.mlpackage"))
-    line(OK if yolo else WARN, f"YOLO Core ML {': ' + yolo[0].name if yolo else 'missing'}",
-         "" if yolo else "uv run --with ultralytics python tools/export_yolo_coreml.py (or copy models/yolo/ from another Mac)")
+    line(OK if yolo else FAIL, f"YOLO Core ML{': ' + yolo[0].name if yolo else ' missing: openpilot will not engage (no emergency braking)'}",
+         "" if yolo else "uv run python tools/export_yolo_coreml.py (or copy models/yolo/ from another Mac)")
 
     print("Settings")
     for p, hint in (

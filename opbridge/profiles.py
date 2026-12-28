@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from opgta6 import protocol  # noqa: E402
 from opgta6.paths import config_dir  # noqa: E402
 from opbridge.frames import ChaseCam, VCamSpec, VirtualCamera  # noqa: E402
 
@@ -50,14 +51,12 @@ class Profile:
     ego_boxes: tuple = VirtualCamera.EGO_BOXES
     # starting chase camera pitch for the virtual camera (None = config); online calibration corrects it later
     src_pitch_deg: float | None = None
-    # openpilot steerActuatorDelay (published lateral delay = this + 0.2; modeld adds about 0.2 more → action_t).
-    # Differs per "car", like each openpilot car model: opbridge/fit.py
-    # measures the total "stick → camera yaw rate" delay L; use L − 0.4.
-    # GTA6 1.1–1.2 s (2026-11-21, user's 22-minute assisted drive:
-    # 1.10 s) → 0.8; simulator 0.85 s (2026-11-21 R30 curve run) → 0.45.
-    # With GTA's 0.8 the simulator has openpilot turn in 0.35 s early (3–4 m early
-    # at 10 m/s); in the R30 curve it cut into the inner lane and stayed there
-    steer_delay_s: float = 0.8
+    # openpilot steerActuatorDelay. openpilot 1.0 adds 0.2 s (lateralDelay) and 0.075 s (modeld) and asks the model for the
+    # turn it wants that far ahead, so this has to be the measured delay "stick -> the car really turns" - 0.2.
+    # GTA6: 0.76 s from the small stick to the turn of the road picture (2026-12-28, 158 recorded drives) -> 0.55. The old
+    # 0.8 asked for the turn of 1.075 s ahead: the car turned into and out of curves too early.
+    # Simulator: 0.50 s -> 0.30 (2026-12-28; 0.24 s too much there: centred 84 instead of 93 % of the time).
+    steer_delay_s: float = 0.55
     # Speed scale (= true chase camera height / the configuration's) of the vehicle all distances were tuned with. 0.80 = the small
     # car; another vehicle's chase camera is moved by its own scale / this one (opbridge/camheight.py)
     ref_scale: float = 1.0
@@ -96,12 +95,18 @@ class Profile:
             return "hood"
         return f"chase:h={cam.height_m:g},back={-cam.x_m:g},pitch={cam.pitch_deg:g},hfov={cam.hfov_deg:g},tau={SIM_CAM_LAG_S:g}"
 
+    @property
+    def telem_port(self) -> int:
+        """Where the state of the physical controller arrives. A program that binds a port stops the one that holds it, so the
+        simulator and the console must not share one."""
+        return SIM_TELEM_PORT if self.sim else protocol.TELEM_PORT
+
     def sim_args(self) -> list[str]:
         return ["--res", "1920x1080", "--camera", self.sim_camera(), "--shm", SIM_SHM, "--cmd-port", str(SIM_CMD_PORT),
                 "--telem-port", str(SIM_TELEM_PORT), "--gt-port", str(SIM_GT_PORT)]
 
 
-SIM_STEER_DELAY = 0.45  # see Profile.steer_delay_s
+SIM_STEER_DELAY = 0.30  # see Profile.steer_delay_s
 # How far the simulator's chase camera turns behind the car in a curve (s). Measured in GTA6 on 2026-12-27: the direction of
 # travel that openpilot's model itself feels, 15 curves of recorded drives: 0.09 s (95 %: 0.05-0.13). The minimap arrow shows
 # 0.40 s in 248 drives, but turning the picture by that much makes the model ask for too little (0.90x the real turn instead

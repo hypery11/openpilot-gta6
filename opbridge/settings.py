@@ -67,7 +67,7 @@ from opbridge.leadveto import LeadVetoConfig  # noqa: E402
 from opbridge.crossing import CrossConfig, SideConfig  # noqa: E402
 from opbridge.oncoming import OncomingConfig  # noqa: E402
 from opbridge.routeodo import CalibConfig  # noqa: E402
-from opbridge.steerid import GainAdaptConfig, SteerIdConfig, TurnBiasConfig  # noqa: E402
+from opbridge.steerid import GainAdaptConfig, SteerIdConfig, TurnLoopConfig  # noqa: E402
 from opbridge.supervisor import SupervisorConfig  # noqa: E402
 from opbridge.turnassist import FollowConfig, KeepConfig, TurnConfig  # noqa: E402
 from opbridge.wrongway import WrongWayConfig  # noqa: E402
@@ -90,7 +90,7 @@ SECTIONS: dict[str, type] = {
     "side_hold": SideConfig,  # a vehicle right beside us on the side route following turns to
     "steer_id": SteerIdConfig,  # steering delay / gain identification during route following
     "gain_adapt": GainAdaptConfig,  # steering gain correction while openpilot is engaged
-    "turn_bias": TurnBiasConfig,  # constant steering error to one side while openpilot is engaged
+    "turn_loop": TurnLoopConfig,  # the car turns as openpilot asks (pull of the road, wrong gain, wrong speed)
     "engage": EngageConfig,  # double-press Create to take over / hand back
     "picture": PictureConfig,  # when pictures go to openpilot, and the road moved to that moment
     "ego_finder": EgoFinderConfig,  # YOLO measures our own car's box (virtual camera mask)

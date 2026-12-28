@@ -5,15 +5,18 @@
 #   3. pull the LFS model files
 #   4. apply opbridge/patches/*.patch (camera geometry, lead veto, stop latch, macOS msgq poll, ...)
 #   5. build with scons (compiles the driving model for Metal on Apple Silicon)
-#   6. optional: download comma's "big" driving model (MIT, Hugging Face), verify its sha256, compile it for Metal
+#   6. optional: download one or both of comma's big driving models (MIT, Hugging Face), verify the sha256, compile for Metal
 #
 # Usage:
-#   scripts/setup_openpilot.sh [--dir PATH] [--big] [--jobs N] [--skip-deps] [--skip-build]
+#   scripts/setup_openpilot.sh [--dir PATH] [--big] [--springbok] [--jobs N] [--skip-deps] [--skip-build]
 #
 #   --dir PATH    where to put the checkout (default: $OPENPILOT_DIR, else ~/openpilot). The path must not contain
 #                 spaces: openpilot's build scripts do not quote paths. If your disk's name has spaces, see
 #                 scripts/opdev_mount.sh (a disk image mounted at /Volumes/opdev).
-#   --big         also fetch + compile the big driving model (766 MB download, ~10 min compile; launch with OPGTA6_MODEL=big)
+#   --big         also fetch + compile the big driving model we recommend (766 MB download, ~10 min compile; launch with
+#                 OPGTA6_MODEL=big). It is the one before openpilot 1.0's: on a dark motorway it braked hard without a
+#                 reason less often in our tests
+#   --springbok   also fetch + compile openpilot 1.0's own big model, "Springbok" (same size; OPGTA6_MODEL=springbok)
 #   --jobs N      parallel build jobs (default: all cores)
 #   --skip-deps   do not run openpilot's dependency installer (already done)
 #   --skip-build  stop after patching (useful to inspect the patches)
@@ -39,11 +42,15 @@ PATCH_SET=(
   ".:0008-openpilot-stop-latch.patch"
   ".:0009-openpilot-actuation-limits.patch"
 )
-BIG_URL="https://huggingface.co/commaai/openpilot_driving_models/resolve/main/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx"
+MODELS_URL="https://huggingface.co/commaai/openpilot_driving_models/resolve/main"
+BIG_URL="$MODELS_URL/f78ed37d-afad-4dbc-8050-40ea885eedde/12864/big_driving_supercombo.onnx"
 BIG_SHA256="404a18cfd86d29637d20c697dfde245bb47c666ae016730ab674c65f4d1e1aa4"
+SPRINGBOK_URL="$MODELS_URL/96459b27-133d-440c-9c50-3eb0f95bcb58/32768/big_driving_supercombo.onnx"
+SPRINGBOK_SHA256="833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"
 
 DIR="${OPENPILOT_DIR:-$HOME/openpilot}"
 BIG=0
+SPRINGBOK=0
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
 SKIP_DEPS=0
 SKIP_BUILD=0
@@ -51,10 +58,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2 ;;
     --big) BIG=1; shift ;;
+    --springbok) SPRINGBOK=1; shift ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -132,24 +140,28 @@ MD="$DIR/openpilot/selfdrive/modeld/models"
 [ -f "$MD/driving_tinygrad.pkl" ] || die "build did not produce $MD/driving_tinygrad.pkl"
 [ -f "$MD/driving_tinygrad.small.pkl" ] || cp "$MD/driving_tinygrad.pkl" "$MD/driving_tinygrad.small.pkl"
 
-# ---------------- 6. big model (optional) ----------------
-if [ "$BIG" = 1 ] && [ ! -f "$MD/driving_tinygrad.big.pkl" ]; then
-  ONNX="$DIR/.opgta6_big_driving_supercombo.onnx"
-  if [ ! -f "$ONNX" ] || [ "$(shasum -a 256 "$ONNX" | cut -d' ' -f1)" != "$BIG_SHA256" ]; then
-    say "Downloading the big driving model (766 MB)"
-    curl -fL --retry 3 -o "$ONNX.part" "$BIG_URL"
-    got="$(shasum -a 256 "$ONNX.part" | cut -d' ' -f1)"
-    [ "$got" = "$BIG_SHA256" ] || die "sha256 mismatch for the big model: $got"
-    mv "$ONNX.part" "$ONNX"
+# ---------------- 6. big models (optional) ----------------
+install_model() {  # <name> <url> <sha256>: becomes driving_tinygrad.<name>.pkl, which OPGTA6_MODEL=<name> loads
+  local name="$1" url="$2" sha="$3" got
+  local onnx="$DIR/.opgta6_${name}_driving_supercombo.onnx"
+  [ ! -f "$MD/driving_tinygrad.$name.pkl" ] || { echo "  = driving model '$name' (already compiled)"; return 0; }
+  if [ ! -f "$onnx" ] || [ "$(shasum -a 256 "$onnx" | cut -d' ' -f1)" != "$sha" ]; then
+    say "Downloading the driving model '$name' (766 MB)"
+    curl -fL --retry 3 -o "$onnx.part" "$url"
+    got="$(shasum -a 256 "$onnx.part" | cut -d' ' -f1)"
+    [ "$got" = "$sha" ] || die "sha256 mismatch for the driving model '$name': $got"
+    mv "$onnx.part" "$onnx"
   fi
-  say "Compiling the big model for Metal (same flags as openpilot's SConscript on macOS)"
+  say "Compiling '$name' for Metal (same flags as openpilot's SConscript on macOS)"
   # shellcheck disable=SC1091
   (cd "$DIR" && source .venv/bin/activate && \
     DEV=METAL HCQ_RUNTIME_DEV=CPU:CLANG JIT=2 HOME="$HOME" PYTHONPATH="$DIR/tinygrad_repo" \
-    python3 tinygrad_repo/examples/openpilot/compile_onnx.py "$ONNX" "$MD/driving_tinygrad.big.pkl" \
+    python3 tinygrad_repo/examples/openpilot/compile_onnx.py "$onnx" "$MD/driving_tinygrad.$name.pkl" \
       --out-of-band --benchmark-runs 1)
-fi
+}
+if [ "$BIG" = 1 ]; then install_model big "$BIG_URL" "$BIG_SHA256"; fi
+if [ "$SPRINGBOK" = 1 ]; then install_model springbok "$SPRINGBOK_URL" "$SPRINGBOK_SHA256"; fi
 
 say "Done: openpilot is ready in $DIR"
 echo "    export OPENPILOT_DIR=$DIR   # if it is not ~/openpilot"
-echo "    opbridge/launch_op.sh       # OPGTA6_MODEL=big opbridge/launch_op.sh for the big model"
+echo "    opbridge/launch_op.sh       # OPGTA6_MODEL=big (or springbok) opbridge/launch_op.sh for a big model"

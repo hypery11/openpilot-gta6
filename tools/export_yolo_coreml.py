@@ -2,9 +2,9 @@
 
 Usage (ultralytics/torch are needed only for the export; at runtime only coremltools is used):
 
-    uv run --with ultralytics python tools/export_yolo_coreml.py
-    uv run --with ultralytics python tools/export_yolo_coreml.py --imgsz 384 640 --max-det 100
-    uv run --with ultralytics python tools/export_yolo_coreml.py --model yolo11n --raw
+    uv run python tools/export_yolo_coreml.py
+    uv run python tools/export_yolo_coreml.py --imgsz 384 640 --max-det 100
+    uv run python tools/export_yolo_coreml.py --model yolo11n --raw
 
 Design notes:
 - The input is a float16 tensor (1, 3, H, W), BGR, 0..255 (not a Core ML ImageType), so the runtime needs no Pillow
@@ -12,8 +12,9 @@ Design notes:
 - YOLO26's one-to-one (end-to-end) head needs no NMS by design: top-k runs inside the model, output (1, max_det, 6)
   = [x1, y1, x2, y2, conf, cls] (input image pixel coordinates). That is "NMS inside the model".
 - YOLO11 or --raw: outputs raw predictions (1, 4+nc, N) [cx, cy, w, h, class scores…]; the runtime does NMS with cv2.
-- coremltools 9.0's torch frontend is incompatible with numpy ≥ 2.4 (apple/coremltools#2633);
-  when detected, this script re-runs itself with `uv run --with ultralytics --with "numpy<=2.3.5"` (pyproject/uv.lock untouched).
+- Fixed versions (PINS), fetched by re-running this script through `uv run --with …` (pyproject/uv.lock untouched): the ones
+  the detector of all our recorded drives was made with. torch 2.16 has no torch.jit.trace any more, and coremltools 9.0's
+  torch frontend does not work with numpy ≥ 2.4 (apple/coremltools#2633).
 - Output: models/yolo/<name>_<H>x<W>.mlpackage plus a .json with the same name (classes, input format, output format).
 """
 
@@ -27,26 +28,29 @@ import subprocess
 import sys
 import time
 import types
+from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "yolo"
 REEXEC_ENV = "OPGTA6_EXPORT_REEXEC"
+PINS = {"torch": "2.15.0", "ultralytics": "8.4.215", "numpy": "2.3.5"}
 
 
-def _numpy_too_new() -> bool:
-    import numpy as np
+def _pinned() -> bool:
+    """Are the pinned versions the ones running? (torch adds a build tag on some systems: 2.15.0+cpu)"""
+    try:
+        return all(metadata.version(p).split("+")[0] == v for p, v in PINS.items())
+    except metadata.PackageNotFoundError:
+        return False
 
-    major, minor = (int(x) for x in np.__version__.split(".")[:2])
-    return (major, minor) >= (2, 4)
 
-
-def _reexec_with_old_numpy() -> None:
-    uv = shutil.which("uv")
+def _reexec_pinned() -> None:
+    uv, pins = shutil.which("uv"), [f"{p}=={v}" for p, v in PINS.items()]
     if uv is None:
-        sys.exit('numpy is too new (coremltools#2633). Use instead: uv run --with ultralytics --with "numpy<=2.3.5" python tools/export_yolo_coreml.py')
-    cmd = [uv, "run", "--with", "ultralytics", "--with", "numpy<=2.3.5", "python", str(Path(__file__).resolve()), *sys.argv[1:]]
-    print("[export] numpy ≥ 2.4 breaks coremltools' torch conversion; re-running with numpy<=2.3.5…", flush=True)
+        sys.exit(f"uv not found (brew install uv). Without it, install {' '.join(pins)} and run this again")
+    cmd = [uv, "run", *(x for p in pins for x in ("--with", p)), "python", str(Path(__file__).resolve()), *sys.argv[1:]]
+    print(f"[export] running with {', '.join(pins)}", flush=True)
     env = dict(os.environ, **{REEXEC_ENV: "1"})
     env.pop("VIRTUAL_ENV", None)  # the outer uv's temporary environment; keeping it only makes the inner uv print warnings
     sys.exit(subprocess.call(cmd, cwd=str(ROOT), env=env))
@@ -135,8 +139,8 @@ def main() -> int:
     ap.add_argument("--no-verify", action="store_true", help="skip the comparison with the PyTorch output")
     args = ap.parse_args()
 
-    if _numpy_too_new() and not os.environ.get(REEXEC_ENV):
-        _reexec_with_old_numpy()
+    if not _pinned() and not os.environ.get(REEXEC_ENV):
+        _reexec_pinned()
 
     import numpy as np
     import torch

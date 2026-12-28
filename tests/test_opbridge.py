@@ -1850,15 +1850,28 @@ def test_speed_scale_is_stored_per_profile(tmp_path, monkeypatch):
 
 
 def test_profiles_publish_their_own_steer_delay():
-    """Steering delay, like openpilot's steerActuatorDelay, is a per-"car" parameter: the GTA chase camera is slow (1.1-1.2 s),
-    the simulator fast (0.85 s). Using the GTA value in the simulator -> openpilot turns early and cuts into the inner lane on the R30 bend."""
+    """Steering delay, like openpilot's steerActuatorDelay, is a per-"car" parameter: measured delay - 0.2 (openpilot adds that).
+    Too large a value makes openpilot turn early and cut into the inner lane (simulator, R30 bend; GTA6 with the old 0.8)."""
     from opbridge.profiles import PROFILES, get
 
-    assert get("gta-vcam").op_env()["OPGTA6_STEER_DELAY_PROFILE"] == "0.80"
-    assert get("gta").op_env()["OPGTA6_STEER_DELAY_PROFILE"] == "0.80"
+    assert get("gta-vcam").op_env()["OPGTA6_STEER_DELAY_PROFILE"] == "0.55"
+    assert get("gta").op_env()["OPGTA6_STEER_DELAY_PROFILE"] == "0.55"
     for name, p in PROFILES.items():
         if p.sim:
-            assert float(p.op_env()["OPGTA6_STEER_DELAY_PROFILE"]) < 0.8, name
+            assert float(p.op_env()["OPGTA6_STEER_DELAY_PROFILE"]) == 0.30, name
+
+
+def test_simulator_and_console_share_no_port():
+    """2026-12-28: the simulator's driver listened on the console's telemetry port; a controller tool used for the game took that
+    port over and ended two simulator runs. The other way round, a simulator run would have ended a live drive."""
+    from opbridge.profiles import PROFILES, SIM_CMD_PORT, SIM_GT_PORT, SIM_TELEM_PORT
+    from opgta6.protocol import CMD_PORT, TELEM_PORT
+
+    assert not {CMD_PORT, TELEM_PORT} & {SIM_CMD_PORT, SIM_TELEM_PORT, SIM_GT_PORT}
+    for name, p in PROFILES.items():
+        assert p.telem_port == (SIM_TELEM_PORT if p.sim else TELEM_PORT), name
+    src = (Path(__file__).resolve().parents[1] / "opbridge" / "run.py").read_text()  # importing it needs openpilot
+    assert src.count("TelemetryReceiver(") == src.count("TelemetryReceiver(port=self.profile.telem_port") == 1
 
 
 def test_panorama_sweeps_fill_the_wide_view():

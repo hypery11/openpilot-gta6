@@ -162,7 +162,7 @@ class CameraMixin:
             # Nav thread sample rate: 10 Hz when route following (the bridge drives itself), 5 Hz near an intersection
             # or stopped where there are no lanes, 2 Hz otherwise
             follow = self.turn is not None and self.turn.manual
-            nav_fast = self.turn is not None and (self.turn.phase in ("approach", "turn") or self.lost_lane_latched)
+            nav_fast = self.turn is not None and (self.turn.phase == "approach" or self.lost_lane_latched)
             if self.odo_q is not None and self.frame_id % (2 if follow else 4 if nav_fast else 10) == (1 if follow else 3):
                 try:
                     self.odo_q.put_nowait((time.monotonic(), nv12))

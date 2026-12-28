@@ -32,6 +32,10 @@ fi
 if pgrep -f "opgta6.sim" >/dev/null; then
   echo "[simtest] a simulator is already running: stop it first" >&2; exit 1
 fi
+# Without the detector there is no emergency braking and the bridge refuses to engage: a whole run at 0 km/h, "engaged 0 %"
+if ! ls "$ROOT"/models/yolo/*.mlpackage >/dev/null 2>&1 && [[ " $* " != *" --aeb off "* ]]; then
+  echo "[simtest] models/yolo is missing, openpilot would not engage: run scripts/setup_mac.sh, or uv run python tools/export_yolo_coreml.py" >&2; exit 1
+fi
 # Same driving model as on the console: big when it is installed (it reacts differently from the small one). OPGTA6_MODEL wins
 # shellcheck source=../scripts/opdir.sh
 source "$ROOT/scripts/opdir.sh"

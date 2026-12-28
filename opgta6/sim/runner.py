@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from ..ipc.shm import FrameRingWriter
+from ..ipc.stopflag import StopFlag
 from ..ipc.udp import CommandReceiver, TelemetrySender
 from ..types import bgr_to_nv12
 from .bridge import BridgeConfig, DelayLine, FakeBridge, FrameQueue, QueuedFrame
@@ -86,7 +87,7 @@ class RealtimeSim:
         self.dropped = 0
         self.resyncs = 0
         self.render_ms: deque[float] = deque(maxlen=600)
-        self._stop = threading.Event()
+        self._stop = StopFlag()
         self._shown: QueuedFrame | None = None
         self.summary: dict | None = None
         self.wall_s = 0.0

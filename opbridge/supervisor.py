@@ -512,6 +512,36 @@ class StandsUnderBrake:
 
 
 @dataclass
+class ParkStop:
+    """Braking to a stop when the program ends: is the car standing? Then L2 has to be let go, in this game it means reverse.
+
+    2026-12-28: the speed was not measured any more after the request to end, so the brake was held for a fixed time, up to 5 s.
+    In the simulator the car stands after about 2.7 s; L2 held longer is reverse in the game (D83). 532 of 602 logged endings
+    ran on such an old speed."""
+
+    delay_s: float = 0.45  # the pedal takes effect this late
+    stand_mps: float = 0.5
+    max_s: float = 6.0
+    _t0: float | None = None
+    _t: float = 0.0
+    _v0: float = 0.0
+    _dv: float = 0.0
+
+    def update(self, now: float, v: float, v_flow: float | None, brk: float) -> bool:
+        """v: speed estimate; v_flow: optical flow speed, None = no fresh one; brk: L2 being sent. True = let go."""
+        if self._t0 is None:
+            self._t0 = self._t = now
+            self._v0 = max(v, v_flow or 0.0)
+        if now - self._t0 > self.delay_s:
+            self._dv -= min(0.2, now - self._t) * pedal_decel(0.0, brk)  # negative = slowing down
+        self._t = now
+        if v_flow is None:  # not measured (dark road): go by the brake's known effect
+            return self._dv >= self._v0 or now - self._t0 > self.max_s
+        # a single zero from the flow right after the start of braking is not a stop
+        return (v_flow < self.stand_mps and self._dv >= 0.3 * self._v0) or now - self._t0 > self.max_s
+
+
+@dataclass
 class NoProgress:
     """openpilot holds on where it sees no lane, and the car gets nowhere → time to hand over to route following.
 

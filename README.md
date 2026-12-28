@@ -128,17 +128,22 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.4, on openpilot 1.0)
+## Status (v0.5, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 202 recorded test drives on openpilot 1.0 (23 to 28 December 2026): **168 reached the destination (83%)**. Read it with
+- 212 recorded test drives on openpilot 1.0 (23 to 28 December 2026): **178 reached the destination (84%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
   geometry and speed follow; that was tried live with one lifted pickup (three drives) and a change back.
+- Since v0.5 the steering allows for the game's real delay. The wheels touch a lane line 1.5% of the time (9 motorway
+  drives) instead of 6.8% (69 earlier drives on all kinds of roads); on the same two motorway curves 0 to 3% instead of
+  14 to 27%.
+- At night it sometimes slows down on an empty, unlit motorway. openpilot 1.0's own large model did so more strongly than
+  the one before it, so the older one stays the recommended one (`--big`); 1.0's can be installed with `--springbok`.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp for a traffic light and

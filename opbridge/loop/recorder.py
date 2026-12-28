@@ -160,8 +160,10 @@ class RecorderMixin:
             "fol": self.follower.info if self.turn is not None and self.turn.manual else None,
             # Route line: updated how many seconds ago, present or not,
             # point count (tells "no route" apart: unreadable vs stale)
-            "tbias": None if self.turn_bias is None else round(1000 * self.turn_bias.value, 3),
-            "tgain": None if self.turn_bias is None else round(self.turn_bias.gain, 3),  # TurnBias curve share
+            # TurnLoop: how much more the car turns than it was sent (1/km), model speed / ours, curvature sent (1/km)
+            "tbias": None if self.turn_loop is None else round(1000 * self.turn_loop.value / max(v, 1.0), 3),
+            "tspeed": None if self.turn_loop is None else round(self.turn_loop.ratio, 3),
+            "k_sent": round(1000 * self.k_sent, 3),
             "lga": None if self.gain_adapt is None else [round(x, 3) for x in self.gain_adapt.scales],
             "sid": None if self.steer_id.lag is None else [round(self.steer_id.lag, 2), round(self.steer_id.gain, 2),
                                                            round(self.steer_id.corr, 2), self.steer_id.n],

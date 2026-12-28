@@ -22,6 +22,8 @@ source "$OP/.venv/bin/activate"
 
 export PASSIVE="0" NOBOARD="1" SIMULATION="1" SKIP_FW_QUERY="1" FINGERPRINT="HONDA_CIVIC_2022"
 export BLOCK="${BLOCK:-},camerad,loggerd,encoderd,micd,logmessaged,manage_athenad,ui"
+# No chimes on this computer, whichever script starts openpilot (test runs): touch ~/.config/openpilot-gta6/no_sound
+if [ -e "$HOME/.config/openpilot-gta6/no_sound" ]; then BLOCK="$BLOCK,soundd"; fi
 # openpilot only goes onroad with > 2 % free space where it logs (hardwared "free_space", default ~/.comma on the
 # system disk). loggerd is blocked, so nothing is written there: measure this drive instead (2026-12-23 D172: system
 # disk at 1.6 % free -> "Startup blocked", no output from openpilot, run ended with exit 6)
@@ -35,12 +37,11 @@ for v in OPGTA6_PC_FOCAL OPGTA6_PITCH_DEG OPGTA6_RADAR_TO_CAMERA OPGTA6_LEAD_MIN
 done
 eval "$(cd "$ROOT" && python -m opbridge.profiles env "$PROFILE")"
 echo "[launch_op] profile $PROFILE: focal $OPGTA6_PC_FOCAL, pitch $OPGTA6_PITCH_DEG, radar_to_camera $OPGTA6_RADAR_TO_CAMERA, lead_min_x $OPGTA6_LEAD_MIN_X"
-# Delay: lagd only learns above 50 mph and caps at 0.65 s → unusable; published value = steerActuatorDelay + 0.2.
-# opbridge/fit.py (9 closed-loop runs): stick → camera yaw rate correlation peaks at 1.2 s (includes chase camera follow
-# lag) → 0.8 + 0.2 = 1.0 s (modeld adds LAT_SMOOTH 0.1 and frame delay
-# → action_t ≈ 1.2 s, which the model's action head takes as input)
-# Per-profile value (opbridge/profiles.py steer_delay_s: GTA 0.8, simulator 0.45); an explicit OPGTA6_STEER_DELAY wins
-export OPGTA6_STEER_DELAY="${OPGTA6_STEER_DELAY:-${OPGTA6_STEER_DELAY_PROFILE:-0.8}}"
+# Delay: lagd only learns above 50 mph and caps at 0.65 s -> not usable here; published value = steerActuatorDelay + 0.2.
+# openpilot 1.0 asks the model for the turn at lateralDelay + 0.075 s. Measured in GTA6 (2026-12-28, 158 recorded drives):
+# the car really turns 0.76 s after the stick -> 0.55 (the old 0.8 asked for the turn 1.075 s ahead).
+# Per-profile value (opbridge/profiles.py steer_delay_s: GTA 0.55, simulator 0.30); an explicit OPGTA6_STEER_DELAY wins
+export OPGTA6_STEER_DELAY="${OPGTA6_STEER_DELAY:-${OPGTA6_STEER_DELAY_PROFILE:-0.55}}"
 echo "[launch_op] steer actuator delay ${OPGTA6_STEER_DELAY} s (published lateral delay = +0.2 s)"
 export OPGTA6_LONG_DELAY="${OPGTA6_LONG_DELAY:-0.5}"
 # Lateral limits (patches/0009): openpilot follows ISO and caps lateral accel at 3 m/s² and lateral jerk at 5 m/s³
@@ -63,12 +64,12 @@ export OPGTA6_LEAD_VETO_FILE="${OPGTA6_LEAD_VETO_FILE:-/tmp/opgta6_lead_veto}"
 # Driving model: small = the pinned openpilot's built-in model (34M); big = comma's chestnut-class model (382M, compiled
 # to Metal with the same tinygrad, about 32 ms per frame on a Mac). Same input/output format; modeld
 # reads output slices from the pkl metadata, so only the file is swapped (APFS clone, instant).
-# Model files: $MD/driving_tinygrad.{small,big}.pkl (big: downloaded, checked and compiled by
-# scripts/setup_openpilot.sh --big)
+# Model files: $MD/driving_tinygrad.{small,big,springbok}.pkl (the last two: downloaded, checked and compiled by
+# scripts/setup_openpilot.sh --big / --springbok)
 export OPGTA6_MODEL="${OPGTA6_MODEL:-small}"
 MD="$OP/openpilot/selfdrive/modeld/models"
-# Any other name = a self-built model file driving_tinygrad.<name>.pkl (e.g. a newer big from Hugging Face)
-case "$OPGTA6_MODEL" in *[!A-Za-z0-9_-]*|"") echo "[launch_op] OPGTA6_MODEL must be small, big or a name of driving_tinygrad.<name>.pkl" >&2; exit 1 ;; esac
+# Any other name = a self-built model file driving_tinygrad.<name>.pkl
+case "$OPGTA6_MODEL" in *[!A-Za-z0-9_-]*|"") echo "[launch_op] OPGTA6_MODEL must be small, big, springbok or a name of driving_tinygrad.<name>.pkl" >&2; exit 1 ;; esac
 [ -f "$MD/driving_tinygrad.small.pkl" ] || cp -c "$MD/driving_tinygrad.pkl" "$MD/driving_tinygrad.small.pkl"
 [ -f "$MD/driving_tinygrad.$OPGTA6_MODEL.pkl" ] || { echo "[launch_op] missing $MD/driving_tinygrad.$OPGTA6_MODEL.pkl" >&2; exit 1; }
 cp -c "$MD/driving_tinygrad.$OPGTA6_MODEL.pkl" "$MD/driving_tinygrad.pkl"

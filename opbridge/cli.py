@@ -144,8 +144,8 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
     # (more conservative following); lane metrics on empty roads unchanged
     ap.add_argument("--lat-gain-adapt", choices=["on", "off"], default="on",
                     help="learn this vehicle's steering gain per speed band while openpilot steers (actual / requested curvature)")
-    ap.add_argument("--lat-turn-bias", choices=["on", "off"], default="on",
-                    help="correct a constant steering error to one side while openpilot steers (car pulls left or right)")
+    ap.add_argument("--lat-turn-loop", choices=["on", "off"], default="on",
+                    help="compare how the car turns with what openpilot asked and correct the difference")
     ap.add_argument("--vcam-bb", choices=["on", "off"], default="on",
                     help="virtual camera: draw YOLO-detected vehicles as upright planes instead of flattening them")
     ap.add_argument("--lost-lane-action", choices=["limit", "disengage"], default="limit",

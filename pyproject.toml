@@ -1,6 +1,6 @@
 [project]
 name = "openpilot-gta6"
-version = "0.4.0"
+version = "0.5.0"
 description = "openpilot drives a console game from pixels: PS5 Remote Play (or a camera filming the TV) on an Apple-silicon Mac"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -25,6 +25,8 @@ packages = ["opgta6"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# never load scripts named *_test.py from here: on 2026-12-28 a run over the whole folder executed one that overwrote a test file
+norecursedirs = [".*", "build", "dist", "node_modules", "venv", "*.egg", "scratch", "third_party", "logs", "media", "models"]
 addopts = "-q"
 
 [tool.ruff]

@@ -157,7 +157,7 @@ def main() -> int:
 
     model = args.model or str(find_model() or "")
     if not model or not Path(model).exists():
-        sys.exit("model not found; run uv run --with ultralytics python tools/export_yolo_coreml.py first")
+        sys.exit("model not found; run uv run python tools/export_yolo_coreml.py first")
     w, h = (int(v) for v in args.size.lower().split("x"))
     frame = _sample_frame(args.image, w, h)
     print(f"model {Path(model).name}  frames {w}x{h}  {args.n} frames per round × {args.repeat} rounds")
