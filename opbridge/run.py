@@ -50,7 +50,7 @@ from opgta6.protocol import BTN_CIRCLE, BTN_CROSS, CMD_AUTOPILOT, Pad  # noqa: E
 from opgta6.vision.camera_model import CameraModel  # noqa: E402
 from opgta6.vision.flow import FlowSpeedEstimator  # noqa: E402
 from opbridge.actuators import (  # noqa: E402
-    ActuatorConfig, ActuatorMapper, FlowDoubt, SpeedPredictor, SpeedTracker, yaw_to_steering_deg,
+    ActuatorConfig, ActuatorMapper, SpeedPredictor, SpeedTracker, yaw_to_steering_deg,
 )
 from opbridge import profiles  # noqa: E402
 from opbridge.aeb import Aeb, ParkedObstacleHandoff, SameObstacle  # noqa: E402
@@ -59,14 +59,13 @@ from opbridge.egocar import EgoCarFinder, StartPlace  # noqa: E402
 from opbridge.engage import BUTTONS as ARM_BUTTONS, EngageSwitch  # noqa: E402
 from opbridge.fuel import FuelLight  # noqa: E402
 from opbridge.hud import ADVISOR_PORT, HudSender, ViewSender  # noqa: E402
-from opbridge.leadveto import LeadVeto, write_veto  # noqa: E402
 from opbridge.minimap_dest import OffRoad  # noqa: E402
 from opbridge.navinstr import DistCheck  # noqa: E402
 from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
 from opbridge.picrate import PictureRate  # noqa: E402
 from opbridge.opready import wait_until_ready  # noqa: E402
-from opbridge.routeodo import RouteSpeedGuard, TrueSpeedRatio, SpeedScaleCalibrator, load_body, load_own_box, load_ratio, load_scale, stored  # noqa: E402
+from opbridge.routeodo import RouteSpeedGuard, SpeedScaleCalibrator, load_body, load_own_box, load_scale, stored  # noqa: E402
 from opbridge.camheight import CameraHeight, geometry  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
 from opbridge.redlight import LIGHT_M, GreenLight  # noqa: E402
@@ -99,7 +98,7 @@ from opbridge.frames import ChaseCam, FramePacker, VirtualCamera  # noqa: E402
 from opbridge.steerid import GainAdapter, GainMemory, SteerId, TurnLoop, gain_key  # noqa: E402
 from opgta6.paths import config_dir  # noqa: E402
 from opbridge.wrongway import LeftYellow, WrongWay, left_line_is_yellow  # noqa: E402
-from opbridge.state import (MotionEstimator, SpeedCrossCheck, gyro_from_camodo, imu_sensor_vectors,  # noqa: E402
+from opbridge.state import (MotionEstimator, SpeedSources, gyro_from_camodo, imu_sensor_vectors,  # noqa: E402
                             rot_pitch)
 from opbridge.cli import build_parser, game_deadzone  # noqa: E402
 from opbridge.cruise import CruiseSetter  # noqa: E402
@@ -186,17 +185,12 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.odo_q: queue.Queue | None = None
         self.calib: SpeedScaleCalibrator | None = None
         self.route_guard: RouteSpeedGuard | None = None  # catches a speed estimate that is far too low (unlit roads)
-        self.true_ratio: TrueSpeedRatio | None = None  # true speed / estimate of this vehicle, for the set speed
         self.route_floor: float | None = None  # the speed the route says we are at least doing (m/s), None = no objection
         if args.speed_calib == "on" and not args.replay and self.profile.vcam is not None:
             self.speed_scale = load_scale(pc.speed_scale, self.profile.name)
             self.calib = SpeedScaleCalibrator(self.speed_scale, S["route_calib"])
             if args.route_speed_guard == "on":
                 self.route_guard = RouteSpeedGuard()
-                self.true_ratio = TrueSpeedRatio(load_ratio(self.profile.name))
-                if self.true_ratio.ratio != 1.0:
-                    print(f"[opbridge] true speed was {self.true_ratio.ratio:.2f} x the estimate on the last drive -> set speed "
-                          f"{self.true_ratio.set_speed(args.cruise_kph)} km/h until measured again", flush=True)
             print(f"[opbridge] speed scale {self.speed_scale:.3f} (learning from the GPS route distance)", flush=True)
         # How high this vehicle's chase camera is (opbridge/camheight.py). geo_k: its height and distance / the configuration's
         self.cam_height: CameraHeight | None = None
@@ -282,11 +276,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.fwd_end = ForwardEnd()  # ends it early once the route is ahead or beside us again
         self.cam_reset_t = -1e9
         self.cam_off_t: float | None = None  # route following: camera off the car's rear since
-        # false-lead filter (opbridge/leadveto.py + patches/0007):
-        # seam-area leads not confirmed by YOLO → openpilot ignores them
-        self.lead_veto = LeadVeto(S["lead_veto"]) if args.lead_veto == "on" else None
-        self.veto_x = 0.0
-        self.veto_write_t = -1e9
         # disengaged while driving because the lane was lost / camera
         # drifted: brake to a stop until this time (no coasting)
         self.stop_until = -1e9
@@ -436,6 +425,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.ww_lines: list = []
         self.ww_dim: list = []  # the same with the detector for poor light, only for yellow_and_line
         self.ww_left: list = []  # yellow on the left by the looser test, only when ww_lines are all on the right
+        self.ww_white: list = []  # lines on the right dropped as white paint in coloured light, only for the log
         self.ww_both = False  # wrong side confirmed by yellow_and_line: until that is over, ww_lines holds ww_dim
         self.ww_t = -1e9
         self.left_yellow = LeftYellow()  # no lane change to the left next to a yellow line
@@ -472,10 +462,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.offroad = OffRoad()  # minimap: player arrow is off road (opbridge/minimap_dest.py)
         self.hud_seen_t = time.monotonic()  # last time the minimap player arrow was read (HUD visible)
         self.offroad_dis_t = -1e9  # last time openpilot was disengaged for "driving off road"
-        self.model_path = None  # (time, x, y): openpilot's path (modelV2.position), for the minimap look-ahead check
-        # (time, meters): how far ahead along the path the whole car would be on grass (None = never)
-        self.path_off = (-1e9, None)
-        self.path_off_since = None
         self.door_threat_t = -1e9  # last time someone was seen right by the car door (vision)
         self.door_threat_since = None
         self.escape_until = -1e9  # anti-carjacking: drive away until this time
@@ -557,10 +543,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.co_rot: np.ndarray | None = None  # model camera-odometry angular velocity (calib), sent back as the gyro
         self.co_v: float | None = None  # model camera-odometry forward speed (m/s)
         self.co_v_t = 0.0
-        self.speed_xc = SpeedCrossCheck(mode=getattr(args, "speed_xcheck", "fill"))
-        self.co_vstd: float | None = None
+        self.speeds = SpeedSources(self.profile.co_scale)
         self.v_flow_raw: float | None = None
-        self.flow_doubt = FlowDoubt()
         self.co_t = 0.0
         self.yaw_src = "flow"
         self.vc_vy: tuple[float, float] | None = None  # for virtual camera hole filling: (speed, yaw rate left positive)
@@ -707,7 +691,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.co_rot, self.co_t = np.array(list(co.rot), dtype=float), now
                 if len(co.trans) == 3:
                     self.co_v, self.co_v_t = float(co.trans[0]), now
-                    self.co_vstd = float(co.transStd[0]) if len(co.transStd) == 3 else None
                     self._autopitch(co, v, yaw, now)
             if fresh:
                 if self.co_rot is not None and now - self.co_t < 0.3:
@@ -880,34 +863,13 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 st.right_blinker = blink == "right"
                 # the "driver nudging the wheel" for a lane change
                 st.user_torque = self.human_torque or self.keep.torque(now)
-                kph = self.args.cruise_kph
-                self.cruise.target = self.turn.cruise_kph or (kph if self.true_ratio is None else self.true_ratio.set_speed(kph))
+                self.cruise.target = self.turn.cruise_kph or self.args.cruise_kph
             else:
                 st.user_torque = self.human_torque
             if self.sm.updated["modelV2"] and fresh and not self.map_start.waiting:
                 self._camera_height(now, v, yaw)
             if self.sm.updated["modelV2"]:
                 self._update_lane()
-                pos = self.sm["modelV2"].position
-                if len(pos.x) >= 2:
-                    self.model_path = (now, np.asarray(list(pos.x), float), np.asarray(list(pos.y), float))
-                if self.lead_veto is not None and self.aeb is not None and not self.vis_failed:
-                    md = self.sm["modelV2"]
-                    ld = md.leadsV3[0] if len(md.leadsV3) else None
-                    lead = None if ld is None else (float(ld.x[0]), float(ld.y[0]), float(ld.v[0]), float(ld.prob))
-                    o = self.aeb.obs
-                    vx = self.lead_veto.update(now, lead, float(self.sm["carState"].vEgo) if self.sm.alive["carState"] else v,
-                                               self.aeb.obs_t, None if o is None else o.gap_m)
-                    if vx > 0 and self.veto_x == 0:
-                        print(f"[opbridge] lead at {lead[0]:.1f} m not confirmed by YOLO (virtual-camera seam) -> "
-                              "openpilot ignores it", flush=True)
-                    self.veto_x = vx
-            if self.veto_x > 0 and now - self.veto_write_t >= 0.08:
-                try:
-                    write_veto(self.veto_x)
-                    self.veto_write_t = now
-                except OSError:
-                    pass
             # openpilot holding the lane steadily (engaged, aligned lane visible): measure "where
             # the route line is beside the car" now = route line position relative to the lane
             self.lane_hold = (bool(sd.active) and v > 3.0 and self.lane_src != "none" and self.lane_deg is not None
@@ -977,38 +939,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                     self.stop_steer = float(self.out[0])
                 print("[opbridge] minimap: off the road while openpilot drives -> disengage; route following back to the road",
                       flush=True)
-            # openpilot's path runs onto grass ahead (minimap look-ahead): disengage and brake before leaving the road,
-            # hand over to route following (2026-11-27 run 60: at an unmarked intersection it followed the model
-            # path onto the embankment under an overpass and into bushes; the off-road check beside the arrow
-            # only fires after the car has been on grass for 1 s, while the look-ahead saw it
-            # 1–2 s earlier). With lane lines visible it must persist a bit longer (on highways
-            # driving by the median, the minimap road width is off and single frames misfire). The
-            # arrow itself must be on the minimap's drawn road (≥ 40% road in the ring around it):
-            # at night the minimap's road is often a few meters off the car's real position, and once the arrow is "on
-            # grass" the look-ahead is not trustworthy either (replay of 2026-11-27
-            # run 16: without this condition, 23 false triggers in 15 minutes)
-            po_t, po_m = self.path_off
-            ring = self.offroad.last
-            leaving = (bool(sd.active) and not turning and v > 1.0 and po_m is not None and now - po_t < 0.5
-                       and po_m <= max(12.0, 2.5 * v) and ring is not None and ring[0] >= 0.4)
-            # default is log only (--path-check log): replay run 16 (night, winding country
-            # road) would false-trigger 21 times in 15 minutes; the 3D minimap's perspective
-            # is inaccurate beyond 10 m and its drawn road is often a few meters off.
-            # Run 60's real incident was caught 1–2 s before hitting the embankment
-            self.path_off_since = (self.path_off_since or now) if leaving and self.args.path_check != "off" else None
-            need = 0.3 if self.lane_src == "none" else 0.8
-            if self.path_off_since is not None and now - self.path_off_since >= need and not self.lost_lane_latched:
-                if self.args.path_check == "act":
-                    self.lost_lane_latched = True
-                    self.offroad_dis_t = now
-                    self.stop_until = now + self.sup.brake_hold_s
-                    self.stop_steer = float(self.out[0])
-                    print(f"[opbridge] minimap: openpilot's path leaves the road {po_m:.0f} m ahead -> disengage, brake; "
-                          "route following", flush=True)
-                elif now - getattr(self, "_path_off_said", -1e9) > 5.0:
-                    self._path_off_said = now
-                    print(f"[opbridge] minimap look-ahead: openpilot's path runs onto terrain {po_m:.0f} m ahead "
-                          f"(log only, v {v * 3.6:.0f} km/h, lanes {self.lane_src})", flush=True)
             # openpilot driving, held in place by AEB, and no lane visible (roadside
             # grass, parking lot, not queueing in a lane) → stopped obstacle:
             # hand over to route following (it reverses around). Does not happen in lane traffic jams (lane is visible)

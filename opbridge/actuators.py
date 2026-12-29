@@ -267,10 +267,9 @@ class SpeedTracker:
         return float(np.interp(self.cfg.lookahead_s, CONTROL_T[: len(speeds)], speeds))
 
     def step(self, v_plan: float, a_tgt: float, v: float, dt: float, a_meas: float | None = None,
-             v_goal: float | None = None, v_sure: bool = True) -> tuple[float, float]:
+             v_goal: float | None = None) -> tuple[float, float]:
         """v_plan: planned speed (only used as the reference starting point right after engaging);
-        a_tgt: planned acceleration; v: current speed; a_meas: measured acceleration (for kickdown);
-        v_sure: the speed estimate is backed by the optical flow (FlowDoubt)."""
+        a_tgt: planned acceleration; v: current speed; a_meas: measured acceleration (for kickdown)."""
         c = self.cfg
         dt = max(0.0, min(0.2, dt))
         if self.v_ref is None:
@@ -293,7 +292,7 @@ class SpeedTracker:
             self.launch_s = 0.0
             if v < c.stop_speed:
                 return 0.0, 0.0
-            if e > c.brake_err and v_sure:  # in a flow dropout the car is faster than the estimate: easing off would be wrong
+            if e > c.brake_err:
                 if a_tgt <= c.ease_accel or v < c.ease_min_mps:
                     return 0.0, 0.0
                 return min(self.throttle_max, self.i * min(1.0, (e - c.brake_err) / max(1e-3, c.ref_band - c.brake_err))), 0.0
@@ -325,24 +324,6 @@ class SpeedTracker:
         if a_meas is not None and c.accel_cap > 0 and a_meas > c.accel_cap:
             thr *= max(0.0, 1.0 - (a_meas - c.accel_cap) / max(c.accel_rolloff, 1e-3))
         return min(self.throttle_max, max(0.0, thr)), 0.0
-
-
-class FlowDoubt:
-    """Is the falling speed estimate real? On dark roads the optical flow drops to 0 while the car keeps its speed, and the estimate
-    sinks with it (2026-12-20, D40: nine "dips" from 31 to 3-20 km/h under full throttle, none of them real).
-    In doubt for hold_s after a missing flow value or one below ratio x the estimate. ratio 0.25, not more: in a real hard slow-down
-    the flow runs ahead of the estimate (D31: 15 against 25 km/h); recorded: sure 67-100 % of five real slow-downs, 0 % of seven of eight dips."""
-
-    def __init__(self, ratio: float = 0.25, v_min: float = 3.0, hold_s: float = 0.5) -> None:
-        self.ratio, self.v_min, self.hold_s = ratio, v_min, hold_s
-        self.t = -1e9
-
-    def see(self, t: float, flow: float | None, v: float) -> None:
-        if v > self.v_min and (flow is None or flow < self.ratio * v):
-            self.t = t
-
-    def sure(self, t: float) -> bool:
-        return t - self.t >= self.hold_s
 
 
 @dataclass

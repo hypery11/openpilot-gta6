@@ -10,7 +10,7 @@ import math
 import numpy as np
 from opbridge.camheight import WIDTH_K, geometry
 from opbridge.profiles import VCAM
-from opbridge.routeodo import SpeedScaleCalibrator, save_body, save_own_box, save_ratio, save_scale
+from opbridge.routeodo import SpeedScaleCalibrator, save_body, save_own_box, save_scale
 from opbridge.steerid import SteerId
 
 
@@ -102,12 +102,8 @@ class CalibMixin:
             old, self.speed_scale = self.speed_scale, s
             if self.calib is not None:
                 self.calib = SpeedScaleCalibrator(s, self.calib.cfg)
-            if self.true_ratio is not None:
-                self.true_ratio.ratio = 1.0  # the scale is right now; the correction of the set speed would count it twice
-                self.true_ratio.reset()
         if keep:
             save_scale(s, self.profile.name)
-            save_ratio(1.0, self.profile.name)
             save_own_box(None, self.profile.name)  # the other vehicle's; this one's follows when it is measured
         k = geometry(s, self.profile.ref_scale)
         self.geo_want = k if k != self.geo_k else None

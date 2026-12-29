@@ -57,10 +57,6 @@ echo "[launch_op] lateral limits: ${OPGTA6_MAX_LAT_ACCEL:-3.0} m/s^2, jerk ${OPG
 # keeps asking to slow down while moving in the chase view → stop-and-go);
 # 2 = used while moving; when stopped, only joins in on a clear stop (use in daytime to stop at red lights)
 export OPGTA6_E2E_LONG="${OPGTA6_E2E_LONG:-0}"
-# False-lead veto (patches/0007 + opbridge/leadveto.py): run.py confirms vision
-# leads with YOLO; unconfirmed seam false leads are written to this file
-export OPGTA6_LEAD_VETO_FILE="${OPGTA6_LEAD_VETO_FILE:-/tmp/opgta6_lead_veto}"
-
 # Driving model: small = the pinned openpilot's built-in model (34M); big = comma's chestnut-class model (382M, compiled
 # to Metal with the same tinygrad, about 32 ms per frame on a Mac). Same input/output format; modeld
 # reads output slices from the pkl metadata, so only the file is swapped (APFS clone, instant).

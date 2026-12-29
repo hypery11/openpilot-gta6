@@ -63,7 +63,6 @@ from opbridge.camheight import CameraHeightConfig  # noqa: E402
 from opbridge.egocar import EgoFinderConfig  # noqa: E402
 from opbridge.engage import EngageConfig  # noqa: E402
 from opbridge.frames import PictureConfig  # noqa: E402
-from opbridge.leadveto import LeadVetoConfig  # noqa: E402
 from opbridge.crossing import CrossConfig, SideConfig  # noqa: E402
 from opbridge.oncoming import OncomingConfig  # noqa: E402
 from opbridge.routeodo import CalibConfig  # noqa: E402
@@ -81,7 +80,6 @@ SECTIONS: dict[str, type] = {
     "follow": FollowConfig,  # the adapter's own GPS line following
     "turn": TurnConfig,  # navigation turn assist
     "keep": KeepConfig,  # keep left / keep right (lane change)
-    "lead_veto": LeadVetoConfig,  # close leads not confirmed by YOLO → openpilot ignores them
     "autopitch": AutoPitchConfig,  # online chase camera pitch calibration for the virtual camera
     "camera_height": CameraHeightConfig,  # another vehicle with a higher or lower chase camera, from the lane width
     "wrong_way": WrongWayConfig,  # wrong-way detection (yellow line on the right)

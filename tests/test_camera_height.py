@@ -167,7 +167,6 @@ def _bridge(monkeypatch, tmp_path, scale, body, profile="gta-vcam"):
     b.profile, b.chase = p, p.chase()
     b.packer = VirtualCamera(b.chase, p.vcam)
     b.speed_scale, b.calib = scale, ro.SpeedScaleCalibrator(scale)
-    b.true_ratio = ro.TrueSpeedRatio(1.5)
     b.cam_height = CameraHeight(scale, None, body)
     b.geo_k, b.geo_want, b.chase_ref = 1.0, None, p.chase()
     b.rec_phase, b.on_foot, b.ap_skip_until, b.gain_adapt_reset = "", False, 0.0, False
@@ -194,7 +193,6 @@ def test_a_change_to_the_pickup_changes_speed_picture_and_memory(monkeypatch, tm
     assert b.speed_scale == b.calib.scale == pytest.approx(1.30, abs=0.02)
     assert b.geo_k == pytest.approx(b.speed_scale / 0.80)
     assert b.chase.height_m == pytest.approx(3.1 * b.geo_k) and b.chase.x_m == pytest.approx(-9.6 * b.geo_k)
-    assert b.true_ratio.ratio == 1.0 == ro.load_ratio(), "the old correction would count the height twice"
     assert ro.stored("gta-vcam") == pytest.approx(b.speed_scale, abs=1e-3) and ro.load_body("gta-vcam") == 0.161
     assert b.gain_adapt_reset
 

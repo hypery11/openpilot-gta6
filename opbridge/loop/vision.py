@@ -172,8 +172,6 @@ class VisionMixin:
                         self.ap_reset_why = "back in a vehicle"
                         self.steer_id_reset = True  # steering characteristics may differ too
                         self.gain_adapt_reset = True
-                        if self.true_ratio is not None:
-                            self.true_ratio.reset()
                         if self.cam_height is not None:
                             self.cam_height.reset(self.speed_scale)
                             self.cam_height.body_now = None
@@ -278,7 +276,9 @@ class VisionMixin:
                                   for d in dets if d.name in ("car", "truck", "bus", "person", "motorcycle", "bicycle")]
                         view = (bgr, self.chase.hfov_deg, self.chase.height_m, self.chase.x_m, pitch, ego_bb, self.arrow_deg)
                         self.ww_dim = yellow_lines_dim(*view, cfg=self.wrongway.cfg, exclude=others)
-                        lines = self.ww_dim if self.ww_both else yellow_lines(*view, self.wrongway.cfg, exclude=others)
+                        self.ww_white = []
+                        lines = self.ww_dim if self.ww_both else yellow_lines(*view, self.wrongway.cfg, exclude=others,
+                                                                              white=self.ww_white)
                         c = self.wrongway.cfg
                         # yellow only on the right: is there yellow paint on the left after all (looser test)? Then we are
                         # right of the centre line and a white line was read as yellow (D231, WrongWayConfig.left_relaxed)

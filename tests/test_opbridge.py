@@ -161,18 +161,6 @@ def test_gyro_from_camodo_matches_locationd_device_frame():
     assert abs(yaw_left + 0.15) < 1e-12  # right turn -> left-positive yaw rate is negative
 
 
-def test_speed_cross_check_replaces_flow_outliers():
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck()
-    for _ in range(30):
-        assert cc.check(10.0, 8.0) == 10.0  # consistent: learns a ratio of 0.8
-    assert abs(cc.ratio() - 0.8) < 1e-9
-    assert abs(cc.check(3.5, 8.0) - 10.0) < 1e-9  # optical flow drops to 3.5 -> use 8.0 / 0.8 instead
-    assert cc.check(None, 8.0) == 10.0  # optical flow failed -> converted from odometry
-    assert cc.check(10.5, None) == 10.5  # no odometry -> use optical flow as is
-
-
 def test_mild_decel_keeps_partial_throttle():
     m = ActuatorMapper()
     thr, brk = m.pedals(-0.5, 8.0)  # mild deceleration: less throttle, but not released (engine braking is too strong)
@@ -891,38 +879,6 @@ def test_send_pacer_never_sends_two_frames_back_to_back():
     assert gaps[0] == 0.0
     assert all(g >= 0.048 - 1e-9 for g in gaps[1:]), gaps
     assert abs(gaps[3] - 0.048) < 1e-9  # no catching up after the stall: the next frame is still 48 ms later
-
-
-def test_lead_veto_drops_only_unconfirmed_seam_leads(tmp_path):
-    """The virtual camera's fill-area seam is seen as "a car ~11 m ahead at our speed": veto it when YOLO does not see one; do not veto when YOLO sees it or it is a real stopped car."""
-    import time
-
-    from opbridge.leadveto import LeadVeto, write_veto
-
-    lv = LeadVeto()
-    seam = (11.5, 0.4, 5.0, 0.8)  # x, y, v, prob
-    # YOLO fresh, nothing on the path: veto only after 0.4 s
-    assert lv.update(0.0, seam, 5.0, 0.0, None) == 0.0
-    assert lv.update(0.3, seam, 5.0, 0.3, None) == 0.0
-    mx = lv.update(0.5, seam, 5.0, 0.5, None)
-    assert abs(mx - 14.5) < 1e-9 and lv.count == 1
-    # YOLO sees a car at 8 m -> the lead is real, lift the veto immediately
-    assert lv.update(0.6, seam, 5.0, 0.6, 8.0) == 0.0
-    # a real stopped car (we do 5 m/s, lead 0) -> not the seam
-    for t in (1.0, 1.5, 2.0):
-        assert lv.update(t, (11.0, 0.0, 0.0, 0.9), 5.0, t, None) == 0.0
-    # distant lead (30 m), low-probability lead, stale YOLO result -> no veto
-    for t in (3.0, 3.5, 4.0):
-        assert lv.update(t, (30.0, 0.0, 5.0, 0.9), 5.0, t, None) == 0.0
-    for t in (5.0, 5.5, 6.0):
-        assert lv.update(t, (11.0, 0.0, 5.0, 0.2), 5.0, t, None) == 0.0
-    for t in (7.0, 7.5, 8.0):
-        assert lv.update(t, seam, 5.0, t - 1.0, None) == 0.0
-    # file format: openpilot's opgta6_veto.py reads "<monotonic> <max_x>"
-    p = str(tmp_path / "veto")
-    write_veto(14.5, p)
-    t, x = open(p).read().split()
-    assert abs(float(x) - 14.5) < 1e-9 and abs(time.monotonic() - float(t)) < 1.0
 
 
 def test_autopitch_corrects_within_bounds_and_resets():
@@ -2130,127 +2086,6 @@ def test_speed_predictor_stops_the_cruise_surge_on_the_bench():
         on = sim.run(SpeedTrackConfig(), predict=SpeedPredictConfig(), alpha=alpha, beta=beta, **flat)
         assert off["sd"] > 3.0  # the lags make the loop surge (real drives: sd 4.7 km/h)
         assert on["sd"] < 0.5 * off["sd"] and abs(on["mean"] - 60.0) < 2.0
-
-
-def test_strict_speed_crosscheck_ignores_a_jumpy_odometry():
-    from opbridge.state import SpeedCrossCheck
-
-    legacy, strict = SpeedCrossCheck(mode="legacy"), SpeedCrossCheck(mode="strict")
-    for cc in (legacy, strict):
-        for _ in range(30):  # agreeing samples: ratio odometry/flow = 0.875
-            assert cc.check(16.0, 14.0, 0.3) == 16.0
-    # a single odometry spike (82 km/h on a steady 58 km/h drive) while the flow is fine
-    assert legacy.check(16.0, 22.8, 0.3) != 16.0  # legacy takes the odometry value
-    before = strict.rejected  # (the first few frames are rejected while its own history fills up)
-    assert strict.check(16.0, 22.8, 0.3) == 16.0  # strict: the odometry jumped against its own last frames
-    assert strict.rejected == before + 1
-    # odometry with a large own uncertainty is never used
-    s2 = SpeedCrossCheck(mode="strict")
-    for _ in range(30):
-        s2.check(16.0, 14.0, 0.3)
-    assert s2.check(30.0, 14.0, 2.5) == 30.0
-    # a real flow outlier with a steady, confident odometry is still replaced
-    s3 = SpeedCrossCheck(mode="strict")
-    for _ in range(30):
-        s3.check(16.0, 14.0, 0.3)
-    assert abs(s3.check(30.0, 14.0, 0.3) - 16.0) < 0.5
-    assert SpeedCrossCheck(mode="off").check(30.0, 14.0, 0.3) == 30.0
-
-
-def test_speed_fill_never_overrides_flow():
-    """2026-12-19: on a sunny highway the odometry read ~5x the true speed for 90 s; legacy replaced the correct flow with it."""
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck(mode="fill")
-    for _ in range(50):
-        assert cc.check(16.0, 12.0, 0.3) == 16.0
-    for _ in range(50):
-        assert cc.check(3.5, 14.0, 0.3) == 3.5  # flow says slow, odometry says fast: keep the flow
-    assert cc.replaced == 0
-    # flow drops out: follow the odometry's relative change from the last moments, not its (wrong) scale
-    assert abs(cc.check(None, 14.0, 0.3) - 3.5) < 1e-6
-    assert abs(cc.check(None, 7.0, 0.3) - 1.75) < 1e-6
-    assert cc.check(None, 70.0, 0.3) <= 2 * 3.5 + 1.0  # an odometry spike cannot run away
-    assert cc.filled == 3
-
-
-def test_speed_fill_without_history_or_odometry():
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck(mode="fill")
-    assert cc.check(None, 14.0, 0.3) is None  # nothing to relate the odometry to yet
-    assert cc.check(5.0, None) == 5.0
-    for _ in range(30):
-        cc.check(0.0, 0.1, 0.3)  # standing still
-    assert cc.check(None, 0.1, 0.3) == 0.0
-    assert cc.check(None, None) is None
-
-
-def test_speed_carries_on_while_the_flow_is_mostly_missing():
-    """2026-12-20, D54: one flow value in ten, 5-11 m/s at a true 20; the estimate fell from 59 to 41 km/h under throttle."""
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck(mode="fill")
-    for _ in range(19):
-        assert cc.carry_on(16.0, 16.0, 0.36, 0.0, 0.05) is None  # less than a second of history
-    for _ in range(14):
-        assert cc.carry_on(None, 16.0, 0.36, 0.0, 0.05) is None  # a short gap is the odometry's job
-    for i in range(40):
-        got = cc.carry_on(6.0 if i % 10 == 0 else None, 16.0, 0.36, 0.0, 0.05)
-    assert abs(got - 16.0) < 0.05  # the few wrong flow values do not count; this throttle just keeps the speed
-    for _ in range(40):
-        got = cc.carry_on(None, 16.0, 0.7, 0.0, 0.05)
-    assert 16.1 < got < 16.3  # more throttle: faster (D56: held at 54 km/h, really 75)
-    assert cc.carry_on(None, 16.0, 0.0, 0.5, 0.05) < 16.0  # our own brakes slow it down
-    assert cc.carry_on(None, 0.1, 0.0, 0.9, 0.2) == 0.0 and cc.carry_on(None, None, 0.0, 0.0, 0.05) is None
-    for _ in range(6):
-        got = cc.carry_on(9.0, 16.0, 0.0, 0.0, 0.05)
-    assert got is None  # the flow is back
-    assert all(SpeedCrossCheck(mode=m).carry_on(None, 16.0, 0.0, 0.0, 0.05) is None for m in ("legacy", "strict", "off"))
-
-
-def test_a_flow_near_zero_under_throttle_counts_as_missing():
-    """2026-12-21, D107 at night: the flow read about 0 in half the frames for 6 s at a true ~60 km/h, the estimate sank to 1 m/s at
-    the throttle limit; openpilot pushed throttle 0.5 and steered for walking pace, the car left the road. Replayed on 112 drives
-    (scratch/op10/speed_doubt.py): dips (true > 8 m/s read below half) 63 -> 32, > 25 % too low 11.6 -> 9.9 %."""
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck(mode="fill")
-    assert cc.doubt(0.3, 12.0, 0.3, 0.0, True) is None  # on the throttle: the car cannot be that slow
-    assert cc.doubt(0.3, 12.0, 0.0, 0.0, True) == 0.3  # coasting: it may be
-    assert cc.doubt(0.3, 12.0, 0.3, 0.2, True) == 0.3  # braking: it may be
-    assert cc.doubt(0.3, 12.0, 0.3, 0.0, False) == 0.3  # not driving (openpilot off, recovery)
-    assert cc.doubt(0.3, 2.0, 0.5, 0.0, True) == 0.3  # moving off: the estimate is too low to judge
-    assert cc.doubt(7.0, 12.0, 0.3, 0.0, True) == 7.0  # low, but not that low
-    assert cc.doubt(None, 12.0, 0.3, 0.0, True) is None and cc.doubt(0.3, None, 0.3, 0.0, True) == 0.3
-    assert cc.doubted == 1
-    # D299 (2026-12-24, dawn, downhill): 6.0 m/s at an estimate of 16.4 under throttle was taken and the estimate sank to 44 km/h
-    # while the car went 77-90; since then half the estimate is the line (replayed on 282 drives)
-    assert cc.doubt(6.0, 16.4, 0.33, 0.0, True) is None
-    assert cc.doubt(4.5, 17.6, 0.28, 0.0, True) is None
-    assert cc.doubted == 3
-    assert all(SpeedCrossCheck(mode=m).doubt(0.3, 12.0, 0.3, 0.0, True) == 0.3 for m in ("legacy", "strict", "off"))
-
-
-def test_a_negative_flow_under_throttle_is_not_a_standstill():
-    """2026-12-25, D349 standing start: a tanker passing on the left made the flow read -8..-13 m/s while the car went 8-11 m/s;
-    the estimate was still under 3 m/s, so the values went through and were clamped to 0, openpilot steered for walking pace and
-    the car swerved onto the edge line. Replayed on 333 drives (scratch/op10/speed_negflow.py): 6 better, 0 worse."""
-    from opbridge.state import SpeedCrossCheck
-
-    cc = SpeedCrossCheck(mode="fill")
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=0.24) == 4.7  # moving off: the odometry instead
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True) is None  # no fresh odometry: missing
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=2.5) is None  # unsteady odometry: missing
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=-0.3, v_co_std=0.1) == 0.0  # odometry says standing: standing
-    assert cc.doubt(-9.0, 12.0, 0.45, 0.0, True, v_co=12.0, v_co_std=0.2) is None  # at speed: missing as before
-    assert cc.negs == 5
-    assert cc.doubt(-0.5, 0.4, 0.45, 0.0, True, v_co=4.7, v_co_std=0.2) == -0.5  # small negatives: flow noise at rest
-    assert cc.doubt(-10.7, 0.4, 0.0, 0.0, True, v_co=4.7) == -10.7  # no throttle (rolling back, reversing): as it is
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.2, True, v_co=4.7) == -10.7  # braking
-    assert cc.doubt(-10.7, 0.4, 0.45, 0.0, False, v_co=4.7) == -10.7  # not driving (recovery reverses with R3 held)
-    assert cc.negs == 5
-    assert all(SpeedCrossCheck(mode=m).doubt(-10.7, 0.4, 0.45, 0.0, True, v_co=4.7) == -10.7 for m in ("legacy", "strict", "off"))
 
 
 def _route_guard_run(true_v, est_v, seconds=20.0, misread=None, jump_at=None, a_pedals=lambda t: 0.0):

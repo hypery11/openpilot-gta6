@@ -101,6 +101,14 @@ class Profile:
         simulator and the console must not share one."""
         return SIM_TELEM_PORT if self.sim else protocol.TELEM_PORT
 
+    @property
+    def co_scale(self) -> float:
+        """What openpilot reads as its speed / the true speed. In the simulator, whose camera is known exactly, its model reads 0.94
+        (2026-12-29, two runs: 0.936, 0.948). The configuration takes GTA's chase camera for 1 / ref_scale higher than it is, so
+        everything looks that much larger and faster: 0.94 / 0.80 = 1.17, as measured on 18 recorded drives (1.166). Following the
+        scale learned from the GPS distance instead brings its noise in: mean error 3.0 -> 3.6 km/h."""
+        return 0.94 / self.ref_scale
+
     def sim_args(self) -> list[str]:
         return ["--res", "1920x1080", "--camera", self.sim_camera(), "--shm", SIM_SHM, "--cmd-port", str(SIM_CMD_PORT),
                 "--telem-port", str(SIM_TELEM_PORT), "--gt-port", str(SIM_GT_PORT)]

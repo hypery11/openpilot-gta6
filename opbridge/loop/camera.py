@@ -112,25 +112,16 @@ class CameraMixin:
             if v is not None:
                 self.v_abs += 0.3 * (abs(v) - self.v_abs)
                 self.v_abs_t = time.monotonic()
-            # Optical-flow outlier → replace with the model's camera odometry (with learned scale)
             self.v_flow_raw = v
             if self.calib is not None:
                 self.calib.see_flow(v is not None)
-            self.flow_doubt.see(time.monotonic(), v, self.motion.m.v)
             if meta is None:
-                self.speed_xc.turning = (self.turn is not None and self.turn.manual and not self.rec_phase
-                                         and time.monotonic() - self.co_v_t < 0.3)
-                # near 0 under openpilot's throttle: taken as missing (D107); negative under throttle: missing, or the
-                # odometry while the estimate is still low (D349, see SpeedCrossCheck.doubt)
-                co_fresh = time.monotonic() - self.co_v_t < 0.3
-                v = self.speed_xc.doubt(v, self.motion.speed.v, self.out[1], self.out[2],
-                                        self.op_was_active and self.driving and not self.rec_phase,
-                                        v_co=self.co_v if co_fresh else None, v_co_std=self.co_vstd if co_fresh else None)
-                carried = self.speed_xc.carry_on(v, self.motion.speed.v, self.out[1], self.out[2], t_src - self.motion.m.t)
-                if carried is not None and self.driving and not self.rec_phase:
-                    v = carried  # almost no flow: the few values left are wrong
-                elif time.monotonic() - self.co_v_t < 0.3:
-                    v = self.speed_xc.check(v, self.co_v, self.co_vstd)
+                # openpilot's own speed counts only while it sees the road ahead move: not with the camera turned round, not while the stream stalls
+                now = time.monotonic()
+                sees = now - self.co_v_t < 0.3 and not self.rec_phase and self._video_age(now) <= self.sup.frozen_ease_s
+                ours = self.driving and not self.rec_phase
+                v = self.speeds.merge(v, self.co_v if sees else None, self.motion.speed.v, self.out[1] if ours else None,
+                                      self.out[2] if ours else 0.0, t_src - self.motion.m.t)
             if self.stands.on:
                 v = 0.0  # braked to a standstill: a moving picture is somebody else's car
             if self.rec_phase:
@@ -174,21 +165,18 @@ class CameraMixin:
                 ab = accel_bounds(self.out[1], self.out[2]) if (self.driving and not self.rec_phase) else None
                 t_prev = self.motion.m.t
                 self.motion.update(t_src, v, r, ab)
+                if self.calib is not None and not self.rec_phase and self.v_flow_raw is not None and meta is None:
+                    # the scale is the flow's: learned from the flow alone it ends at the same value whatever it starts from (18 drives,
+                    # start 0.70-0.92 -> 0.83); learned from the merged speed it kept the error of the start and crept up
+                    self.calib.add_est(time.monotonic(), self.v_flow_raw)
                 if v is not None:
                     self.motion_wall_t = time.monotonic()
                     v_est = self.motion.m.v
                     if self.route_guard is not None:
-                        q = self.true_ratio.ratio  # the guard works in true speed, the car's estimate does not
-                        fl = None if self.rec_phase else self.route_guard.floor(time.monotonic())
-                        self.route_floor = None if fl is None else fl / q
+                        self.route_floor = None if self.rec_phase else self.route_guard.floor(time.monotonic())
                         v_est = self.motion.apply_floor(self.route_floor, t_src - t_prev if t_prev else 0.0)
                         # compared without its own correction
-                        self.route_guard.add_est(time.monotonic(), v_est * q, pedal_decel(self.out[1], self.out[2]))
-                        if not self.rec_phase:
-                            now = time.monotonic()
-                            self.true_ratio.add_est(now, self.v_flow_raw, self.flow_doubt.sure(now))
-                    if self.calib is not None and not self.rec_phase:
-                        self.calib.add_est(time.monotonic(), v_est)
+                        self.route_guard.add_est(time.monotonic(), v_est, pedal_decel(self.out[1], self.out[2]))
 
     def _map_frame(self, nv12: np.ndarray, t_src: float) -> None:
         """--start-from-map: only openpilot gets the pictures of the map. For everything else the car stands still; no speed, route,

@@ -14,7 +14,7 @@ import numpy as np
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad
 from opbridge.fuel import red_pump
 from opbridge.navinstr import arrow_heading, read_turn, rotate_route, route_cues
-from opbridge.routeodo import read_route_distance, save_ratio, save_scale
+from opbridge.routeodo import read_route_distance, save_scale
 from opbridge.supervisor import line_beside, route_shift
 from opbridge.turnassist import (ForwardEnd, kept_offset, lane_line_offset, offset_path, real_path, route_is_behind, route_side)
 from opbridge.wrongway import recovery_path
@@ -149,15 +149,6 @@ class NavMixin:
                     if self.offroad.update(tn, ring):
                         print(f"[opbridge] minimap: {'off the road' if self.offroad.state else 'back on the road'} "
                               f"(road {ring[0]:.2f}, terrain {ring[1]:.2f})", flush=True)
-                    # Project openpilot's planned path onto the minimap: how far ahead the whole car is on grass
-                    # (MinimapRoute.path_terrain). The model path is in virtual camera coordinates (1 m ahead of the car
-                    # center, y right positive, along the heading); the
-                    # minimap is chase camera up → rotate by −arrow angle
-                    mp = self.model_path
-                    if res is not None and mp is not None and tn - mp[0] < 0.5:
-                        car = np.stack([mp[1] + 1.0, -mp[2]], axis=1)
-                        pc = self.nav_route.path_terrain(rotate_route(car, -a))
-                        self.path_off = (tn, None if pc is None else pc[0])
                 if follow and arrow_doubtful(a, jumped, tn - self.cam_reset_t):
                     rc = None  # the follower carries the last line along (RouteFollower.step)
                 rx_car = rotate_route(rc, self.arrow_deg) if rc is not None else None
@@ -187,13 +178,11 @@ class NavMixin:
                     self.dest_seen_t = time.monotonic()
             else:
                 lab = None
-            if self.rec_phase and self.true_ratio is not None:
-                self.true_ratio.drop()
             if self.calib is None or self.rec_phase:
                 continue  # reverse recovery: navigation distance grows
             # D173 (2026-12-23): the cyan route line behind the text left the guard without readings for 4 s on a ramp; the
             # darkest-channel reading goes to the guard only (it drops readings that do not continue the line), not to the
-            # speed scale, the true-speed ratio or "destination set". Replay of 56 recordings: route speed +5.8 % of the time,
+            # speed scale or "destination set". Replay of 56 recordings: route speed +5.8 % of the time,
             # 7 of 8 extra take-overs on readings that continue the line, 1 from a misread (35 km/h taken for 42)
             lab_g = lab if lab is not None or self.route_guard is None else read_route_distance(bgr, darkest=True)
             if lab_g is None:
@@ -203,21 +192,11 @@ class NavMixin:
                     n0 = self.route_guard.activations
                     self.route_guard.add_gt(t, lab_g[0])
                     n1, vr = self.route_guard.activations, self.route_guard.v_route
-                    q = self.true_ratio.add_gt(t, lab[0]) if lab is not None else None
-                if q is not None:
-                    save_ratio(q, self.profile.name)
-                    print(f"[opbridge] true speed is {q:.2f} x the estimate with this vehicle -> set speed "
-                          f"{self.true_ratio.set_speed(self.args.cruise_kph)} km/h", flush=True)
                 if n1 > n0:
                     print(f"[opbridge] speed estimate far too low: the GPS route says {3.6 * (vr or 0.0):.0f} km/h "
                           f"-> throttle off, speed corrected", flush=True)
             if lab is None:
                 continue  # a darkest-channel reading only: not for learning
-            if self.true_ratio is not None and self.true_ratio.ratio != 1.0:
-                # A tall vehicle: the set speed is corrected instead. The calibrator would creep up window by window (D35:
-                # 0.854 -> 0.905), and that speed also steers: right speed with the too tight curvature = oversteer.
-                self.calib.reset_window(t)
-                continue
             old = self.speed_scale
             cal = self.calib
             new = cal.add_gt(t, lab[0])

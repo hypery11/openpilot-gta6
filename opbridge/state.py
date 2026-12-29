@@ -57,162 +57,47 @@ def gyro_from_camodo(rot_calib, pitch_rad: float) -> tuple[list[float], float]:
     return _to_sensor(w_dev), -float(rot_calib[2])
 
 
-class SpeedCrossCheck:
-    """Cross-check optical-flow speed against the model's camera-odometry speed (cameraOdometry.trans[0]).
+class SpeedSources:
+    """The car's speed from two independent measurements and a prediction: the middle one of
+      the optical flow (right at low speed; on smooth or dark roads far too low or missing),
+      openpilot's own speed (openpilot 1.0 reads it from the whole picture; on bare concrete it takes what is usual there), and
+      the last estimate moved on by what our pedals do to it.
 
-    The two differ in scale (measured at dusk: odometry/flow median 0.81, p10–p90 0.59–1.27), so a rolling ratio is kept;
-    flow differing from "odometry ÷ ratio" by more than max(abs_tol, rel_tol·v)
-    → treated as a flow outlier and replaced by the converted odometry value.
-    """
+    Until 2026-12-29 the flow came first, and six rules caught its failures: odometry only as a filler, flows near zero, negative
+    flows, long gaps, turns, and the GPS distance as the last resort. They were needed because openpilot's speed was not a second
+    opinion: it read our own estimate back from the road drawn under our car (VirtualCamera._smooth_fill). Same recordings, true
+    speed from the distance text: mean error 5.7 -> 3.3 km/h (46 pieces, 17 drives), on 34 fresh pieces 4.6 -> 3.0; where the GPS
+    rule had to step in before 7.0 -> 2.3."""
 
-    def __init__(self, n: int = 200, abs_tol: float = 2.5, rel_tol: float = 0.35, min_v: float = 3.0,
-                 mode: str = "legacy", max_std: float = 1.0, co_n: int = 5, co_rel: float = 0.15) -> None:
-        """mode: legacy (use odometry when flow and odometry disagree too much), strict
-        (odometry must also be steady before it replaces flow), off (flow only).
+    CO_LATE_S = 0.4  # openpilot's reading is this old (18 recorded drives against the distance text; the flow 0.1 s)
 
-        2026-11-30 real car: odometry (cameraOdometry.trans[0]) is far noisier than
-        flow, frame-to-frame jumps p99 11.5 m/s (flow 0.4); at a steady ~60 km/h
-        it read 0.9, 14, 23, 74, 82 km/h, yet legacy mode replaced 7–11% of frames with it → noise injected into the speed.
-        strict: counts only if transStd < max_std and it is within max(1.5
-        m/s, co_rel·median) of the median of its own last co_n frames.
+    def __init__(self, co_scale: float = 1.0) -> None:
+        """co_scale: what openpilot reads / the true speed (Profile.co_scale)."""
+        self.co_scale = co_scale
+        self.engine = 0.0  # throttle as the engine answers it (late)
 
-        fill (default since 2026-12-19): flow is never replaced; odometry only fills frames without flow, scaled by its
-        ratio to the flow over the last second. Measured against the route distance (6 live recordings, 75 windows of 8 s):
-        mean error legacy 2.47, strict 1.28, flow only 1.11 m/s. On a sunny highway the odometry read ~5x the true
-        speed for 90 s; legacy took it, openpilot believed it was at 60 km/h and the car crawled at ~12 km/h."""
-        self.ratios: deque = deque(maxlen=n)
-        self.abs_tol, self.rel_tol, self.min_v = abs_tol, rel_tol, min_v
-        self.mode, self.max_std, self.co_rel = mode, max_std, co_rel
-        self.co_recent: deque = deque(maxlen=co_n)
-        self.replaced = 0
-        self.rejected = 0  # strict: times odometry was unsteady and not used
-        self.pairs: deque = deque(maxlen=20)  # fill: the last (flow, odometry) pairs, about 1 s
-        self.filled = 0  # fill: frames without flow whose speed came from the odometry
-        self.seen: deque = deque(maxlen=20)  # fill: did the last frames (about 1 s) have a flow value?
-        self.held = 0  # fill: frames whose speed was carried on because the flow was mostly missing
-        # fill: the bridge follows the route (turns). Frames without flow then take the odometry as it is: the flow goes away just after
-        # moving off, and its last values say "standing". Whole chain replayed on 47 turns against the minimap distance: a third or more
-        # of the metres not counted 32 -> 17 % of the turns (small car 41 -> 12 %), too many counted 11 -> 9 % (2026-12-20)
-        self.turning = False
-        self.thr_eff = 0.0
-        self.doubted = 0  # fill: flow values taken as missing (near 0 under throttle)
-        self.negs = 0  # fill: negative flow values under throttle (missing, or the odometry at a low estimate)
-
-    def doubt(self, v_flow: float | None, v_now: float | None, thr: float, brk: float, driving: bool,
-              ratio: float = 0.5, v_min: float = 3.0, v_co: float | None = None, v_co_std: float | None = None,
-              v_neg: float = -1.0) -> float | None:
-        """fill: a flow value far below the estimate while openpilot is on the throttle counts as missing (then carry_on or the
-        odometry fill take over). The car cannot lose most of its speed under throttle without braking, except in a crash.
-
-        2026-12-21, D107 at night: the flow read about 0 in half the frames for 6 s at a true ~60 km/h; every value was taken, so
-        the estimate sank at the throttle limit of -2 m/s² to 1 m/s, openpilot pushed throttle 0.5 and steered for walking pace,
-        and the car left the road. Threshold then 0.25 like FlowDoubt. Replayed on 112 drives against the route distance
-        (scratch/op10/speed_doubt.py): dips (true > 8 m/s read below half) 63 -> 32, > 25 % too low 11.6 -> 9.9 %, mean error
-        1.95 -> 1.89 m/s; slow or standing read as > 4 m/s 159 -> 166 of 1901 windows (one car stopped under throttle,
-        12-19 09:07, read ~10 m/s for 3 s: too high only makes openpilot ease off and AEB brake earlier). Requiring the
-        odometry to say "moving" as well changed nothing.
-
-        2026-12-24, D299 at dawn, downhill: flows of 4.5-7.9 m/s (0.26-0.49 of the estimate) were taken at a true 77-90 km/h, the
-        estimate sank from 64 to 44 km/h under throttle 0.35-0.5 and openpilot drove 90 at set 60 until the route guard caught it.
-        Threshold 0.25 -> 0.5, replayed on 282 drives (scratch/op10/speed_doubt_ratio.py, 18,691 moving windows): dips 65 -> 54
-        (none new), > 25 % too low 9.0 -> 8.4 %, > 20 % too high 8.1 -> 8.4 %, mean error 1.75 -> 1.74 m/s, slow or standing
-        read as > 4 m/s 219 -> 222 of 3424; D299 mean error 3.82 -> 2.68 m/s. 0.6 lowers "too low" a little more but adds more
-        "too high" and false moving at a standstill.
-
-        2026-12-25, D349 at dawn, standing start: a tanker and cars passing on the left made the flow read -8..-13 m/s for 1.5 s
-        while the car went 8-11 m/s (route distance) and the odometry read 5-11 m/s. Above v_min such values were already taken
-        as missing (below half the estimate), but the estimate was still under 3 m/s, SpeedFilter clamped them to 0, openpilot
-        steered for walking pace and the car swerved onto the right edge line. A flow below `v_neg` under throttle is now
-        missing at any estimate; while the estimate is <= v_min it is replaced by the odometry (`v_co`, when fresh and steady),
-        because the odometry fill's flow/odometry pairs still say "standing" there. Replayed on 333 drives
-        (scratch/op10/speed_negflow.py, variant prod): starts read below 0.4x the truth 267 -> 242 windows, dips 645 -> 618, 6 better,
-        0 worse, standing read as moving unchanged (515)."""
-        if (self.mode == "fill" and driving and v_flow is not None and v_flow < v_neg and thr > 0.05 and brk <= 0.05):
-            self.negs += 1
-            if ((v_now is None or v_now <= v_min) and v_co is not None and math.isfinite(v_co)
-                    and (v_co_std is None or v_co_std < 1.5)):
-                return max(0.0, float(v_co))
-            return None
-        if (self.mode == "fill" and driving and v_flow is not None and v_now is not None and v_now > v_min
-                and thr > 0.05 and brk <= 0.05 and v_flow < ratio * v_now):
-            self.doubted += 1
-            return None
-        return v_flow
-
-    def co_trusted(self, v_co: float, v_co_std: float | None) -> bool:
-        self.co_recent.append(v_co)
-        if self.mode != "strict":
-            return True
-        if v_co_std is not None and math.isfinite(v_co_std) and v_co_std >= self.max_std:
-            return False
-        if len(self.co_recent) < self.co_recent.maxlen:
-            return False
-        med = float(np.median(self.co_recent))
-        return abs(v_co - med) <= max(1.5, self.co_rel * abs(med))
-
-    def ratio(self) -> float:
-        return float(np.median(self.ratios)) if len(self.ratios) >= 20 else 1.0
-
-    def _fill(self, v_flow: float | None, v_co: float) -> float | None:
-        self.co_recent.append(v_co)
-        if v_flow is not None:
-            self.pairs.append((v_flow, v_co))
-            if v_flow > self.min_v and v_co > self.min_v * 0.5:
-                self.ratios.append(v_co / v_flow)  # for the log only
-            return v_flow
-        if self.turning:
-            self.filled += 1
-            return float(np.median(self.co_recent))
-        if len(self.pairs) < 5:
-            return None
-        f0, c0 = (max(0.0, float(q)) for q in np.median(np.asarray(self.pairs), axis=0))
-        self.filled += 1
-        if f0 < 0.3 or c0 < 0.5:  # (nearly) standing still: no usable ratio
-            return f0
-        return min(f0 * v_co / c0, 2.0 * f0 + 1.0)
-
-    def carry_on(self, v_flow: float | None, v_now: float | None, thr: float, brk: float, dt: float, cover: float = 0.3) -> float | None:
-        """fill: the speed to use while the flow is mostly missing (under `cover` of the last second), None otherwise.
-
-        The few flow values left then are far too low (2026-12-20, D54: 5-11 m/s at a true 20), and scaling the odometry by them
-        pulled the estimate from 59 to 41 km/h under throttle. So the estimate goes on with what our pedals do to it.
-        Replayed on 64 drives, 1597 windows with little flow: mean error 2.43 -> 2.24 m/s, > 20 % too high 6.1 -> 4.1 %,
-        > 25 % too low 19.2 -> 18.0 %, no change at standstill. Using the odometry instead was no better.
-        Throttle counts too since D57: in D56 the estimate stayed at 54 km/h under throttle 0.5 while the car went from 69 to 75.
-        Same model as SpeedPredictor with a stronger engine (4.0 instead of 3.0): small car > 25 % too low 19.4 -> 15.8 %, mean
-        error 2.30 -> 2.14 m/s, other cars 19.8 -> 15.9 %. Pulling it to the route speed as well added nothing.
-        v_now: the filtered speed. Times 3 because the median of 5 in SpeedFilter lags by two frames."""
-        if self.mode != "fill":
-            return None
-        self.seen.append(v_flow is not None)
+    def merge(self, v_flow: float | None, v_co: float | None, v_now: float | None, thr: float | None, brk: float,
+              dt: float) -> float | None:
+        """v_flow: optical flow, None = no reading. v_co: openpilot's speed as it reads it, None = not fresh. v_now: the
+        filtered estimate. thr, brk: the pedals we send; thr None = somebody else drives. None = nothing known."""
         dt = min(0.2, max(0.0, dt))
-        self.thr_eff += dt / (0.8 + dt) * (thr - self.thr_eff)  # the engine answers late
-        if self.turning or v_now is None or len(self.seen) < self.seen.maxlen or float(np.mean(self.seen)) >= cover:
-            return None
-        self.held += 1
-        a = (4.0 * self.thr_eff - 0.09 * v_now if self.thr_eff > 0.02 else -0.7) - 8.0 * brk
-        return max(0.0, v_now + 3.0 * a * dt)
+        self.engine += dt / (0.8 + dt) * ((thr or 0.0) - self.engine)
+        if v_co is None or not math.isfinite(v_co):
+            return v_flow
+        a = 0.0 if thr is None else pedal_accel(self.engine, brk, v_now or 0.0)
+        co = max(0.0, max(0.0, v_co) / self.co_scale + self.CO_LATE_S * a)
+        if v_flow is None or v_now is None or (thr is not None and v_flow < -1.0):  # driving forward: a passing truck, not us (D349)
+            return co
+        # times 3 because the median of 5 in SpeedFilter is two pictures late
+        return sorted((v_flow, co, max(0.0, v_now + 3.0 * a * dt)))[1]
 
-    def check(self, v_flow: float | None, v_co: float | None, v_co_std: float | None = None) -> float | None:
-        if self.mode == "off" or v_co is None or not math.isfinite(v_co):
-            return v_flow
-        if self.mode == "fill":
-            return self._fill(v_flow, max(0.0, v_co))
-        if not self.co_trusted(v_co, v_co_std):
-            self.rejected += 1
-            return v_flow
-        r = self.ratio()
-        v_co_s = max(0.0, v_co) / max(r, 1e-3)
-        if v_flow is None:
-            return v_co_s if len(self.ratios) >= 20 else None
-        if v_flow > self.min_v and v_co > self.min_v * 0.5:
-            ok = abs(v_flow - v_co_s) <= max(self.abs_tol, self.rel_tol * v_co_s)
-            if ok:
-                self.ratios.append(v_co / v_flow)
-                return v_flow
-            self.replaced += 1
-            return v_co_s
-        return v_flow
+
+def pedal_accel(engine: float, brk: float, v: float) -> float:
+    """What the pedals do to the car on a level road (m/s²). On the throttle it does not slow down: how much a car needs to keep its
+    speed depends on the car (D379, a heavy pickup: throttle 0.23 at a steady 60 km/h, taken for slowing down)."""
+    if brk > 0.05:
+        return -0.7 - 8.0 * brk
+    return max(0.0 if engine > 0.1 else -0.7, 4.0 * engine - 0.09 * v)
 
 
 class SpeedFilter:

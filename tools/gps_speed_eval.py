@@ -4,6 +4,8 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]
 from gps_speed_eval_lib import read_label
 from opgta6.vision.camera_model import CameraModel
 from opgta6.vision.flow import FlowSpeedEstimator
+from opbridge import profiles
+CO_SCALE = profiles.get("gta-vcam").co_scale
 d = sys.argv[1]
 runs = [json.loads(l) for l in open(f"{d}/run.jsonl")]
 fps = 20
@@ -50,7 +52,7 @@ for tc in np.arange(dist[0, 0] + 5, dist[-1, 0] - 5, 2.5):
     lw = [x for x in runs if tc - 5 <= x["t"] <= tc + 5]
     if not lw or not all(x.get("active") for x in lw): continue
     v_live = np.mean([x["v"] for x in lw])
-    co = [x["co_v"] / max(0.3, x.get("co_ratio") or 1) for x in lw if x.get("co_v") is not None]
+    co = [x["co_v"] / (x.get("co_ratio") or CO_SCALE) for x in lw if x.get("co_v") is not None]
     fw = (flow[:, 0] >= tc - 5) & (flow[:, 0] <= tc + 5)
     v_flow = float(np.median(flow[fw, 1])) if fw.sum() > 20 else np.nan
     v_co = np.mean(co) if co else np.nan

@@ -272,8 +272,7 @@ class DriveMixin:
                     a_plan = min(a_plan, max(-2.0, 0.5 * (self.route_side.crawl_kph / 3.6 - v)))
                 v_trk = self.v_ctl if v > 3.0 else v  # speed compensated for measurement delay (--speed-predict)
                 thr, brk = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v_trk, 0.01, a_meas=self.a_meas,
-                                                   v_goal=float(lp.speeds[-1]),
-                                                   v_sure=self.flow_doubt.sure(time.monotonic()))
+                                                   v_goal=float(lp.speeds[-1]))
                 self.v_tgt = self.speed_tracker.v_ref or 0.0
                 accel = a_plan
             else:

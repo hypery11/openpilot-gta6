@@ -645,63 +645,6 @@ class MinimapRoute:
                 return np.stack([self.arrow_w[0] - y / (self.mpp * k), vh + da / k], axis=1)
         return np.stack([self.arrow_w[0] - y / self.mpp, self.arrow_w[1] - x / self.mpp], axis=1)
 
-    def path_terrain(self, xy: np.ndarray, hsv: np.ndarray | None = None, x_min: float = 5.0, x_max: float = 22.0,
-                     step_m: float = 1.0, run_m: float = 4.0, half_w: float = 1.5) -> tuple[float | None, float, float] | None:
-        """Check the path openpilot wants to drive (camera coordinates: x forward, y left, meters) against minimap roads: how far ahead does the path start running over grass?
-
-        -> (off_m, checked_m, road_frac): off_m = start of the first continuous stretch of grass ≥ run_m meters (None if there is none); checked_m = how far
-        was checked (stops at the minimap border); road_frac = fraction of checked points on road. No usable minimap (process not run yet) -> None.
-        It counts only if the whole car would be on grass: the path point and points half_w meters to each side, 3x3 pixels each, grass ≥ 60% and road < 20%.
-        Looking at the center line alone gave constant false alarms on highways driven next to the median (minimap road width is inaccurate; the median's green strip is right beside the lane).
-        2026-11-27: without lane markings openpilot followed the model path across a junction onto the embankment under an overpass (run 60) and into residential grass
-        (run 54); the out-of-bounds check next to the arrow only fires after the car has already been on grass for 1 s.
-        """
-        hsv = hsv if hsv is not None else getattr(self, "last_hsv", None)
-        if hsv is None or self._geom_key is None:
-            return None
-        p = np.asarray(xy, float).reshape(-1, 2)
-        if len(p) < 2:
-            return None
-        s = _arclen(p)
-        qs = np.arange(0.0, s[-1], step_m)
-        pts = np.stack([np.interp(qs, s, p[:, 0]), np.interp(qs, s, p[:, 1])], axis=1)
-        if len(pts) < 3:
-            return None  # path too short (stopped)
-        tan = np.gradient(pts, axis=0)
-        tan /= np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
-        nrm = np.stack([-tan[:, 1], tan[:, 0]], axis=1)  # left-hand side of the path
-        keep = (pts[:, 0] >= x_min) & (pts[:, 0] <= x_max)
-        pts, nrm = pts[keep], nrm[keep]
-        if len(pts) < 2:
-            return None
-        road, green = road_masks(hsv)
-        h, w = road.shape
-        pxs = [self.ego_to_px(pts + k * half_w * nrm) for k in (0.0, 1.0, -1.0)]
-
-        def cell(u: float, v: float) -> tuple[float, float] | None:
-            iu, iv = int(round(u)), int(round(v))
-            if not (1 <= iu < w - 1 and 1 <= iv < h - 1) or self.corner_mask[iv, iu] == 0 or self.border_dt[iv, iu] < 2.0:
-                return None  # left the minimap
-            return road[iv - 1:iv + 2, iu - 1:iu + 2].mean(), green[iv - 1:iv + 2, iu - 1:iu + 2].mean()
-
-        n_road = n = 0
-        run_start = None
-        checked = float(pts[0, 0])
-        for i, (xm, _) in enumerate(pts):
-            cells = [cell(*pp[i]) for pp in pxs]
-            if cells[0] is None:
-                break
-            n += 1
-            checked = float(xm)
-            n_road += cells[0][0] >= 0.2
-            if all(c is not None and c[1] >= 0.6 and c[0] < 0.2 for c in cells):
-                run_start = xm if run_start is None else run_start
-                if xm - run_start >= run_m - 1e-6:
-                    return float(run_start), checked, n_road / max(n, 1)
-            else:
-                run_start = None
-        return None, checked, n_road / max(n, 1)
-
     def _bearing(self, px, fwd) -> float:
         """Degrees between straight ahead and a working pixel, seen from the arrow."""
         dx, dy = float(px[0]) - self.arrow_w[0], float(px[1]) - self.arrow_w[1]
@@ -902,7 +845,7 @@ class MinimapRoute:
             # Downscale factor is mild (about 0.77 at 1080p): linear interpolation is much faster than INTER_AREA and thick lines are unaffected
             roi = cv2.resize(roi, self.work_wh, interpolation=cv2.INTER_LINEAR if self.scale > 0.5 else cv2.INTER_AREA)
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        self.last_hsv = hsv  # path_terrain() reuses it (no second color-space conversion)
+        self.last_hsv = hsv  # strip_between() and the water check reuse it
 
         def done(reason: str) -> MinimapResult:
             res.reason = reason

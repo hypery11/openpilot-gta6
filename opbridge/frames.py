@@ -454,6 +454,7 @@ class VirtualCamera:
                 if a > 0 and self.band is not None:
                     self._fade_fill(y, uv, a)
             self.comp_y, self.comp_uv = y, uv
+            y, uv = self._smooth_fill(y, uv, motion)
         turn = abs(yaw_deg) >= 0.2
         if turn or ahead is not None:
             y, uv = self._show(y, uv, yaw_deg if turn else 0.0, ahead)
@@ -518,6 +519,52 @@ class VirtualCamera:
             return y
         lut = np.clip(255.0 * (np.arange(256) / 255.0) ** self.exp_gamma + 0.5, 0, 255).astype(np.uint8)
         return cv2.LUT(y, lut)
+
+    # metres of road ahead that one shown point of the filled area is the mean of
+    SMOOTH_M = 8.0
+
+    def _smooth_fill(self, y: np.ndarray, uv: np.ndarray, motion: tuple[float, float] | None) -> tuple[np.ndarray, np.ndarray]:
+        """The picture with the filled area averaged along the road (returns copies; the history stays sharp): lane lines run
+        lengthwise and stay, stones and cracks that would move are gone.
+
+        2026-12-29: the filled road is moved with OUR speed estimate, and openpilot read its own speed back from it. The same
+        recorded pictures with the fill moved 3 m/s faster (26 pieces, 14 drives): below 25 km/h openpilot read 1.02 of that
+        as real, at 25-55 km/h 0.78. So it confirmed every estimate that was too high (12-19: 60 km/h read for 90 s while
+        the car crawled at 12), and the two sources of the speed were one. Without moving texture the reading no longer
+        depends on the estimate, lane lines are seen slightly better (0.80 -> 0.81) and the steering wish is steadier
+        (0.032 -> 0.029 per picture). Moving the fill slower instead pulled the speed down more and more.
+
+        The average reaches as far back as ahead. Only ahead, a line that does not follow our own path is moved sideways: with
+        the car turning 1/125 m more than the road by 0.14-0.27 m, which looks like a tighter curve and made openpilot turn
+        still more (2026-12-30, simulator, standing starts in curves: 2.9 instead of 1.2 m off the lane centre).
+
+        First the picture SMOOTH_M / 2 back, then the mean with itself d, 2d and 4d further ahead = 8 steps with 4 warps, at half
+        resolution. The fourth channel counts what was inside the picture."""
+        import cv2
+
+        x0, y0, x1, y1 = self.roi
+        dx, dpsi = motion or (0.0, 0.0)
+        bend = max(-0.05, min(0.05, dpsi / dx)) if dx > 0.1 else 0.0  # follow the curve we drive
+        w, h = (x1 - x0) // 2, (y1 - y0) // 2
+        full = np.array([[2.0, 0.0, 0.5 + x0], [0.0, 2.0, 0.5 + y0], [0.0, 0.0, 1.0]])  # half-size pixel of the area -> picture pixel
+        half = np.linalg.inv(full)
+
+        def shifted(d: float) -> np.ndarray:
+            return cv2.warpPerspective(q, half @ self.motion_h(d, d * bend) @ full, (w, h),
+                                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+        q = cv2.merge([cv2.resize(y[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_AREA),
+                       *cv2.split(uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2]), np.full((h, w), 255, np.uint8)])
+        q = shifted(-self.SMOOTH_M / 2)
+        for d in (self.SMOOTH_M / 7, self.SMOOTH_M / 3.5, self.SMOOTH_M / 1.75):
+            q = cv2.addWeighted(q, 0.5, shifted(d), 0.5, 0.0)
+        a, cb, cr, seen = cv2.split(q)
+        a, cb, cr = (cv2.divide(c, seen, scale=255.0) for c in (a, cb, cr))
+        y, uv = y.copy(), uv.copy()
+        a = cv2.resize(a, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+        cv2.copyTo(a, self.gfill_y[y0:y1, x0:x1].view(np.uint8), y[y0:y1, x0:x1])
+        cv2.copyTo(cv2.merge([cb, cr]), self.gfill_uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2].view(np.uint8), uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2])
+        return y, uv
 
     def _fade_fill(self, y: np.ndarray, uv: np.ndarray, a: float) -> None:
         """Fade the filled area by a (0–1) towards the mean colour of the road just beyond its top edge."""

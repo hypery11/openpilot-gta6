@@ -103,6 +103,19 @@ class WrongWayConfig:
     left_max_angle_deg: float = 45.0
     left_max_side_m: float = 12.0
     left_min_extent_m: float = 2.0
+    # A line on the RIGHT must be yellow paint, not white paint in yellow light. White paint and asphalt reflect all colours alike,
+    # so under any lamp the line has the colour of the road beside it; yellow paint swallows blue (and some green: under sodium
+    # lamps, where nothing is blue, it turns orange). Line / road, in linear light, on the side facing our car (always road there;
+    # beyond the line may be grass or a green bicycle lane). White when blue/red AND green/red both stay near those of the road.
+    # 2026-12-30 (D396): our own headlights made the white edge line of an unlit road "yellow": two false alarms, onto the grass.
+    # 455 recordings (scratch/op10/ww_cal.py), lines on the right of dark roads, labelled by eye: 90 of 94 white ones before false
+    # alarms are dropped, 71 of 80 in other drives; of the yellow ones 0 of 54 before real alarms, 2 of 11 in other drives. The same
+    # within 3 % for limits 0.45-0.50 / 0.88-0.91, and with the colours the recorder loses put back (blue and red -1.8 of 255).
+    # On bright roads (paint_road_max) no white line was read as yellow, and glaring yellow paint gets pale there: not checked.
+    paint_check: bool = True
+    paint_blue_red: float = 0.45
+    paint_green_red: float = 0.90
+    paint_road_max: float = 0.10  # green of the road beside the line, linear light (0-1); brighter = day
 
 
 @dataclass
@@ -112,6 +125,7 @@ class YellowLine:
     n: int
     extent_m: float = 0.0  # length along the car heading
     resid_m: float = 0.0  # lateral RMS residual of the fitted line
+    paint: tuple[float, float, float] | None = None  # paint_colour(), only for lines on the right
 
     @property
     def strong(self) -> bool:
@@ -160,10 +174,45 @@ def _ground(u: np.ndarray, v: np.ndarray, w: int, h: int, hfov_deg: float, cam_h
     return t * dx, t * dy
 
 
+_LINEAR = np.array([c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in np.arange(256) / 255.0])
+_DARK = 4e-4  # linear light: about the last step above black, keeps ratios of black pictures near 1
+
+
+def paint_colour(small_bgr: np.ndarray, no_road: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> tuple[float, float, float] | None:
+    """The line with the pixels (ys, xs) against the road on its left (see WrongWayConfig.paint_*): (blue/red of the line over that
+    of the road, green/red likewise, green of the road in linear light). None: too little road in view.
+    no_road: pixels that are not bare road (other yellow pixels such as the second line of a double yellow, cars)."""
+    import cv2
+
+    gap, width, reach = 2, 8, 24  # pixels at 960 wide: past the soft edge of a line, then this much road, looked for this far
+    line, road = [], []
+    on = np.zeros(small_bgr.shape[:2], bool)
+    on[ys, xs] = True
+    bare = cv2.dilate((on | (no_road > 0)).astype(np.uint8), np.ones((1, 2 * gap + 1), np.uint8)) == 0
+    for y in np.unique(ys):
+        x = np.nonzero(on[y])[0]
+        line.append(_LINEAR[small_bgr[y, x]].mean(0))
+        x0 = max(0, x[0] - reach)
+        beside = x0 + np.nonzero(bare[y, x0:x[0]])[0][-width:]
+        if len(beside) >= 4:
+            road.append(np.median(_LINEAR[small_bgr[y, beside]], 0))
+    if len(road) < 6:
+        return None
+    a, b = np.mean(line, 0) + _DARK, np.mean(road, 0) + _DARK
+    blue, green, red = a / b
+    return float(blue / red), float(green / red), float(b[1] - _DARK)
+
+
+def white_paint(colour: tuple[float, float, float] | None, cfg: WrongWayConfig) -> bool:
+    """White paint in coloured light; colour from paint_colour(). False when it cannot be told (bright road, no road in view)."""
+    return (colour is not None and colour[2] < cfg.paint_road_max
+            and colour[0] >= cfg.paint_blue_red and colour[1] >= cfg.paint_green_red)
+
+
 def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, pitch_deg: float,
                  ego_rect: tuple[float, float, float, float] | None, arrow_deg: float | None,
-                 cfg: WrongWayConfig | None = None, exclude=()) -> list[YellowLine]:
-    """Yellow markings in the chase camera frame (car frame). ego_rect: ego box (normalized x0, y0, x1, y1); arrow_deg: car
+                 cfg: WrongWayConfig | None = None, exclude=(), white: list[YellowLine] | None = None) -> list[YellowLine]:
+    """Yellow markings in the chase camera frame (car frame). white: gets the lines on the right dropped as white paint (for the log). ego_rect: ego box (normalized x0, y0, x1, y1); arrow_deg: car
     heading relative to the camera (right positive); exclude: boxes of other vehicles/pedestrians (normalized);
     orange-yellow stripes on a vehicle body (the side of a flatbed trailer bed) are not markings."""
     import cv2
@@ -180,10 +229,12 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
     f_s = 0.5 * sw / math.tan(math.radians(hfov_deg) / 2)
     hz = int(0.5 * sh - f_s * math.tan(math.radians(pitch_deg))) + 4
     m[: max(0, hz)] = 0
+    no_road = m.copy()  # for white_paint(): yellow pixels, vehicles and our own car are not the road beside a line
     m[int(sh * 0.80):, : int(sw * 0.20)] = 0  # minimap in the bottom-left corner
     for box in list(exclude):
         x0, y0, x1, y1 = box
         m[max(0, int(y0 * sh)):int(y1 * sh) + 1, max(0, int(x0 * sw)):int(x1 * sw) + 1] = 0
+        no_road[max(0, int(y0 * sh)):int(y1 * sh) + 1, max(0, int(x0 * sw)):int(x1 * sw) + 1] = 1
     # Ego box: find components outside and inside the box separately (those inside cannot stand alone; see merge_*)
     inside = np.zeros_like(m)
     if ego_rect is not None:
@@ -192,6 +243,7 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
         xs0, xs1 = max(0, int(x0 * sw)), int(x1 * sw) + 1
         inside[ys0:ys1, xs0:xs1] = m[ys0:ys1, xs0:xs1]
         m[ys0:ys1, xs0:xs1] = 0
+        no_road[ys0:ys1, xs0:xs1] = 1
     h_rad = -math.radians(arrow_deg or 0.0)  # car heading (left positive) in camera coordinates
     ch, sh_ = math.cos(h_rad), math.sin(h_rad)
     D = -cam_x  # how many meters the car center is in front of the camera
@@ -227,7 +279,8 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
             ang = math.degrees(math.atan(k))
             if abs(ang) > cfg.max_angle_deg:
                 continue
-            segs.append({"x": xs_, "y": ys_, "y_e": float(k * cfg.x_eval + b0), "ang": ang, "in_ego": in_ego})
+            segs.append({"x": xs_, "y": ys_, "y_e": float(k * cfg.x_eval + b0), "ang": ang, "in_ego": in_ego,
+                         "px": (ys + y, xs + x)})
     # Merge segments of the same line (lateral position and angle agree)
     groups: list[list[dict]] = []
     for sg in sorted(segs, key=lambda q: -len(q["x"])):
@@ -258,7 +311,15 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
         yv = float(k * cfg.x_eval + b0)
         if abs(yv) > cfg.max_side_m:
             continue
-        out.append(YellowLine(yv, ang, len(xs_), ext, resid))
+        paint = None
+        if cfg.paint_check and yv < -cfg.side_m:
+            px = [q["px"] for q in g if not q["in_ego"]]
+            paint = paint_colour(small, no_road, np.concatenate([q[0] for q in px]), np.concatenate([q[1] for q in px]))
+            if white_paint(paint, cfg):
+                if white is not None:
+                    white.append(YellowLine(yv, ang, len(xs_), ext, resid, paint))
+                continue
+        out.append(YellowLine(yv, ang, len(xs_), ext, resid, paint))
     return out
 
 
@@ -280,7 +341,7 @@ def yellow_lines_dim(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, 
     road = float(np.median(cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[..., 0]))
     gain = min(DIM_MAX_GAIN, max(1.0, DIM_ROAD_L / max(road, 5.0)))
     c = cfg or WrongWayConfig()
-    c = replace(c, th_min=min(c.th_min, 8), b_min=min(c.b_min, 141), tint_b=999.0, tint_a=999.0)
+    c = replace(c, th_min=min(c.th_min, 8), b_min=min(c.b_min, 141), tint_b=999.0, tint_a=999.0, paint_check=False)
     return yellow_lines(cv2.convertScaleAbs(bgr, alpha=gain) if gain > 1.02 else bgr, *args, c, exclude=exclude)
 
 

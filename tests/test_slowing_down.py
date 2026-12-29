@@ -1,7 +1,7 @@
 """Slowing down with the throttle released must follow the request, not just exceed it (opbridge/actuators.py: SpeedTracker); 2026-12-19, D31."""
 import pytest
 
-from opbridge.actuators import FlowDoubt, SpeedTracker
+from opbridge.actuators import SpeedTracker
 
 DT = 0.05
 
@@ -55,29 +55,6 @@ def test_faster_than_the_reference_still_brakes():
     tr.i, tr.v_ref = 0.4, 8.0
     thr, brk = tr.step(10.0, -0.8, 10.0, DT)
     assert thr == 0.0 and brk > 0.0
-
-
-def test_no_easing_off_while_the_speed_estimate_is_in_doubt():
-    """dark road: the flow reads 0, the estimate sinks, the car does not (2026-12-20, D40)"""
-    tr = SpeedTracker()
-    tr.i, tr.v_ref = 0.4, 11.4
-    thr, brk = tr.step(10.0, -1.3, 10.0, DT, v_sure=False)
-    assert thr == 0.0 and brk > 0.0
-
-
-def test_flow_doubt_starts_with_a_dropout_and_ends_soon_after():
-    d = FlowDoubt()
-    d.see(1.0, 11.0, 12.0)
-    assert d.sure(1.0)
-    d.see(2.0, 0.0, 12.0)
-    assert not d.sure(2.4) and d.sure(2.6)
-    d.see(4.0, None, 12.0)
-    assert not d.sure(4.4)
-    d.see(5.0, -9.0, 12.0)  # driving forward, the flow says backward
-    assert not d.sure(5.4)
-    d.see(6.0, 0.0, 1.0)  # standing: a flow of 0 is right
-    d.see(6.0, 4.2, 7.0)  # real hard slow-down, the estimate trails the flow
-    assert d.sure(6.0)
 
 
 def test_ahead_of_the_reference_while_asked_to_accelerate_eases_off_without_l2():

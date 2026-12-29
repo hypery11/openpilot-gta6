@@ -164,8 +164,7 @@ class CalibConfig:
     keep_gain: float = 0.05
     scale_range: tuple[float, float] = (0.7, 1.6)
     jump_m: float = 60.0  # a single reading farther than this from the prediction → treated as a misread
-    # The scale belongs to the optical flow: no learning from a window in which fewer pictures than this gave a flow speed (the rest of the
-    # estimate came from the pedals or the odometry). 68 drives replayed, small car: more than 25 % too fast 11.4 -> 6.5 % of the time,
+    # The scale belongs to the optical flow: no learning from a window in which fewer pictures than this gave a flow speed. 68 drives replayed, small car: more than 25 % too fast 11.4 -> 6.5 % of the time,
     # mean error 2.05 -> 1.85 m/s, more than 25 % too slow 9.0 -> 10.4 %; 0.3 and 0.7 were both worse
     min_flow: float = 0.5
 
@@ -195,7 +194,7 @@ class SpeedScaleCalibrator:
         self.pics_flow += bool(ok)
 
     def add_est(self, t: float, v: float) -> None:
-        """Estimated speed (already multiplied by the current scale) → integrated into estimated distance."""
+        """Speed from the optical flow (already multiplied by the current scale) → integrated into estimated distance."""
         if self._last is not None and 0 < t - self._last[0] < 0.5:
             self.est_total += 0.5 * (self._last[1] + max(0.0, v)) * (t - self._last[0])
         self._last = (t, max(0.0, v))
@@ -382,92 +381,6 @@ class RouteSpeedGuard:
         return max(0.0, v)
 
 
-class TrueSpeedRatio:
-    """True speed / estimated speed of this vehicle, for the cruise speed only (1.0 = the estimate is right, or not known yet).
-
-    Tall vehicles have a higher chase camera: everything looks smaller and slower. 2026-12-19, lifted pickup: estimate 45-65 km/h
-    at a true 80, for hours, because SpeedScaleCalibrator refuses ratios above 1.25. Correcting the estimate itself would be
-    wrong: openpilot's picture is smaller by the same factor, so the curvature it asks for is 1.3-1.5 times too tight, and the
-    two errors cancel in the steering. So the estimate stays, and the set speed is divided by this ratio.
-
-    start: the ratio learned on the previous drive (load_ratio). Learning takes 25-110 s; 2026-12-19, D35: in that time the
-    pickup took a bend at a true 70 km/h or more and crossed the median. With another car a remembered ratio is wrong on the
-    slow side only, until two windows have shown the new one.
-
-    A flow dropout makes the driven distance too short, so the ratio too high: 2026-12-20, D41, small car (true 1.0), dark smooth
-    motorway: two such windows gave 1.45, the set speed fell from 60 to 41 and the car slowed down in fast traffic. A window with
-    the flow in doubt for more than max_doubt of the time may therefore lower the ratio, but not raise it."""
-
-    window_s, min_n, agree = 12.0, 12, 1.2
-    lo, hi = 1.2, 2.0  # below lo = leave it alone; above hi = the estimate failed (unlit road), not a matter of scale
-    min_est_mps, min_dist_m, resid_m = 4.0, 150.0, 15.0
-    max_doubt = 0.5
-
-    def __init__(self, start: float = 1.0) -> None:
-        self.ratio = start if self.lo <= start <= self.hi else 1.0
-        self.reset()
-
-    def reset(self) -> None:
-        """Maybe another vehicle: measure anew, but keep the ratio until then (usually we got back into the same one)."""
-        self.gt: list[tuple[float, float, float, float]] = []  # (time, route distance, estimated distance driven, seconds in doubt)
-        self.recent: deque[float] = deque(maxlen=2)
-        self.driven, self._last = 0.0, None
-        self.doubt, self._seen = 0.0, None
-
-    def drop(self) -> None:
-        """Reversing or turning around: the route distance means nothing, start the window again."""
-        self.gt = []
-
-    def set_speed(self, kph: float | None) -> float | None:
-        """Wanted true speed -> what openpilot has to be set to. Whole km/h: the cruise buttons cannot reach 40.5."""
-        return kph if kph is None or self.ratio == 1.0 else float(round(kph / self.ratio))
-
-    def add_est(self, t: float, v: float | None, sure: bool = True) -> None:
-        """v: speed from the flow, None = no reading; sure: see FlowDoubt."""
-        if self._seen is not None and (not sure or t - self._seen > 0.5):
-            self.doubt += t - self._seen
-        self._seen = t
-        if v is None:
-            return
-        if self._last is not None and 0.0 < t - self._last[0] < 0.5:
-            self.driven += 0.5 * (self._last[1] + max(0.0, v)) * (t - self._last[0])
-        self._last = (t, max(0.0, v))
-
-    def add_gt(self, t: float, dist_m: float) -> float | None:
-        """One route-distance reading; returns the ratio when it changes."""
-        if self.gt and t - self.gt[-1][0] > 3.0:
-            self.gt = []
-        self.gt.append((t, dist_m, self.driven, self.doubt))
-        if t - self.gt[0][0] < self.window_s:
-            return None
-        a, self.gt = np.array(self.gt), []
-        span, est = a[-1, 0] - a[0, 0], a[-1, 2] - a[0, 2]
-        if len(a) < self.min_n or est / span < self.min_est_mps:
-            return None
-        i, j = np.triu_indices(len(a), 1)
-        k = a[j, 0] - a[i, 0] > 2.0
-        slope = float(np.median(((a[j, 1] - a[i, 1])[k]) / ((a[j, 0] - a[i, 0])[k])))
-        r = a[:, 1] - slope * a[:, 0]
-        fits = np.abs(r - np.median(r)) <= self.resid_m
-        if fits.mean() < 0.75 or a[fits, 1].min() < self.min_dist_m:
-            return None  # new route, misreads, or almost there
-        q = -slope * span / est
-        if not 0.5 < q <= self.hi:
-            self.recent.clear()
-            return None
-        if q >= self.lo and a[-1, 3] - a[0, 3] > self.max_doubt * span:
-            return None
-        self.recent.append(q)
-        if len(self.recent) < 2 or max(self.recent) > self.agree * min(self.recent):
-            return None
-        q = float(np.sqrt(self.recent[0] * self.recent[1]))
-        q = q if q >= self.lo else 1.0
-        if abs(q / self.ratio - 1.0) < 0.05:
-            return None
-        self.ratio = q
-        return q
-
-
 _STATE_LOCK = threading.Lock()
 
 
@@ -526,19 +439,6 @@ def load_scale(default: float = 1.0, profile: str = "gta-vcam") -> float:
     except (TypeError, ValueError):
         return default
     return v if 0.5 < v < 2.0 else default
-
-
-def load_ratio(profile: str = "gta-vcam") -> float:
-    """TrueSpeedRatio of the previous drive; 1.0 = none."""
-    try:
-        v = float(_read_state().get(f"{profile}:true_ratio", 1.0))
-    except (TypeError, ValueError):
-        return 1.0
-    return v if TrueSpeedRatio.lo <= v <= TrueSpeedRatio.hi else 1.0
-
-
-def save_ratio(ratio: float, profile: str = "gta-vcam") -> None:
-    save_scale(ratio, f"{profile}:true_ratio")
 
 
 def save_scale(scale: float, profile: str = "gta-vcam") -> None:

@@ -78,11 +78,6 @@ def test_off_road_start_still_heads_straight_for_the_route():
 
 
 # ---------------------------------------------------------------- openpilot's path against the minimap roads
-def _straight(x0: float, x1: float, y: float = 0.0) -> np.ndarray:
-    xs = np.arange(x0, x1 + 0.01, 0.5)
-    return np.stack([xs, np.full_like(xs, y)], axis=1)
-
-
 def test_ego_to_px_inverts_px_to_ego_with_perspective():
     c = cfg()
     c.persp_horizon_y, c.persp_ratio = -0.48, 1.2
@@ -91,31 +86,3 @@ def test_ego_to_px_inverts_px_to_ego_with_perspective():
     xy = np.array([[3.0, 0.0], [10.0, 2.5], [20.0, -4.0], [25.0, 1.0]])
     back = mm.px_to_ego(mm.ego_to_px(xy))
     assert np.allclose(back, xy, atol=1e-6)
-
-
-def test_path_on_the_road_is_not_flagged():
-    mm = MinimapRoute(cfg())
-    mm.process(canvas())
-    off, checked, road = mm.path_terrain(_straight(0.0, 30.0))
-    assert off is None and checked >= 20.0 and road > 0.9
-
-
-def test_path_turning_off_the_road_is_flagged_where_it_leaves():
-    mm = MinimapRoute(cfg())
-    mm.process(canvas())  # our road is 31 px = 7.75 m wide, grass on both sides
-    xs = np.arange(0.0, 30.0, 0.5)
-    ys = np.where(xs < 8.0, 0.0, (xs - 8.0) * 1.0)  # straight 8 m, then 45 deg to the left
-    off, _, _ = mm.path_terrain(np.stack([xs, ys], axis=1))
-    # the car's right side (1.5 m) leaves the road when the centre is ~5 m left: x ~ 8 + (3.9 + 1.5) ~ 13 m
-    assert off is not None and 10.0 <= off <= 16.0
-
-
-def test_driving_along_a_narrow_median_is_not_flagged():
-    img = canvas()
-    img[:, 166:206] = ROAD  # a second carriageway to the right ...
-    img[:, 164:168] = GRASS  # ... behind a 1 m grass median right next to our lane
-    mm = MinimapRoute(cfg())
-    mm.process(img)
-    # the path hugs the median: its centre runs on the median strip itself
-    off, _, _ = mm.path_terrain(_straight(0.0, 30.0, y=-(165 - ARROW[0]) * 0.25))
-    assert off is None

@@ -42,9 +42,6 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
                     help="auto: engage on start; gesture: stand by until the driver double-presses the arm button")
     ap.add_argument("--arm-button", choices=sorted(ARM_BUTTONS), default="create",
                     help="controller button for the engage gesture (create is intercepted by rpbridge: no game effect)")
-    ap.add_argument("--lead-veto", choices=["on", "off"], default="off",
-                    help="drop openpilot vision leads that YOLO does not confirm (virtual-camera seam artifacts); off: in "
-                         "recorded drives with a low car every lead it dropped was a real obstacle")
     ap.add_argument("--turn-assist", choices=["on", "off"], default="on",
                     help="read the game's GPS turn instruction, slow down and use the blinker so openpilot turns")
     ap.add_argument("--speed-calib", choices=["on", "off"], default="on",
@@ -90,11 +87,6 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
                          f"Default {GAME_DEADZONE} on live profiles (GTA6's default, Settings > Controller > Deadzone "
                          "(left stick) = 4) and 0 on simulator profiles (the simulator has none); "
                          "set 0 if you turned the in-game deadzone off")
-    ap.add_argument("--speed-xcheck", choices=["fill", "legacy", "strict", "off"], default="fill",
-                    help="how openpilot's camera odometry is used next to the optical-flow speed: fill = only while the "
-                         "flow has no reading, following the odometry's relative change; legacy = replace the flow when "
-                         "they disagree; strict = legacy, but only if the odometry is steady; off = flow only. "
-                         "The odometry can read several times the true speed in GTA")
     ap.add_argument("--speed-predict", choices=["on", "off"], default="off",
                     help="experimental: add the speed change our own throttle/brake should have caused but the camera "
                          "has not seen yet (about 1.3 s). Off by default: with one fixed car model it made the surge "
@@ -107,9 +99,6 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--auto-exposure", type=float, default=None, metavar="Y",
                     help="brighten the virtual camera (gamma on luma) so the road below the horizon averages Y "
                          "(0-255); for night driving. Default: off")
-    ap.add_argument("--path-check", choices=["act", "log", "off"], default="log",
-                    help="minimap look-ahead: when openpilot's path runs onto terrain a few metres ahead, 'act' disengages "
-                         "and brakes, 'log' only prints it (default: the minimap's roads are too imprecise at night)")
     ap.add_argument("--steer-boost", type=float, default=1.0,
                     help="multiply openpilot's curvature before mapping it to the stick (the game car under-turns)")
     ap.add_argument("--steer-slew", type=float, default=3.0,

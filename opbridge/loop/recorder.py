@@ -116,23 +116,17 @@ class RecorderMixin:
             "pack_ms": round(self.stats.get("pack_ms", 0.0), 1), "gap_ms": round(self.stats.get("send_gap_ms", 0.0), 1),
             "lead_ms": round(self.stats.get("lead_ms", 0.0), 1), "even": int(self.settings["picture"].even), "roof_on": int(self.settings["ego_finder"].roof),
             "cam_miss": self.stats["cam_miss"],
-            "v_replaced": self.speed_xc.replaced, "co_ratio": round(self.speed_xc.ratio(), 3),
-            "co_rejected": self.speed_xc.rejected,
             "v_route": None if self.route_floor is None else round(self.route_floor, 2),
-            "v_ratio": None if self.true_ratio is None else round(self.true_ratio.ratio, 2),
             # chase camera of this vehicle against the profile's (1 = the same), and the speed scale the lane width alone gives
             "geo_k": round(self.geo_k, 3),
             "s_width": None if self.cam_height is None or self.cam_height.by_width is None else round(self.cam_height.by_width, 3),
             "stands": int(self.stands.on),
             "v_flow": None if self.v_flow_raw is None else round(float(self.v_flow_raw), 3),
-            "v_sure": int(self.flow_doubt.sure(time.monotonic())),
             "fuel": 2 if self.fuel.empty else int(self.fuel.low), "rec": self.rec_phase, "rec_count": self.recovery.count, "rec_lv": self.recovery.level, "rec_hint": self._stuck_side(time.monotonic()),
             "block": self.engage_block, "lane_deg": None if self.lane_deg is None else round(self.lane_deg, 1),
             "lane_src": self.lane_src, "route_deg": None if self.route_deg is None else round(self.route_deg, 1),
             "offroad": (None if self.offroad.last is None else
                         [round(self.offroad.last[0], 2), round(self.offroad.last[1], 2), self.offroad.active(time.monotonic())]),
-            "path_off": (None if self.path_off[1] is None or time.monotonic() - self.path_off[0] > 0.5
-                         else round(self.path_off[1], 1)),
             "route_side": self._route_side_log(),
             "oncoming": [int(self.oncoming.wrong), *(self.oncoming.count(time.monotonic(), s) for s in ("right", "left"))],
             # seconds since a vehicle went our way on our left / in our lane (None: not within a minute; oncoming.py same_min_u)
@@ -156,7 +150,7 @@ class RecorderMixin:
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
             "odo_age": round(time.monotonic() - self.odo_done_t, 2),  # seconds since the minimap reader's last reading
-            "line_y": round(self.line_y, 2), "map_k": round(self.map_scale.k, 2), "veto": round(self.veto_x, 1),
+            "line_y": round(self.line_y, 2), "map_k": round(self.map_scale.k, 2),
             "fol": self.follower.info if self.turn is not None and self.turn.manual else None,
             # Route line: updated how many seconds ago, present or not,
             # point count (tells "no route" apart: unreadable vs stale)
@@ -173,7 +167,10 @@ class RecorderMixin:
             # takeover active, yellow line lateral position (m, left positive)
             "ww": None if self.wrongway is None else [self.wrongway.last, int(self.wrongway.active), int(self.ww_latched),
                                                       [round(q.y_m, 1) for q in self.ww_lines], [round(q.y_m, 1) for q in self.ww_dim],
-                                                      [round(q.y_m, 1) for q in self.ww_left]],
+                                                      [round(q.y_m, 1) for q in self.ww_left],
+                                                      # [y, blue/red, green/red, road light] of the lines on the right: kept, white
+                                                      [[[round(q.y_m, 1), *(round(c, 3) for c in q.paint)] for q in ls if q.paint]
+                                                       for ls in (self.ww_lines, self.ww_white)]],
             "blinker": [bool(cs.leftBlinker), bool(cs.rightBlinker)],
             "desire": [round(float(q), 2) for q in self.sm["modelV2"].meta.desireState],
             "aeb": None if self.aeb is None or self.aeb.obs is None else
