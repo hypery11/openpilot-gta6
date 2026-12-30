@@ -128,17 +128,17 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.7, on openpilot 1.0)
+## Status (v0.8, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 235 recorded test drives on openpilot 1.0 (23 to 30 December 2026): **193 reached the destination (82%)**. Read it with
+- 236 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **194 reached the destination (82%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
-  geometry and speed follow; that was tried live with one lifted pickup (eight drives, one of them
+  geometry and speed follow; that was tried live with one lifted pickup (nine drives, one of them
   ended in a collision) and a change back.
 - Since v0.5 the steering allows for the game's real delay. The wheels touch a lane line 1.5% of the time (9 motorway
   drives) instead of 6.8% (69 earlier drives on all kinds of roads); on the same two motorway curves 0 to 3% instead of
@@ -159,6 +159,11 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
 - It brakes for stop lines but does not stop in front of them. With v0.7.2 at night a lifted pickup stopped twice with its nose
   about 0.5 to 1.5 m past the line, and once it rolled over the line at 3 km/h. openpilot's wish to stop now also counts while
   the bridge follows the drawn route into a turn, where the car used to roll through at 11 km/h.
+- Through turns, and after them until openpilot sees a lane, the bridge follows the route drawn on the minimap by itself. The car
+  could swing from side to side there, because the start of that line is not readable in every picture. Since v0.8 the readings
+  of the last 0.8 seconds are put together. Calmer, not cured: played again over recorded drives, the stick still goes back and
+  forth about twice in 10 seconds after a turn (2.3 instead of 2.6 times), and once in the turn itself (1.0 instead of 1.6).
+- It does not stop at the destination by itself: be ready to take over there.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a

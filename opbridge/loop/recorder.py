@@ -6,6 +6,7 @@ Part of GTA6Bridge split out of opbridge/run.py: self is the GTA6Bridge; all sta
 from __future__ import annotations
 
 import json
+import math
 import time
 import cv2
 import numpy as np
@@ -152,6 +153,8 @@ class RecorderMixin:
                                                    round(self.turn.turned_deg, 1)],
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
+            "north": (round(-math.degrees(self.compass.h) % 360.0, 1)  # camera bearing
+                      if self.compass.t is not None and self.compass.t - self.compass.seen_t < 1.0 else None),
             "odo_age": round(time.monotonic() - self.odo_done_t, 2),  # seconds since the minimap reader's last reading
             "line_y": round(self.line_y, 2), "map_k": round(self.map_scale.k, 2),
             "fol": self.follower.info if self.turn is not None and self.turn.manual else None,

@@ -61,10 +61,12 @@ from opbridge.fuel import FuelLight  # noqa: E402
 from opbridge.hud import ADVISOR_PORT, HudSender, ViewSender  # noqa: E402
 from opbridge.minimap_dest import OffRoad  # noqa: E402
 from opbridge.navinstr import DistCheck  # noqa: E402
+from opbridge.compass import Compass  # noqa: E402
 from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
 from opbridge.picrate import PictureRate  # noqa: E402
 from opbridge.opready import wait_until_ready  # noqa: E402
+from opbridge.routememory import RouteMemory  # noqa: E402
 from opbridge.routeodo import RouteSpeed, SpeedScaleCalibrator, load_body, load_own_box, load_scale, stored  # noqa: E402
 from opbridge.camheight import CameraHeight, geometry  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
@@ -218,7 +220,11 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.route_cue: tuple | None = None  # (time, minimap route line {dir, to, off} | None)
         # (time, route line in "car-heading coordinates" (N, 2) meters | None): for route following (pure pursuit)
         self.route_xy: tuple | None = None
-        self.route_fill = 0.0  # minimap metres from the car to the first drawn route point (RouteFollower fill_m), 0 = not a drawn route
+        # what route following steers by: (time, that line put together from the last readings (routememory.py), minimap metres from the
+        # car to its first drawn point (RouteFollower fill_m, 0 = not a drawn route))
+        self.follow_line: tuple | None = None
+        self.compass = Compass()
+        self.route_mem = RouteMemory()
         # the minimap rotates with the camera, not the car heading (the camera lags 15–20° in turns) →
         # use the player arrow angle on the minimap to rotate the route back to car-heading coordinates
         # (time, arrow angle in degrees | None): car heading relative to the camera, right positive

@@ -12,6 +12,7 @@ import time
 import cv2
 import numpy as np
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad
+from opbridge.compass import camera_bearing
 from opbridge.fuel import red_pump
 from opbridge.navinstr import arrow_heading, read_turn, rotate_route, route_cues
 from opbridge.routeodo import read_route_distance, read_route_label, save_scale
@@ -178,8 +179,15 @@ class NavMixin:
                 self.route_xy = (tn, rx_car)
                 # straight fill from the car to the first point the minimap draws: only for the drawn route itself (a connector,
                 # approach or cyan-direction path is not one)
-                self.route_fill = float(res.start_gap_m or 0.0) if (rx_car is not None and res is not None and res.found
-                                                                   and rc is res.route_xy) else 0.0
+                drawn = rx_car is not None and res is not None and res.found and rc is res.route_xy
+                fill = float(res.start_gap_m or 0.0) if drawn else 0.0
+                head = self.compass.update(t, camera_bearing(bgr), a)
+                if self.compass.slipped:
+                    self.route_mem.clear()
+                if drawn:
+                    rc, fill = self.route_mem.update(t, rc, fill, head, head - math.radians(self.arrow_deg), self.motion.m.v, self.map_scale.k)
+                    rx_car = rotate_route(rc, self.arrow_deg)
+                self.follow_line = (tn, rx_car, fill)
                 if rc is not None:
                     self.route_seen_t = tn
                 if self.route_xy[1] is not None and self.lane_hold and not follow:
@@ -271,7 +279,7 @@ class NavMixin:
         """Route-follow path: the route line (car-heading frame) shifted into our lane (line_y = route line position
         measured before route following began). No fresh route → None. real: in real metres (opbridge/mapscale.py), for
         steering; otherwise in the minimap's configured metres, which the "route is behind us" checks were tuned with."""
-        rx = self.route_xy
+        rx = self.follow_line
         fresh_route = rx is not None and rx[1] is not None and now - rx[0] <= 0.6
         # Wrong-way but the route is behind us (needs a U-turn): on the wrong side of a divided highway, right of the
         # yellow line is the median, not our lane (2026-11-21 run 40: driving right of the yellow line → onto the
@@ -310,10 +318,10 @@ class NavMixin:
     def _follow_fill(self, now: float) -> float:
         """Real metres from the car to the first point the minimap draws of the route (RouteFollower.step fill_m); 0 when the
         route is stale or not the drawn route."""
-        rx = self.route_xy
+        rx = self.follow_line
         if rx is None or rx[1] is None or now - rx[0] > 0.6:
             return 0.0
-        return self.route_fill * self.map_scale.k
+        return rx[2] * self.map_scale.k
 
     def _start_follow(self, now: float) -> None:
         """Start route following: keep the route line's lateral position relative to the lane (kept_offset; none measured →

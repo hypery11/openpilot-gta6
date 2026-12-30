@@ -23,7 +23,7 @@ def test_scale_follows_the_speed_slowly():
 def _nav(k, line_y=0.0, side="right", phase="manual"):
     x = np.arange(0.0, 13.0)
     route = np.vstack([np.stack([x, 0 * x], axis=1), np.stack([0 * x[1:] + 12.0, -x[1:]], axis=1)])  # right turn after 12 map metres
-    return SimpleNamespace(route_xy=(0.0, route), ww_latched=False, oncoming=SimpleNamespace(wrong=False), ww_uturn_said=False, ww_t=-9.0,
+    return SimpleNamespace(follow_line=(0.0, route, 0.0), ww_latched=False, oncoming=SimpleNamespace(wrong=False), ww_uturn_said=False, ww_t=-9.0,
                            ww_lines=None, line_y=line_y, turn=SimpleNamespace(phase=phase, side=side), map_scale=SimpleNamespace(k=k),
                            line_samples=deque())
 
@@ -75,7 +75,7 @@ def test_corner_is_cut_less_than_with_the_fixed_scale():
 def _behind_nav(ww_latched=True, oncoming=False, ww_behind=None):
     x = np.arange(0.0, 20.0)
     route = np.stack([-x, 0 * x + 0.5], axis=1)  # the route runs straight behind us
-    return SimpleNamespace(route_xy=(0.0, route), ww_latched=ww_latched, oncoming=SimpleNamespace(wrong=oncoming), ww_uturn_said=False,
+    return SimpleNamespace(follow_line=(0.0, route, 0.0), ww_latched=ww_latched, oncoming=SimpleNamespace(wrong=oncoming), ww_uturn_said=False,
                            ww_t=-9.0, ww_lines=None, line_y=0.0, turn=None, map_scale=SimpleNamespace(k=1.0), line_samples=deque(),
                            ww_behind=ww_behind)
 

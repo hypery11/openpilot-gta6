@@ -91,6 +91,7 @@ class DriveMixin:
             # Steering toward a vehicle right beside us at speed (D94: cut toward the left-turn lane into a car coming up in it)
             st_, guard = self.side_hold.steer(now, st_, v)
             if guard:
+                self.follower.sent(st_)
                 thr_, brk_ = 0.0, (max(brk_, self.side_hold.cfg.guard_brake) if v > 3.0 else brk_)
                 if not self.guard_said:
                     print(f"[opbridge] {self.side_hold.what} beside us: not steering toward it", flush=True)

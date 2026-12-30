@@ -612,6 +612,13 @@ class RouteFollower:
         by online identification."""
         return curve_effect(self.cfg.stick_curve, u) * self.cfg.k_full
 
+    def sent(self, u: float) -> None:
+        """The stick really sent after step(), if another rule changed it (a car beside us: 0). Taken for sent, the turn that never came
+        was missing from the prediction (2026-12-30, D405: 0.5 s at 0 while asking for 0.3, then 0.68)."""
+        if self.hist:
+            self.hist[-1] = (self.hist[-1][0], self.effect(u) * self._full_lock() / self.cfg.k_full, self.hist[-1][2])
+            self.u = u
+
     def _full_lock(self) -> float:
         """Curvature (1/m) this car reaches at full lock at the present speed."""
         s = 1.0 if self.lock_scale is None else max(0.05, float(self.lock_scale(self.v_now)))
