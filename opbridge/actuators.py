@@ -46,20 +46,49 @@ def self_stop(v: float) -> float:
     return float(np.interp(v, SELF_STOP_V, SELF_STOP_A))
 
 
-def slow_down(decel: float, v: float, too_fast: bool = False) -> tuple[float, float]:
-    """(R2, L2) for a deceleration (m/s², positive) at v (m/s).
+# Between rolling and the self-stop the game has nothing for pedals that are held, and it only looks at R2 minus L2 (R2 0.30 with
+# L2 0.27 rolls like R2 0.03, 0.20 with 0.20 stops like nothing pressed). Pumping gives everything in between: each time everything
+# is released for RELEASE_S the car loses about 0.5 m/s ('97, 2026-12-30, 0 to 25 km/h: every 0.7 s 0.2 to 0.7 m/s², every 0.5 s
+# 1.0 to 1.6, every 0.3 s 2.4 to 2.7, every 0.2 s 3.7). Releasing for 0.05 s does nothing while the car creeps.
+RELEASE_S = 0.10
+PUMP_GAP = 1.2  # m/s²: pump only where rolling and the lightest braking are further apart than this (below about 27 km/h)
 
-    Between rolling and the lightest braking the game has nothing: 0.7 or 3 m/s² at 18 km/h, 0 or 4 at 10. There it is one or the other,
-    whichever is nearer, and the lightest braking as soon as the car is `too_fast` for what was asked so far: right on average.
-    Pressing on with R2 0 stopped D400 13 m before the line; waiting for more than the request took D407 over it."""
-    least = max(self_stop(v), BRAKE_START + BRAKE_GAIN * BRAKE_LEAST)
-    if decel >= least:
-        return ROLL_THROTTLE, min(1.0, (decel - BRAKE_START) / BRAKE_GAIN)
-    roll = roll_decel(v)
-    if decel > 0.5 * (roll + least) or (too_fast and decel > roll):
+
+def least_braking(v: float) -> float:
+    """Deceleration (m/s²) at v (m/s) of the lightest braking the game has for pedals that are held."""
+    return max(self_stop(v), BRAKE_START + BRAKE_GAIN * BRAKE_LEAST)
+
+
+class Brake:
+    """(R2, L2) for a deceleration (m/s², positive) at v (m/s), called again and again: what the game cannot do with held pedals
+    is made of short releases, as many as it takes to be right on average."""
+
+    def __init__(self) -> None:
+        self.owed = 0.0  # m/s the car should have lost by now and has not
+        self.release_s = 0.0  # this much of the present release is left
+
+    def reset(self) -> None:
+        self.owed = self.release_s = 0.0
+
+    def step(self, decel: float, v: float, dt: float) -> tuple[float, float]:
+        least, roll = least_braking(v), roll_decel(v)
+        if decel >= least:
+            self.reset()
+            return ROLL_THROTTLE, min(1.0, (decel - BRAKE_START) / BRAKE_GAIN)
         # the released throttle rather than L2 where they do the same: L2 held a moment too long is reverse
-        return (0.0, 0.0) if self_stop(v) >= least else (ROLL_THROTTLE, BRAKE_LEAST)
-    return ROLL_THROTTLE, 0.0
+        lightest = (0.0, 0.0) if self_stop(v) >= least else (ROLL_THROTTLE, BRAKE_LEAST)
+        if least - roll < PUMP_GAP:
+            self.reset()
+            return lightest if decel > 0.5 * (roll + least) else (ROLL_THROTTLE, 0.0)
+        pulse = (least - roll) * RELEASE_S
+        if self.release_s <= 1e-6 and self.owed >= 0.5 * pulse:
+            self.release_s = RELEASE_S
+        if self.release_s > 1e-6:
+            self.release_s -= dt
+            self.owed += (decel - least) * dt
+            return lightest
+        self.owed = max(-0.5 * pulse, min(2.0 * pulse, self.owed + (decel - roll) * dt))
+        return ROLL_THROTTLE, 0.0
 
 
 @dataclass
@@ -133,11 +162,13 @@ class ActuatorMapper:
         self.cfg = cfg or ActuatorConfig()
         self.lat = LateralController(self.cfg.lateral)
         self.u_prev = 0.0
+        self.brake = Brake()
         # online-calibrated gain ratio (opbridge/steerid.py GainAdapter; > 1 = this car turns more than the table)
         self.gain_scale = 1.0
 
     def reset(self) -> None:
         self.u_prev = 0.0
+        self.brake.reset()
 
     def steer(self, curvature: float, v: float, dt: float) -> float:
         """openpilot curvature (right turn positive, 1/m) → left stick X (+ = right).
@@ -171,10 +202,10 @@ class ActuatorMapper:
             u = math.copysign(float(np.interp(abs(u), [a for a, _ in pts], [b for _, b in pts])), u)
         return anti_deadzone(u, max(0.0, dz - self.cfg.lane_edge_below))
 
-    def pedals(self, accel: float, v: float) -> tuple[float, float]:
+    def pedals(self, accel: float, v: float, dt: float = 0.01) -> tuple[float, float]:
         """openpilot desired acceleration (m/s²) → (R2, L2).
 
-        Slowing down: less throttle down to ROLL_THROTTLE, which slows by roll_decel(), then slow_down(). The residual is left to
+        Slowing down: less throttle down to ROLL_THROTTLE, which slows by roll_decel(), then Brake. The residual is left to
         openpilot's longcontrol integrator; at walking pace, where rolling does not slow, any request stops the car.
         """
         p = self.cfg.pedals
@@ -185,12 +216,19 @@ class ActuatorMapper:
             rd = roll_decel(v)
             if -accel < rd:
                 return min(p.throttle_max, max(ROLL_THROTTLE, thr * (1.0 + accel / rd))), 0.0
-            thr, brk = slow_down(-accel, v, too_fast=rd < 0.35)
+            thr, brk = self.brake.step(-accel, v, dt)
             return thr, min(p.brake_max, brk)
         thr += p.throttle_per_accel * accel
         if v < p.launch_speed and accel > p.launch_accel:
             thr = max(thr, p.launch_throttle)
         return min(p.throttle_max, thr), 0.0
+
+    def slow_at_least(self, decel: float, accel: float, v: float, own: tuple[float, float] | None = None) -> tuple[float, float]:
+        """(R2, L2) that slow by `decel` (m/s², positive), or by more if openpilot itself asks for more (`accel`). own: the pedals of
+        the SpeedTracker, never weakened. Its Brake starts afresh every pass while something else slows the car, so what openpilot
+        asks for has to be pumped here."""
+        thr, brk = self.pedals(min(-decel, accel), v)
+        return (thr, brk) if own is None else (min(own[0], thr), max(own[1], brk))
 
 
 # time points of openpilot longitudinalPlan.speeds (ModelConstants.T_IDXS[:CONTROL_N])
@@ -228,8 +266,8 @@ class SpeedTrackConfig:
     # 2026-12-19, D31, an empty ramp uphill: asked -0.5 to -1.3, got -2.0 to -2.7, and 59 km/h ended in a standstill. Over that day's
     # 3.5 h, 51 slow-downs without a lead car ended standing: asked -1.05, got -1.82 (medians), half of them braking although the car
     # was already slower than the reference. Now: slower than the reference by more than brake_err = no L2, and for a moderate
-    # request (weaker than ease_accel) at ease_min_mps or more also part of the throttle that holds the speed. Not below that
-    # speed: stopping a little early is better than creeping into a junction.
+    # request (weaker than ease_accel) also part of the throttle that holds the speed. Below ease_min_mps only for requests weaker
+    # than coast_accel: stopping a little early is better than creeping into a junction.
     # Since 2026-12-30 that part is `err_accel` below: throttle and L2 follow the wanted acceleration without a step.
     ease_accel: float = -1.5
     ease_min_mps: float = 8.0  # 6.0 still gave throttle 4-6 m before the standstill at recorded red lights (open-loop replay)
@@ -259,12 +297,14 @@ class SpeedTrackConfig:
     # L2 0.05-0.11 while openpilot asked +2.0: 25 s at 19 km/h (GPS distance: 135 m), 9.3 s of L2. In all 123 drives since
     # 12-20: 261 s of L2 while openpilot asked > 1 m/s² (AEB not counted), mostly right after the start.
     no_brake_accel: float = 0.3
-    # Requests between ease_accel and no_brake_accel at ease_min_mps or more: wanted acceleration = plan + err_accel x (reference -
+    # Requests between ease_accel (coast_accel below ease_min_mps) and no_brake_accel: wanted acceleration = plan + err_accel x (reference -
     # speed), and the pedals follow it without a step: the holding throttle at 0, none at engine braking, L2 only beyond that.
     # Before, 0.8 m/s above the reference (the speed estimate swings by 1.0) or a request of -0.5 took the throttle from 0.30 to 0
     # at once. That slowed the car by 1.2 m/s² for the 0 to 0.5 asked, and the driving model carries on a slowing it sees: the
     # "needless braking" (D376-D397, > 40 km/h, no car ahead: the step acted 17 % of the time, and in the 2 s before 27 of 32
     # braking wishes; wish < -0.5 in 0.3 % of the moments when the car had held its speed, in 12 % after it had slowed by > 1 m/s²).
+    # Below ease_min_mps too since `Brake` can brake lightly: until then a request of -0.1 to -0.5 got the holding throttle, below 18 km/h
+    # the car did not slow at all (65 s in 34 drives: asked -0.35, got -0.02), and D411 stopped a car's length behind the stop line.
     err_accel: float = 0.5  # 1/s
     hold_brake: float = 0.4  # how far the learned holding throttle may go below 0: a long way downhill needs steady L2
 
@@ -287,10 +327,12 @@ class SpeedTracker:
         self.i = self.cfg.i_init
         self.e = 0.0
         self.v_ref: float | None = None
+        self.brake = Brake()
         self.launch_s = 0.0  # how long the launch (low speed, asked to accelerate) has lasted: throttle ramps up
 
     def reset(self) -> None:
         self.e = 0.0
+        self.brake.reset()
         self.v_ref = None  # the integral (this car's holding throttle) is kept
         self.launch_s = 0.0
 
@@ -326,15 +368,17 @@ class SpeedTracker:
             return 0.0, 0.0  # stopped: press nothing (L2 at standstill = reverse)
         e = v_tgt - v
         self.e = e
-        if v >= c.ease_min_mps and c.ease_accel < a_tgt <= c.no_brake_accel:
+        if (c.ease_accel if v >= c.ease_min_mps else c.coast_accel) < a_tgt <= c.no_brake_accel:
             need = a_tgt + c.err_accel * e
             if need < 0.0 or a_tgt <= c.coast_accel:
                 self.launch_s = 0.0
-                self.i = max(-c.hold_brake, min(c.i_max, self.i + c.ki * e * dt))
+                self.i = max(-c.hold_brake if v >= c.ease_min_mps else 0.0, min(c.i_max, self.i + c.ki * e * dt))
+                # near the creeping speed the car needs less and less throttle to hold its speed, down to ROLL_THROTTLE
                 roll, hold = roll_decel(v), max(self.i, c.i_init)
-                u = self.i + min(0.0, need) / roll * hold
+                full = max(roll, ROLL_DECEL_A[1])
+                u = (self.i * roll + hold * min(0.0, need)) / full
                 if u < 0.0:
-                    return slow_down(roll * (1.0 - u / hold), v)
+                    return self.brake.step(roll - u * full / hold, v, dt)
                 return min(self.throttle_max, max(ROLL_THROTTLE, u)), 0.0
         if a_tgt <= c.coast_accel:
             # integral frozen: releasing the throttle is temporary,
@@ -344,15 +388,11 @@ class SpeedTracker:
                 return 0.0, 0.0
             if e > c.brake_err:
                 return ROLL_THROTTLE, 0.0
-            return self._slow(a_tgt, e, v)
-        if e < -c.brake_err:
+            return self._slow(a_tgt, e, v, dt)
+        if e < -c.brake_err:  # the plan wants more speed: ease the throttle, never brake (D156)
             self.launch_s = 0.0
             self.i = max(0.0, self.i + c.ki * e * dt)
-            if v < c.stop_speed:
-                return 0.0, 0.0
-            if a_tgt > c.no_brake_accel:  # the plan wants more speed: ease the throttle, never brake (D156)
-                return min(self.throttle_max, max(ROLL_THROTTLE, self.i + c.kp * e + c.ff_accel * a_tgt)), 0.0
-            return self._slow(a_tgt, e, v)
+            return min(self.throttle_max, max(ROLL_THROTTLE, self.i + c.kp * e + c.ff_accel * a_tgt)), 0.0
         thr = self.i + c.kp * e + c.ff_accel * a_tgt
         if not (thr >= self.throttle_max and e > 0):  # stop integrating upwards while saturated (anti-windup)
             self.i = min(c.i_max, max(-c.hold_brake if v >= c.ease_min_mps else 0.0, self.i + c.ki * e * dt))
@@ -368,9 +408,9 @@ class SpeedTracker:
             thr *= max(0.0, 1.0 - (a_meas - c.accel_cap) / max(c.accel_rolloff, 1e-3))
         return min(self.throttle_max, max(ROLL_THROTTLE if v >= c.stop_speed else 0.0, thr)), 0.0
 
-    def _slow(self, a_tgt: float, e: float, v: float) -> tuple[float, float]:
+    def _slow(self, a_tgt: float, e: float, v: float, dt: float) -> tuple[float, float]:
         """Pedals for the plan plus the correction towards the reference speed."""
-        return slow_down(-a_tgt - self.cfg.err_accel * e, v, too_fast=e < -self.cfg.brake_err and a_tgt < 0.0)
+        return self.brake.step(-a_tgt - self.cfg.err_accel * e, v, dt)
 
 
 @dataclass

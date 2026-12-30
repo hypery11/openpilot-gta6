@@ -1,7 +1,7 @@
 """Slowing down with the throttle released must follow the request, not just exceed it (opbridge/actuators.py: SpeedTracker); 2026-12-19, D31."""
 import pytest
 
-from opbridge.actuators import ROLL_THROTTLE, SpeedTracker, slow_down
+from opbridge.actuators import RELEASE_S, ROLL_THROTTLE, ActuatorMapper, Brake, SpeedTracker, roll_decel, self_stop
 
 DT = 0.05
 
@@ -198,11 +198,94 @@ def test_the_pedals_do_what_the_table_says():
     """no pedal value the game does not react to, and a request the game can follow exactly gets exactly that"""
     for v in (1.0, 2.7, 4.0, 7.0, 10.0, 16.0):
         for k in range(120):
-            for fast in (False, True):
-                r2, l2 = slow_down(0.05 * k, v, fast)
+            brake = Brake()
+            for _ in range(40):
+                r2, l2 = brake.step(0.05 * k, v, 0.01)
                 assert l2 == 0.0 or l2 >= 0.03
                 assert r2 in (0.0, ROLL_THROTTLE)
     for v in (7.0, 12.0, 20.0):
         for decel in (2.0, 3.0, 4.0, 6.0):
-            assert 1.5 + 11.0 * slow_down(decel, v)[1] == pytest.approx(decel, abs=0.05)
-        assert slow_down(0.5, v) == (ROLL_THROTTLE, 0.0)
+            if decel >= _own(v) and decel >= 1.83:
+                assert 1.5 + 11.0 * Brake().step(decel, v, 0.01)[1] == pytest.approx(decel, abs=0.05)
+        assert Brake().step(0.5, v, 0.01) == (ROLL_THROTTLE, 0.0)
+
+
+@pytest.mark.parametrize("v", [1.5, 2.7, 4.0, 6.0])
+@pytest.mark.parametrize("decel", [0.8, 1.4, 2.0])
+def test_light_braking_is_pumped_and_right_on_average(v, decel):
+    """The '97 on an airstrip, 2026-12-30: rolling 0.4 s and released 0.1 s, again and again, slowed it by 1.0 to 1.6 m/s²; the same
+    pedals held give 0 or 4 to 6. Releases shorter than 0.1 s did nothing."""
+    brake, dt = Brake(), 0.01
+    roll = {1.5: 0.0, 2.7: 0.0, 4.0: 0.7, 6.0: 0.7}[v]
+    out = [brake.step(decel, v, dt) for _ in range(1000)]
+    slow = [_own(v) if r2 == 0.0 or l2 > 0.0 else roll for r2, l2 in out]
+    assert sum(slow) / len(slow) == pytest.approx(decel, abs=0.15)
+    released = "".join("x" if s > roll else " " for s in slow).split()
+    assert len(released) >= (3 if decel - roll < 0.2 else 5)  # several short ones, not one long one
+    assert all(len(x) >= RELEASE_S / dt - 1 for x in released[:-1])
+
+
+def test_pumping_forgets_an_old_request():
+    brake = Brake()
+    for _ in range(12):
+        brake.step(1.5, 3.0, 0.01)
+    brake.reset()
+    assert brake.step(0.0, 3.0, 0.01) == (ROLL_THROTTLE, 0.0)
+    tracker = SpeedTracker()
+    tracker.brake.owed = 1.0
+    tracker.reset()
+    assert tracker.brake.owed == 0.0
+
+
+@pytest.mark.parametrize("asked, turn, most", [(-2.0, 0.8, 2.0), (-0.3, 1.4, 1.4)])
+def test_slowing_for_a_turn_never_weakens_what_openpilot_asks(asked, turn, most):
+    """The main loop: the tracker starts afresh every pass while the turn slows the car, so its own light braking never comes about."""
+    mapper, tracker, v = ActuatorMapper(), SpeedTracker(), 4.0
+    out = []
+    for _ in range(1000):
+        own = tracker.step(v, asked, v, 0.01)
+        out.append(mapper.slow_at_least(turn, asked, v, own))
+        tracker.reset()
+    slow = [_own(v) if r2 == 0.0 or l2 > 0.0 else 0.7 for r2, l2 in out]
+    assert sum(slow) / len(slow) == pytest.approx(most, abs=0.2)
+
+
+def test_slowing_for_a_turn_without_a_plan():
+    assert ActuatorMapper().slow_at_least(5.0, 0.0, 4.0) == ActuatorMapper().pedals(-5.0, 4.0)
+
+
+def _creeping_car(r2: float, l2: float, v: float) -> float:
+    """m/s² of the '97: with a trace of throttle it rolls down to 2.7 m/s and creeps on at that speed for ever; slower than that it
+    comes back slowly (a release of 0.1 s every 0.7 s slows it by 0.2 to 0.7 m/s², without coming back that would be 0.7)."""
+    if r2 < 0.015 and l2 < 0.02:
+        return -self_stop(v)
+    a = 6.0 * (r2 - ROLL_THROTTLE) - (roll_decel(v) if v >= 2.7 else -0.5 * (2.7 - v) / 2.7)
+    return min(a, -(1.5 + 11.0 * l2)) if l2 >= 0.03 else a
+
+
+@pytest.mark.parametrize("v0", [2.6, 4.0, 6.0])
+@pytest.mark.parametrize("ask", [-0.25, -0.45])
+def test_light_slowing_is_followed_below_30_kmh(v0, ask):
+    """D411 (2026-12-30): asked for -0.3 to -0.5 at 9 km/h the car got R2 0.09, kept its speed for 2 s and stopped behind the line."""
+    tracker = SpeedTracker()
+    tracker.i = 0.13
+    v, n = v0, 0
+    lost = []
+    while n < 200:
+        r2, l2 = tracker.step(v, ask, v, 0.01)
+        v = max(0.0, v + _creeping_car(r2, l2, v) * 0.01)
+        n += 1
+        lost.append(v0 - v)
+    assert lost[-1] == pytest.approx(-ask * 2.0, abs=0.3)  # after 2 s, not only once it is 0.8 m/s behind the plan
+
+
+def test_throttle_goes_out_without_a_step_down_to_creeping():
+    for v in (2.0, 2.7, 3.0, 5.0, 7.9, 8.1):
+        r2 = []
+        for ask in (-0.02, -0.1, -0.2, -0.3, -0.4, -0.49):
+            tracker = SpeedTracker()
+            tracker.i = 0.2
+            tracker.v_ref = v
+            r2.append(tracker.step(v, ask, v, 0.0)[0])
+        assert all(a >= b for a, b in zip(r2, r2[1:])), (v, r2)
+        assert r2[-1] < 0.09, (v, r2)

@@ -252,6 +252,7 @@ class DriveMixin:
                         print(f"[opbridge] steering gain of this vehicle (actual / table, by speed band): {sc} "
                               f"(estimates {ga.last_est})", flush=True)
             lp = self.sm["longitudinalPlan"]
+            own = None  # (R2, L2) that follow openpilot's plan
             if len(lp.speeds) >= 2 and self.sm.alive["longitudinalPlan"]:
                 # Track openpilot's planned speed (following, cruise),
                 # not the longcontrol acceleration it tunes for real cars
@@ -271,17 +272,15 @@ class DriveMixin:
                 if self.route_side.wrong:  # wrong carriageway, median in between: slowly on to the next gap
                     a_plan = min(a_plan, max(-2.0, 0.5 * (self.route_side.crawl_kph / 3.6 - v)))
                 v_trk = self.v_ctl if v > 3.0 else v  # speed compensated for measurement delay (--speed-predict)
-                thr, brk = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v_trk, 0.01, a_meas=self.a_meas,
-                                                   v_goal=float(lp.speeds[-1]))
+                thr, brk = own = self.speed_tracker.step(float(lp.speeds[0]), a_plan, v_trk, 0.01, a_meas=self.a_meas,
+                                                         v_goal=float(lp.speeds[-1]))
                 self.v_tgt = self.speed_tracker.v_ref or 0.0
                 accel = a_plan
-            else:
-                thr, brk = self.mapper.pedals(accel, v)
+            # mapper.pedals() counts time (light braking is pumped): one call per pass
             slow = self.turn.decel(v) if self.turn is not None and not self.gas_override else 0.0
             if slow > 0:
                 # navigation turn ahead and openpilot brakes too gently for it (TurnConfig.approach_decel)
-                roll, more = self.mapper.pedals(-slow, v)
-                thr, brk = min(thr, roll), max(brk, more)
+                thr, brk = self.mapper.slow_at_least(slow, accel, v, own)
                 self.speed_tracker.reset()
             elif self.turn is not None and not self.gas_override and str(lp.longitudinalPlanSource) == "cruise" \
                     and not lp.shouldStop and not self._model_waits(v) and float(lp.aTarget) < 0.0 \
@@ -290,6 +289,8 @@ class DriveMixin:
                 # lead car, a red light or a stop line has another source and is left alone
                 thr, brk = self.mapper.pedals(hold, self.turn.approach_speed(v))
                 self.speed_tracker.reset()
+            elif own is None:
+                thr, brk = self.mapper.pedals(accel, v)
             if self.red_hold.holding:  # no L2 while stopped: that is reverse
                 thr = 0.0
                 self.speed_tracker.reset()
