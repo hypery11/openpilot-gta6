@@ -48,13 +48,17 @@ class DriveMixin:
             st_, thr_, brk_ = self.follower.step(now, self._follow_path(now), v, yaw_rate=yr, pedals=(self.out[1], self.out[2]),
                                                  fill_m=self._follow_fill(now))
             thr_wanted = thr_
-            if self.op_slow > 0.0:  # up to the turn only the steering is ours (CrawlStop.listens)
-                thr_, brk_ = self.mapper.slow_at_least(self.op_slow, 0.0, v, (thr_, brk_))
+            # up to the turn only the steering is ours (CrawlStop.listens); and at the destination we stop
+            slow = max(self.op_slow, self.arrival.decel(v) if self.arrival is not None else 0.0)
+            if slow > 0.0:
+                thr_, brk_ = self.mapper.slow_at_least(slow, 0.0, v, (thr_, brk_))
+            elif self.arrival is not None and self.arrival.hold:
+                thr_ = brk_ = 0.0
             # route-follow curvature (left positive → right positive), for the AEB corridor
             self.path_curv = -self.follower.kappa
             if self.follower.info.get("lost"):
                 self.follow_lost_t = self.follow_lost_t or now
-                if now - self.follow_lost_t > self.sup.route_lost_s:
+                if now - self.follow_lost_t > self.sup.route_lost_s and not (self.arrival is not None and self.arrival.phase == "last"):
                     self.turn.cancel(now, f"GPS route lost for {self.sup.route_lost_s:g} s while following it")
                     print(f"[opbridge] GPS turn: {self.turn.last_event}", flush=True)
             else:
@@ -194,7 +198,7 @@ class DriveMixin:
                 return
             self.rec_phase = ""
             self._learn_steering(now, st_, yr, v)
-            if self.op_slow <= 0.0:
+            if slow <= 0.0:
                 self.mapper.brake.reset()
             self.mapper.u_prev = st_  # when handing back to openpilot, steering continues from here
             self.speed_tracker.reset()
@@ -282,8 +286,10 @@ class DriveMixin:
                 accel = a_plan
             # mapper.pedals() counts time (light braking is pumped): one call per pass
             slow = self.turn.decel(v) if self.turn is not None and not self.gas_override else 0.0
+            if self.arrival is not None and not self.gas_override:
+                slow = max(slow, self.arrival.decel(v))
             if slow > 0:
-                # navigation turn ahead and openpilot brakes too gently for it (TurnConfig.approach_decel)
+                # navigation turn ahead and openpilot brakes too gently for it (TurnConfig.approach_decel), or the destination
                 thr, brk = self.mapper.slow_at_least(slow, accel, v, own)
                 self.speed_tracker.reset()
             elif self.turn is not None and not self.gas_override and str(lp.longitudinalPlanSource) == "cruise" \
@@ -295,7 +301,8 @@ class DriveMixin:
                 self.speed_tracker.reset()
             elif own is None:
                 thr, brk = self.mapper.pedals(accel, v)
-            if self.red_hold.holding:  # no L2 while stopped: that is reverse
+            # at the destination only from the standstill on: before that slow_at_least pumps, and R2 at 0 would be the game's hardest stop
+            if self.red_hold.holding or (self.arrival is not None and self.arrival.hold and slow <= 0.0 and not self.gas_override):  # no L2 while stopped: that is reverse
                 thr = 0.0
                 self.speed_tracker.reset()
         aeb_mode = ""

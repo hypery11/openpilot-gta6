@@ -153,6 +153,9 @@ class RecorderMixin:
                                                    round(self.turn.turned_deg, 1)],
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
+            "dest": (None if self.arrival is None or not self.arrival.phase else
+                     [self.arrival.phase, None if self.arrival.left is None else round(self.arrival.left, 1), round(self.arrival.togo, 1),
+                      self.arrival.px[-1][1] if self.arrival.px else None]),
             "north": (round(-math.degrees(self.compass.h) % 360.0, 1)  # camera bearing
                       if self.compass.t is not None and self.compass.t - self.compass.seen_t < 1.0 else None),
             "odo_age": round(time.monotonic() - self.odo_done_t, 2),  # seconds since the minimap reader's last reading

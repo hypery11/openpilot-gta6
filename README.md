@@ -128,13 +128,13 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.8, on openpilot 1.0)
+## Status (v0.9, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 236 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **194 reached the destination (82%)**. Read it with
+- 238 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **196 reached the destination (82%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
@@ -163,7 +163,10 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   could swing from side to side there, because the start of that line is not readable in every picture. Since v0.8 the readings
   of the last 0.8 seconds are put together. Calmer, not cured: played again over recorded drives, the stick still goes back and
   forth about twice in 10 seconds after a turn (2.3 instead of 2.6 times), and once in the turn itself (1.0 instead of 1.6).
-- It does not stop at the destination by itself: be ready to take over there.
+- Since v0.9 it stops at the destination by itself. From 60 km/h it slows down over the last 350 m or so and stops **in its lane**,
+  about 10 m before the pin; it does not pull over, so take over there. Tried live twice, both at night: once it stopped gently 8 m
+  before the pin; once, in roadworks, the emergency brake stopped the car first, 23 m before the pin, for something it took for a
+  truck. Engaging at 60 km/h with only 120 m to go is too late to stop in time. `--stop-at-destination off` switches it off.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a

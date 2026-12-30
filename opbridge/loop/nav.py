@@ -14,6 +14,7 @@ import numpy as np
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad
 from opbridge.compass import camera_bearing
 from opbridge.fuel import red_pump
+from opbridge.minimap_dest import route_px
 from opbridge.navinstr import arrow_heading, read_turn, rotate_route, route_cues
 from opbridge.routeodo import read_route_distance, read_route_label, save_scale
 from opbridge.supervisor import line_beside, route_shift
@@ -72,6 +73,8 @@ class NavMixin:
                 self.fuel_t = t
                 if self.fuel.see(t, red_pump(bgr)):
                     print("[opbridge] LOW FUEL: the pump light above the minimap is on", flush=True)
+            if self.arrival is not None:
+                self.arrival.see(t, route_px(bgr))
             if self.turn is not None:
                 self.odo_n += 1
                 follow = self.turn.manual

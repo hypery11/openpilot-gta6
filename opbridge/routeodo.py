@@ -54,7 +54,8 @@ def _tesseract(img: np.ndarray) -> str:
 
 
 def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"\d+(\.\d+)?",), accept: float = 0.7,
-               clean_edges: bool = False, fallback: bool = True, fits: Callable[[str], bool] | None = None) -> str | None:
+               clean_edges: bool = False, fallback: bool = True, fits: Callable[[str], bool] | None = None,
+               ends: Callable[[int], bool] | None = None) -> str | None:
     """Leading digits of a line of white text (grayscale) → the first tesseract result matching patterns; unreadable → None.
 
     Digit span: white (>= thr) columns, up to the first gap >= 6 px wide (the unit text follows).
@@ -69,7 +70,7 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
     try:
         from opbridge.hudocr import read_number
 
-        r = read_number(gray, thr, clean_edges=clean_edges)
+        r = read_number(gray, thr, clean_edges=clean_edges, ends=ends)
         if r is not None and r[0] == "":
             return None  # cut-off number (hudocr.CUT): tesseract guesses worse on these (replay 2026-12-22, see hudocr.CUT)
         if r is not None and r[1] >= accept and any(re.fullmatch(p, r[0]) for p in patterns) and (fits is None or fits(r[0])):
@@ -142,6 +143,20 @@ def label_crop(nv12: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(np.vstack([nv12[y0:y1, x0:x1], nv12[1080 + y0 // 2:1080 + y1 // 2, x0:x1]]), cv2.COLOR_YUV2BGR_NV12)
 
 
+def _blank_behind(crop: np.ndarray, x: int, dark: float = 50.0, stroke: float = 60.0) -> bool:
+    """Nothing written right behind column x of the label? By day the white of a digit can be too faint to be read, its black outline
+    is not: "679" read as 6 and "177" as 1, four times in a row, and the destination seemed 6 m away (2026-12-30, D405, D406). Judged by
+    the brightest channel, where the cyan route line behind the text is not dark. 5149 labels of 50 drives (scratch/op10/label_gap4.py):
+    refuses 68 of 73 numbers that lost digits and 0.6 % of the right ones."""
+    m = crop.max(axis=2).astype(int)
+    g = m[8:29, x + 2:x + 5]
+    if g.shape[1] < 2:
+        return True
+    low = g.min(axis=0)
+    darker = float(np.median(m[:, 100:])) - np.sort(low)[1] > dark  # than the rest of the label
+    return not (darker and np.sort(np.percentile(g, 90, axis=0) - low)[1] > stroke)  # and light and dark within a column: a stroke
+
+
 def read_route_label(crop: np.ndarray, thr: int = 215, darkest: bool = False) -> tuple[float, str] | None:
     """read_route_distance for the piece LABEL_BOX of the picture (about 1 ms)."""
     import cv2
@@ -152,7 +167,7 @@ def read_route_label(crop: np.ndarray, thr: int = 215, darkest: bool = False) ->
     # readings: templates alone day 49.6 -> 80.7 % of pictures read, night/dawn 71.0 -> 94.2 %; D341 1 -> 74 %.
     # No tesseract fallback any more: with it the full reader (7 recordings, 2 Hz) read 73.3 % right and 12.0 % WRONG (5 -> 9,
     # 3 -> 5: 525 -> 925, 397 -> 596, D339's 3xx -> 5xx); templates alone now 86.6 % right, 0.14 % wrong (fallback kept: 89.1 / 1.6 %).
-    out = ocr_digits(g, thr, (r"\d+\.\d{2}", r"\d{1,3}"), accept=0.6, clean_edges=True, fallback=False)
+    out = ocr_digits(g, thr, (r"\d+\.\d{2}", r"\d{1,3}"), accept=0.6, clean_edges=True, fallback=False, ends=lambda x: _blank_behind(crop, x))
     if out is None:
         return None
     if re.fullmatch(r"\d+\.\d{2}", out):
@@ -412,6 +427,12 @@ class RouteSpeed:
             self.zero, self.odd = zero, []
             self.P[0, :] = self.P[:, 0] = 0.0
             self.P[0, 0] = sd * sd
+
+    def left(self) -> float | None:
+        """Metres to the destination now, None = not known; counted on for 3 s when the distance cannot be read."""
+        if self.zero is None or self.x is None or self.t - self.good_t > 3.0:
+            return None
+        return max(0.0, self.zero - float(self.x[0]))
 
     def _shrinks(self) -> float:
         """At least this fast (m/s) the distance has gone down in the last 3 s, whatever we believe: on an unlit road the picture and with

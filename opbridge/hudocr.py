@@ -15,6 +15,7 @@ Templates: opbridge/hud_digits.npz, built from the labelled crops in tests/data/
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -151,7 +152,8 @@ def _speck(kind: str, box: tuple[int, int, int, int]) -> bool:
     return kind == "small" and box[2] - box[0] <= 2 and box[3] - box[1] <= 3
 
 
-def _read_once(gray: np.ndarray, thr: int, tp: dict[str, np.ndarray], clean_edges: bool = False) -> tuple[str, float] | None:
+def _read_once(gray: np.ndarray, thr: int, tp: dict[str, np.ndarray], clean_edges: bool = False,
+               ends: Callable[[int], bool] | None = None) -> tuple[str, float] | None:
     s, worst, prev_x1, gaps = "", 1.0, None, []
     end_x1: int | None = None  # right edge of the last character taken (digit or decimal point)
 
@@ -189,16 +191,19 @@ def _read_once(gray: np.ndarray, thr: int, tp: dict[str, np.ndarray], clean_edge
         worst = min(worst, best)
         prev_x1 = end_x1 = box[2]
     s = s.rstrip(".")
+    if s and ends is not None and not ends(prev_x1 if prev_x1 is not None else end_x1):
+        return CUT
     return (s, worst) if s else None
 
 
 def read_number(gray: np.ndarray, thr: int = 200, templates: dict[str, np.ndarray] | None = None,
-                clean_edges: bool = False) -> tuple[str, float] | None:
-    """Leading digits of a line of white text → (string, lowest match score); not starting with a
+                clean_edges: bool = False, ends: Callable[[int], bool] | None = None) -> tuple[str, float] | None:
+    """ends: asked with the column where the number ends whether it really does (a digit too faint to be seen as ink); no = cut off.
+    Leading digits of a line of white text → (string, lowest match score); not starting with a
     digit → None. Reads once at threshold thr and once at thr − 20 and keeps the more confident one.
     clean_edges: see _ink (route-distance label)."""
     tp = templates or load_templates()
-    cands = [r for r in (_read_once(gray, thr, tp, clean_edges), _read_once(gray, thr - 20, tp, clean_edges)) if r is not None]
+    cands = [r for r in (_read_once(gray, q, tp, clean_edges, *(() if ends is None else (ends,))) for q in (thr, thr - 20)) if r is not None]
     if cands and all(r == CUT for r in cands):
         return CUT
     cands = [r for r in cands if r != CUT]

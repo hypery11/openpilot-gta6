@@ -49,6 +49,8 @@ def build_parser(doc: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--route-speed", choices=["on", "off"], default="on",
                     help="correct the speed read from the picture with the distance to the destination on the minimap (read 10 times "
                          "a second); without a destination nothing changes; needs --speed-calib on")
+    ap.add_argument("--stop-at-destination", choices=["on", "off"], default="on",
+                    help="slow down on the last few hundred metres of the GPS route and stop just before the pin; needs --route-speed on")
     ap.add_argument("--speed-gains", type=float, nargs=3, metavar=("KP", "KI", "BAND"), default=None,
                     help="SpeedTracker gains override (A/B tests)")
     ap.add_argument("--aeb", choices=["on", "off"], default="on",

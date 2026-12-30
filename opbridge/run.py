@@ -61,6 +61,7 @@ from opbridge.fuel import FuelLight  # noqa: E402
 from opbridge.hud import ADVISOR_PORT, HudSender, ViewSender  # noqa: E402
 from opbridge.minimap_dest import OffRoad  # noqa: E402
 from opbridge.navinstr import DistCheck  # noqa: E402
+from opbridge.arrival import Arrival  # noqa: E402
 from opbridge.compass import Compass  # noqa: E402
 from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
@@ -187,6 +188,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.odo_q: queue.Queue | None = None
         self.calib: SpeedScaleCalibrator | None = None
         self.route_speed: RouteSpeed | None = None  # corrects the speed with the distance on the minimap ...
+        self.arrival: Arrival | None = None  # stops at the destination
         self.label_q: queue.Queue = queue.Queue(maxsize=1)  # ... which its own thread reads from this piece of the picture
         self.route_read: tuple[float, float] | None = None  # last reading: (monotonic time, metres)
         if args.speed_calib == "on" and not args.replay and self.profile.vcam is not None:
@@ -194,6 +196,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             self.calib = SpeedScaleCalibrator(self.speed_scale, S["route_calib"])
             if args.route_speed == "on":
                 self.route_speed = RouteSpeed()
+                if args.stop_at_destination == "on":
+                    self.arrival = Arrival()
             print(f"[opbridge] speed scale {self.speed_scale:.3f} (learning from the GPS route distance)", flush=True)
         # How high this vehicle's chase camera is (opbridge/camheight.py). geo_k: its height and distance / the configuration's
         self.cam_height: CameraHeight | None = None
@@ -766,6 +770,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 ev = self.arm_sw.update(now, tel.human if tel is not None else None, self.gas_override)
                 if ev:
                     print(f"[opbridge] openpilot: {self.arm_sw.last_event}", flush=True)
+                    if ev == "engage" and self.arrival is not None:
+                        self.arrival.reset()  # double-pressed at the destination: drive on
                     if ev == "engage" and self.junction_hold:
                         self.junction_hold = False  # driver double-pressed = "I've checked, go"
                         print("[opbridge] junction hold cleared by the driver", flush=True)
@@ -877,6 +883,16 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.cruise.target = self.turn.cruise_kph or self.args.cruise_kph
             else:
                 st.user_torque = self.human_torque
+                self.cruise.target = self.args.cruise_kph
+            if self.arrival is not None:
+                manual = self.turn is not None and self.turn.manual
+                if ev := self.arrival.update(now, v, self.route_speed.left(), bool(sd.active) or manual):
+                    print(f"[opbridge] destination: {ev}", flush=True)
+                    if self.arrival.phase == "arrived" and self.turn is not None and self.turn.phase:
+                        self.turn.cancel(now, ev)
+                most = self.arrival.cruise_kph(v)
+                if most is not None and self.cruise.target is not None:
+                    self.cruise.target = min(self.cruise.target, most)
             if self.sm.updated["modelV2"] and fresh and not self.map_start.waiting:
                 self._camera_height(now, v, yaw)
             if self.sm.updated["modelV2"]:
@@ -1333,6 +1349,9 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 self.guard = "Camera not behind the car"
                 if sd.active and v > 1.0:
                     self.stop_until = now + self.sup.brake_hold_s
+            if self.arrival is not None and self.arrival.phase == "arrived":
+                self.guard = "Arrived: set a new destination to go on"
+                self.gave_up_until = max(self.gave_up_until, now + 0.5)  # nothing is pressed
             if self.on_foot:
                 self.guard = "On foot (not in a vehicle)"
                 if self.turn is not None and self.turn.phase:
