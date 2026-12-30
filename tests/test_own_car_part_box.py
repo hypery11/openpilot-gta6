@@ -32,10 +32,10 @@ def test_zoom_with_speed_is_followed():
     assert f.estimate(drive(f, [far] * 14, t))[3] == pytest.approx(far[3] + f.cfg.margin_bottom)
 
 
-def test_first_seen_in_part_grows_to_the_whole():
+def test_first_seen_in_part_waits_for_the_whole():
     f = EgoCarFinder(detector=object())
     t = drive(f, [CAB] * 8)
-    assert f.estimate(t)[3] < 0.75
+    assert f.estimate(t) is None  # up to 0.7.1 the cab was the car until then (2026-12-30, D415: collision)
     assert f.estimate(drive(f, [WHOLE] * 12, t))[3] > 0.87
 
 
@@ -45,7 +45,7 @@ def test_a_smaller_car_is_measured_after_a_change():
     t = drive(f, [WHOLE] * 12)
     f.estimate(t)
     f.reset()  # back in a vehicle
-    assert f.estimate(drive(f, [small] * 6, t))[1] > 0.6
+    assert f.estimate(drive(f, [(0.430, 0.605, 0.570, 0.850)] * 6, t))[1] > 0.55  # as low as whole cars get in 501 recorded drives
     g = EgoCarFinder(detector=object())  # change not noticed: after part_max_n boxes
     t = drive(g, [WHOLE] * 12)
     g.estimate(t)

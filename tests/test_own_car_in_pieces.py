@@ -1,11 +1,12 @@
 """Our own car seen by YOLO in several pieces must not become an obstacle 0 m ahead (2026-12-19, D14)."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from opbridge.aeb import AebConfig, Cam, obstacles, own_box, whole_ego
-from opbridge.egocar import EgoFinderConfig, pick_ego
+from opbridge.aeb import AebConfig, Cam, obstacles, own_box, own_car_lengths, whole_ego
+from opbridge.egocar import EgoCarFinder, EgoFinderConfig, pick_ego
 
 CAM = Cam(focal=1371.0, width=1920, height=1080, height_m=3.1, pitch_deg=6.5)
 CFG = AebConfig()
@@ -85,3 +86,67 @@ def test_own_box_keeps_whole_cars_and_the_measurement():
     assert own_box(None, None, CAM, CFG) == (0.40, 0.52, 0.60, 0.84)
     assert own_box(whole, measured, CAM, CFG) == measured
     assert own_box(whole, (0.7, 0.5, 0.9, 0.8), CAM, CFG) == whole
+
+
+TALL = 1.64  # the lifted pickup's camera, 5.1 m high in the 3.1 m geometry
+
+
+def _tall(boxes, cfg):
+    dets, cam = _dets(*boxes, conf=0.47), Cam(focal=1371.0, width=1920, height=1080, height_m=3.1 * TALL, pitch_deg=6.5)
+    ego = own_box(whole_ego(dets, pick_ego(dets, 1920, 1080, EgoFinderConfig()), cam, cfg), None, cam, cfg)
+    return obstacles(dets, ego, cam, cfg)
+
+
+@pytest.mark.parametrize("boxes", [
+    [(0.423, 0.683, 0.573, 0.871), (0.444, 0.537, 0.553, 0.691)],
+    [(0.424, 0.684, 0.490, 0.843), (0.480, 0.681, 0.577, 0.863), (0.444, 0.577, 0.562, 0.703)],
+    [(0.444, 0.538, 0.552, 0.682), (0.424, 0.681, 0.495, 0.835), (0.482, 0.678, 0.574, 0.824)],
+    [(0.410, 0.690, 0.590, 0.945), (0.438, 0.545, 0.564, 0.724)],  # 2026-12-30, D414: braked for this cab most of the first 60 s
+])
+def test_pieces_are_one_car_with_a_high_camera_too(boxes):
+    """The same pictures as above: a tall vehicle's camera is higher and farther away, the picture of our own car is the same."""
+    assert _tall(boxes, own_car_lengths(CFG, TALL)) == []
+
+
+def test_a_high_camera_sees_the_same_gap_in_its_own_metres():
+    own, lead = (0.41, 0.52, 0.59, 0.87), (0.62, 0.42, 0.68, 0.50)
+    wide = replace(CFG, corridor_m=30.0)
+    near = obstacles(_dets(lead), own, CAM, wide)[0].gap_m
+    cam = Cam(focal=1371.0, width=1920, height=1080, height_m=3.1 * TALL, pitch_deg=6.5)
+    far = obstacles(_dets(lead), own, cam, own_car_lengths(wide, TALL))[0].gap_m
+    assert far == pytest.approx(near * TALL) and own_car_lengths(CFG, 1.0) is CFG
+
+
+CAB, TAILGATE, WHOLE = (0.438, 0.545, 0.564, 0.724), (0.410, 0.690, 0.590, 0.953), (0.407, 0.542, 0.586, 0.954)  # D414, D415
+
+
+def test_a_part_is_never_measured_as_the_whole_car():
+    """2026-12-30 (D415): the cab alone became the measured car. openpilot had the tailgate on its road, and at 41 km/h the emergency
+    brake hit for the cab."""
+    f = EgoCarFinder(detector=object())
+    for k in range(20):
+        f.add(0.5 * k, CAB if k % 2 else TAILGATE)
+        assert f.estimate(0.5 * k) is None and f.whole is None
+    for k in range(20, 26):
+        f.add(0.5 * k, WHOLE)
+    assert f.estimate(13.0) is not None and f.whole == pytest.approx(WHOLE)
+    f.reset()
+    f.add(14.0, CAB)
+    assert not f.boxes, "another car: from the beginning"
+
+
+def test_a_vehicle_that_really_is_that_low_is_measured_in_the_end():
+    f, low = EgoCarFinder(detector=object()), (0.42, 0.65, 0.58, 0.85)
+    for k in range(80):
+        f.add(0.5 * k, low)
+    assert f.estimate(40.0) is not None and f.whole == pytest.approx(low)
+
+
+@pytest.mark.parametrize("k", [1.0, TALL])
+@pytest.mark.parametrize("ours", [CAB, TAILGATE])
+def test_cab_and_tailgate_seen_one_at_a_time(ours, k):
+    """The other piece in the next picture is not a car ahead, before our car was ever measured."""
+    cam, cfg = Cam(focal=1371.0, width=1920, height=1080, height_m=3.1 * k, pitch_deg=6.5), own_car_lengths(CFG, k)
+    ego = own_box(whole_ego(_dets(ours), ours, cam, cfg), None, cam, cfg)
+    for other in (CAB, TAILGATE):
+        assert obstacles(_dets(other), ego, cam, cfg) == []

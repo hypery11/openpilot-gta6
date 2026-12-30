@@ -484,6 +484,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # openpilot has stopped where no lane is visible
         self.stopped_blind = StoppedNoLane(hold_s=self.sup.stall_to_route_s)
         self.crawl_stop = CrawlStop()  # route following comes up to a turn where openpilot wants to stop
+        self.op_slow = 0.0  # deceleration (m/s²) that openpilot's model asks for while the bridge steers up to a turn
         self.just_turned = JustTurned()
         self.in_junction = False  # just turned: a red light ahead is the next junction's
         self.past_corner = PastCorner()  # ... but not once the car is in the junction
@@ -828,16 +829,17 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 crawl = self.turn.phase == "exit" and self.turn.side is None and not self.recovery.active
                 past = self.past_corner.update(now, v, self.turn.phase == "manual", corner_m)
                 self.in_junction = self.just_turned.update(now, v, self.turn.phase == "manual", self.turn.turned_deg, past)
-                if (self.turn.phase == "manual" and (now - self.red_light_t < self.crawl_stop.red_fresh_s or self.crawl_stop.holding)
-                        and not self.red_hold.given_up and not self.recovery.active):
-                    # The turn has begun, a red light is in sight and the model still wants to stop (D82). Its own wish: for
-                    # a second after openpilot lets go the plan swings between -2.7 and +2.0 m/s²
-                    crawl, wish = True, float(act.desiredAcceleration) < -0.5 or (v < 1.0 and bool(act.shouldStop))
+                md_accel = float(act.desiredAcceleration)
+                if self.turn.phase == "manual" and not self.recovery.active and not self.red_hold.given_up:
+                    # The turn has begun and the model, which still runs, wants to stop (D82, D412). Its own wish: for a second
+                    # after openpilot lets go the plan swings between -2.7 and +2.0 m/s²
+                    crawl, wish = True, self.crawl_stop.model_wish(now, v, md_accel, bool(act.shouldStop), self.red_light_t)
                 near = (instr is not None and getattr(instr, "kind", "") == "turn" and instr.side in ("left", "right")
                         and instr.dist_m is not None and instr.dist_m <= self.turn.cfg.start_m)
                 if self.crawl_stop.update(now, v, crawl, near, heading_car, wish, self.red_light_t, past) != was_stop:
                     print("[opbridge] " + ("openpilot wants to stop before the turn -> waiting" if not was_stop else
                                            "going on with the turn"), flush=True)
+                self.op_slow = max(0.0, -md_accel) if self.turn.phase == "manual" and self.crawl_stop.listens else 0.0
                 ev0 = self.turn.last_event
                 self.turn.update(now, instr, heading_car, v, ok, desire_p, route_dir, lane_ok, corner_m, op_stopping,
                                  looking_back=self.recovery.active or abs(self.arrow_deg) > 120.0, red=self.red_hold.holding)

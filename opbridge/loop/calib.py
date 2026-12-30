@@ -79,8 +79,9 @@ class CalibMixin:
             self.geo_k, self.geo_want = self.geo_want, None
             self.chase = dataclasses.replace(self.chase, height_m=self.chase_ref.height_m * self.geo_k, x_m=self.chase_ref.x_m * self.geo_k)
             self.ap_skip_until = now + 1.0  # as after a pitch change: the model has to forget the old view
+        if ch.done or ch.again:
+            self._remember_own_box()  # at once: started with the height alone, openpilot has a tall car's roof and tailgate ahead of it
         if ch.done:
-            self._remember_own_box()
             return
         if self.rec_phase or self.on_foot or not self._chase_view(now):
             return
@@ -104,7 +105,9 @@ class CalibMixin:
                 self.calib = SpeedScaleCalibrator(s, self.calib.cfg)
         if keep:
             save_scale(s, self.profile.name)
-            save_own_box(None, self.profile.name)  # the other vehicle's; this one's follows when it is measured
+            if ch.again == 1:  # later changes correct the height of the same vehicle (D413 ended in between: D414 stood 60 s behind its own tailgate)
+                save_own_box(None, self.profile.name)  # the other vehicle's; this one's follows when it is measured
+                self.own_box_saved = None
         k = geometry(s, self.profile.ref_scale)
         self.geo_want = k if k != self.geo_k else None
         if ch.again == 1:

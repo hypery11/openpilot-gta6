@@ -90,8 +90,9 @@ def _camera():
     return VirtualCamera(ChaseCam(pitch_deg=6.4), VCamSpec(x_m=1.0, height_m=1.5, pitch_deg=0.0), ego_rect=(0.42, 0.53, 0.59, 0.81))
 
 
-def _road(shift_m: float, vc, line_m: float | None = None) -> np.ndarray:
-    """The chase camera's picture of a road covered with stones, after driving shift_m; line_m: grey road with a white line there."""
+def _road(shift_m: float, vc, line_m: float | None = None, stop_m: float | None = None) -> np.ndarray:
+    """The chase camera's picture of a road covered with stones, after driving shift_m; line_m: grey road with a white line there;
+    stop_m: grey road with a stop line across it, 0.5 m long, so far ahead of the chase camera at first."""
     src = vc.src
     tex = np.random.default_rng(3).integers(60, 200, (512, 128)).astype(np.uint8)
     img = np.full((src.height * 3 // 2, src.width), 128, np.uint8)
@@ -102,7 +103,9 @@ def _road(shift_m: float, vc, line_m: float | None = None) -> np.ndarray:
             continue
         ahead = src.height_m / np.tan(down)
         side = u / src.focal * np.hypot(ahead, src.height_m) * np.cos(down - np.radians(src.pitch_deg))
-        if line_m is None:
+        if stop_m is not None:
+            img[r] = np.where((np.abs(side) < 2.5) & (abs(ahead + shift_m - stop_m) < 0.25), 220, 90)
+        elif line_m is None:
             img[r] = tex[int((ahead + shift_m) * 3) % 512, (side * 3).astype(int) % 128]
         else:
             img[r] = np.where(np.abs(side - line_m) < 0.1, 230, 90)
@@ -185,3 +188,32 @@ def test_pulling_away_is_not_read_too_slow_because_openpilot_is_late():
     true = lambda t: 1.6 * t  # noqa: E731
     v = drive(lambda t, v: None, lambda t, v: true(max(0.0, t - 0.4)), 0.5, seconds=5.0)
     assert v[-1] == pytest.approx(true(5.0), abs=0.35)
+
+
+def test_a_stop_line_under_the_car_is_one_line_in_its_place():
+    """2026-12-30, D408/D412/D413: eight pale bars over 8 m instead of the line, and openpilot let go of the brake"""
+    vc, step, stop = _camera(), 0.3, 26.0
+    for i in range(33):  # until it is 6.5 m ahead of the virtual camera, in the middle of the hidden road
+        vc.pack(_road(step * i, vc, stop_m=stop), (step, 0.0))
+    y = vc.y[: vc.dst_h, : vc.dst_w].astype(int)
+    rows = np.arange(vc.roi[1] + 6, vc.roi[3] - 6)
+    mid = y[rows, vc.dst_w // 2 - 20: vc.dst_w // 2 + 20].mean(1)
+    assert vc.gfill_y[rows, vc.dst_w // 2].all()
+    ahead = vc.f * vc.vc.height_m / (rows + 0.5 - 0.5 * vc.dst_h)
+    want = stop - step * 32 - (vc.vc.x_m - vc.src.x_m)
+    line = np.abs(ahead - want) < 0.15
+    assert mid[line].min() > 170  # there it is ...
+    assert mid[np.abs(ahead - want) > 0.6].max() < 100  # ... and nowhere else
+
+
+def test_dashes_of_a_lane_line_are_still_averaged():
+    """They pass all the time: moved with our own speed they would tell openpilot our own estimate again"""
+    vc = _camera()
+    y = np.full((vc.dst_h, vc.dst_w), 90, np.uint8)
+    yy, xx = np.mgrid[0:vc.dst_h, 0:vc.dst_w].astype(np.float32)
+    ahead = np.where(yy > vc.dst_h / 2 + 2, vc.f * vc.vc.height_m / np.maximum(yy - vc.dst_h / 2, 1e-3), 1e6)
+    left = (vc.dst_w / 2 - xx) * ahead / vc.f
+    y[(np.abs(left - 1.0) < 0.08) & (ahead % 4.0 < 1.5)] = 220
+    x0, y0, x1, y1 = vc.roi
+    small = y[y0:y1, x0:x1][::2, ::2][: (y1 - y0) // 2, : (x1 - x0) // 2]
+    assert vc._paint_across(small.copy(), (0.5, 0.0)) is None

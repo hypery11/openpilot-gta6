@@ -48,6 +48,8 @@ class DriveMixin:
             st_, thr_, brk_ = self.follower.step(now, self._follow_path(now), v, yaw_rate=yr, pedals=(self.out[1], self.out[2]),
                                                  fill_m=self._follow_fill(now))
             thr_wanted = thr_
+            if self.op_slow > 0.0:  # up to the turn only the steering is ours (CrawlStop.listens)
+                thr_, brk_ = self.mapper.slow_at_least(self.op_slow, 0.0, v, (thr_, brk_))
             # route-follow curvature (left positive → right positive), for the AEB corridor
             self.path_curv = -self.follower.kappa
             if self.follower.info.get("lost"):
@@ -191,7 +193,8 @@ class DriveMixin:
                 return
             self.rec_phase = ""
             self._learn_steering(now, st_, yr, v)
-            self.mapper.reset()
+            if self.op_slow <= 0.0:
+                self.mapper.brake.reset()
             self.mapper.u_prev = st_  # when handing back to openpilot, steering continues from here
             self.speed_tracker.reset()
             if self.stands.on:

@@ -56,6 +56,16 @@ class EgoFinderConfig:
     # in openpilot's picture and the emergency brake hit at 37 km/h for our own roof
     part_h: float = 0.67  # box height / known height; parts 0.5-0.6, whole cars 0.74 and up (zoom with speed)
     part_max_n: int = 60  # this many parts in a row (about 30 s of driving) -> it is a smaller car after all, measure again
+    # Before it is measured nothing says how high our car is, but a whole one was never lower than 0.24 of the picture and its roof never
+    # below 0.61 (501 recorded drives). 2026-12-30 (D415): on an unlit road the pickup's cab alone (0.17 high) was measured as the car.
+    # openpilot saw its tailgate on the road, the emergency brake hit at 41 km/h for the cab, and the shape matched another car's steering
+    whole_h_min: float = 0.214
+    whole_top_max: float = 0.63
+
+
+def only_part(r: Rect, cfg: EgoFinderConfig) -> bool:
+    """Too low for a whole car in the chase camera: only its cab or only its tailgate was seen."""
+    return r[3] - r[1] < cfg.whole_h_min or r[1] > cfg.whole_top_max
 
 
 def iou(a: Rect, b: Rect) -> float:
@@ -341,6 +351,7 @@ class EgoCarFinder:
         self.n_miss = 0
         self.whole: Rect | None = None  # this car's measured box, without margin
         self.n_part = 0  # parts of it seen in a row
+        self.low = False  # nothing but "parts" for part_max_n: it really is that low
         self.roof = RoofEdge()
         self.margin_top = self.cfg.margin_top  # top margin in the last estimate
 
@@ -348,12 +359,14 @@ class EgoCarFinder:
         """Another car: measure from the beginning."""
         self.boxes.clear()
         self.roof.reset()
-        self.whole, self.n_part = None, 0
+        self.whole, self.n_part, self.low = None, 0, False
 
     def is_part(self, r: Rect) -> bool:
         """Only a part of our own car (cab, tailgate), not the whole one."""
         w, m = self.whole, self.cfg.margin_x
-        return w is not None and r[3] - r[1] < self.cfg.part_h * (w[3] - w[1]) and r[0] > w[0] - m and r[2] < w[2] + m
+        if w is None:
+            return not self.low and only_part(r, self.cfg)
+        return r[3] - r[1] < self.cfg.part_h * (w[3] - w[1]) and r[0] > w[0] - m and r[2] < w[2] + m
 
     @property
     def detector(self):
@@ -379,6 +392,7 @@ class EgoCarFinder:
             if self.n_part < self.cfg.part_max_n:
                 return
             self.reset()
+            self.low = True
         self.n_part = 0
         self.n_seen += 1
         self.boxes.append((t, r))

@@ -318,8 +318,11 @@ class GainMemory:
     it separates the pickup (33 of 34 drives) but not two cars of similar shape (63 of 116 drives matched). Hence:
     - nothing is used before the shape has been measured min_n times and agrees within tol;
     - only the square root is used (1.7 -> 1.3). Same car: 1.3x instead of 1.7x the request. Wrong car that needs 1.0: 0.77x.
-      GainAdapter goes on learning from there either way."""
+      GainAdapter goes on learning from there either way.
+    The file holds the last `keep` vehicles, told apart by that shape. Up to 0.7.1 it held one: 2026-12-30 (D415) the pickup had
+    lost its 0.7-0.9 to the small car and turned 0.55-0.9x the request in the first bend."""
 
+    keep = 6
     min_n, every_s, tol, v_min = 12, 0.5, 0.08, 2.0
     presume_tol = 0.15  # one remembered box instead of 12 measurements; the pickup and the small car are 0.27 apart
 
@@ -332,17 +335,31 @@ class GainMemory:
         self.samples: list[float] = []
         self.shape: float | None = None
         self.t_last = -1e9
-        self.saved = self._read()
+        self.known = self._read()
+        self.saved: tuple[list[float], float] | None = None  # the entry of known that is this vehicle's
         self.matched = False
         self.presumed: list[float] | None = None  # ratios put in at the start, not confirmed by the shape yet
 
-    def _read(self) -> tuple[list[float], float] | None:
+    def _read(self) -> list[tuple[list[float], float]]:
+        """[(ratios by speed band, shape)], the vehicle learned last at the end."""
         try:
             d = json.loads(self.path.read_text())[self.key]
-            scales, shape = [float(x) for x in d["scales"]], float(d["shape"])
         except (AttributeError, OSError, ValueError, KeyError, TypeError):
-            return None
-        return (scales, shape) if all(0.5 <= x <= 2.6 for x in scales) and 0.1 < shape < 5.0 else None
+            return []
+        out = []
+        for e in [d] if isinstance(d, dict) else d if isinstance(d, list) else []:  # a single entry: file from before 0.7.2
+            try:
+                scales, shape = [float(x) for x in e["scales"]], float(e["shape"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if all(0.5 <= x <= 2.6 for x in scales) and 0.1 < shape < 5.0:
+                out.append((scales, shape))
+        return out
+
+    def _find(self, shape: float, tol: float, n_bands: int) -> tuple[list[float], float] | None:
+        """The remembered vehicle closest to this shape."""
+        near = [e for e in self.known if len(e[0]) == n_bands and abs(shape / e[1] - 1.0) <= tol]
+        return min(near, key=lambda e: abs(shape / e[1] - 1.0), default=None)
 
     def presume(self, box: tuple[float, float, float, float], ga: GainAdapter) -> bool:
         """The drive starts with the camera height and the place in the picture (box) of the last vehicle: with its steering ratios as
@@ -351,10 +368,10 @@ class GainMemory:
         2026-12-28 (D378): the pickup turned 0.58-0.67x the request in the first curve and drifted 3 m to the outside; its 0.74 was
         known, but only came in after 13 s of driving, and only above 43 km/h. Here all bands get it (see GainAdapter)."""
         w, h = box[2] - box[0], box[3] - box[1]
-        if self.shape is not None or self.saved is None or len(self.saved[0]) != len(ga.scales) or w <= 0.0 or h <= 0.0 \
-                or abs(w / h / self.saved[1] - 1.0) > self.presume_tol:
+        if self.shape is not None or w <= 0.0 or h <= 0.0:
             return False
-        known = [math.log(x) for x in self.saved[0] if x != 1.0]
+        self.saved = self._find(w / h, self.presume_tol, len(ga.scales))
+        known = [] if self.saved is None else [math.log(x) for x in self.saved[0] if x != 1.0]
         if not known:
             return False
         rest = math.exp(0.5 * sum(known) / len(known))
@@ -374,16 +391,17 @@ class GainMemory:
         if len(self.samples) < self.min_n:
             return False
         self.shape = float(np.median(self.samples))
-        if self.saved is None or len(self.saved[0]) != len(ga.scales) or abs(self.shape / self.saved[1] - 1.0) > self.tol:
-            if self.presumed is not None:  # another car after all
-                for i, x in enumerate(self.presumed):
-                    if ga.needed[i] is None and ga.scales[i] == x:
-                        ga.scales[i] = 1.0
-                        ga.bufs[i].clear()
-            return False
-        self.matched = True
+        was, self.saved = self.saved, self._find(self.shape, self.tol, len(ga.scales))
+        self.matched = self.saved is not None
         if self.presumed is not None:
-            return False  # already in use
+            if self.matched and self.saved is was:
+                return False  # already in use
+            for i, x in enumerate(self.presumed):  # another car after all
+                if ga.needed[i] is None and ga.scales[i] == x:
+                    ga.scales[i] = 1.0
+                    ga.bufs[i].clear()
+        if self.saved is None:
+            return False
         used = False
         for i, x in enumerate(self.saved[0]):
             if ga.needed[i] is None and x != 1.0:  # a band already learned in this drive knows better
@@ -405,7 +423,9 @@ class GainMemory:
         except (OSError, ValueError):
             d = {}
         d = d if isinstance(d, dict) else {}
-        d[self.key] = {"scales": [round(x, 3) for x in new], "shape": round(self.shape, 3)}
+        mine = {round(self.shape, 3)} | ({self.saved[1]} if self.matched and self.saved else set())
+        others = [{"scales": x, "shape": y} for x, y in self.known if y not in mine]
+        d[self.key] = [*others, {"scales": [round(x, 3) for x in new], "shape": round(self.shape, 3)}][-self.keep:]
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps(d))

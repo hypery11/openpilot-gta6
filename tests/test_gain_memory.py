@@ -31,7 +31,7 @@ def test_the_same_car_does_not_start_from_one_again(tmp_path):
     p = tmp_path / "steer_gain.json"
     first = drive(p, SMALL, 1.7, 120)[2]
     assert first[100][1] == 1.0
-    saved = json.loads(p.read_text())["gta-vcam"]
+    saved = json.loads(p.read_text())["gta-vcam"][-1]
     assert saved["scales"][2] == pytest.approx(1.7, abs=0.15) and saved["shape"] == pytest.approx(0.64, abs=0.01)
     ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
     used = [mem.see(i * 0.5, V, SMALL, ga) for i in range(40)]
@@ -54,7 +54,7 @@ def test_many_short_drives_do_not_wear_the_value_down(tmp_path):
     drive(p, SMALL, 1.7, 120)
     for _ in range(6):
         drive(p, SMALL, 1.7, 25)
-    assert json.loads(p.read_text())["gta-vcam"]["scales"][2] == pytest.approx(1.7, abs=0.15)
+    assert json.loads(p.read_text())["gta-vcam"][-1]["scales"][2] == pytest.approx(1.7, abs=0.15)
 
 
 def test_a_similar_car_with_another_gain_is_learned_away(tmp_path):
@@ -69,7 +69,7 @@ def test_broken_file_and_simulator(tmp_path):
     p = tmp_path / "steer_gain.json"
     for text in ("", "[]", '{"gta-vcam": {"scales": [9, 1, 1, 1], "shape": 0.6}}', '{"gta-vcam": 3}'):
         p.write_text(text)
-        assert GainMemory(p, "gta-vcam").saved is None
+        assert GainMemory(p, "gta-vcam").known == []
     drive(None, SMALL, 1.7, 60)  # simulator: no file, no error
 
 
@@ -127,7 +127,7 @@ def test_a_car_needing_more_than_two_is_remembered(tmp_path):
     from opbridge.steerid import GainMemory
     p = tmp_path / "steer_gain.json"
     p.write_text('{"x": {"scales": [2.3, 2.4, 2.5, 2.3], "shape": 0.68}}')
-    assert GainMemory(p, "x").saved is not None
+    assert GainMemory(p, "x").known
 
 
 def test_a_ratio_learned_with_another_stick_edge_is_not_used(tmp_path):
@@ -141,9 +141,9 @@ def test_a_ratio_learned_with_another_stick_edge_is_not_used(tmp_path):
     assert gain_key("sim-vcam", 0.0, 0.009) == "sim-vcam@0.000"
     p = tmp_path / "steer_gain.json"
     p.write_text('{"gta-vcam": {"scales": [1.4, 1.6, 1.9, 1.0], "shape": 0.64}}')  # file from before the change
-    assert GainMemory(p, new).saved is None
+    assert GainMemory(p, new).known == []
     drive(p, SMALL, 1.2, 120, key=new)
-    assert GainMemory(p, new).saved is not None and GainMemory(p, "gta-vcam").saved is not None  # the old entry stays
+    assert GainMemory(p, new).known and GainMemory(p, "gta-vcam").known  # the old entry stays
 
 
 def _saved(p, scales, box):
@@ -178,3 +178,43 @@ def test_ratios_of_another_shape_are_not_presumed(tmp_path):
     ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
     assert not mem.presume(PICKUP, ga) and ga.scales == [1.0] * 4
     assert not GainMemory(None, "x").presume(PICKUP, ga)
+
+
+def test_two_vehicles_are_both_remembered(tmp_path):
+    """2026-12-30 (D415): one vehicle fitted into the file. The small car's drives had overwritten the pickup's 0.7-0.9, and in the first
+    bend the pickup turned 0.55-0.9x the request."""
+    p = tmp_path / "g.json"
+    drive(p, PICKUP, 0.75, 120)
+    drive(p, SMALL, 1.6, 120)
+    for box, gain in ((PICKUP, 0.75), (SMALL, 1.6)):
+        ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+        assert mem.presume(box, ga) and ga.scales[2] == pytest.approx(math.sqrt(gain), abs=0.07)
+    drive(p, PICKUP, 0.75, 60)
+    assert len(json.loads(p.read_text())["gta-vcam"]) == 2  # the same vehicle again: its entry is updated, none is added
+
+
+def test_a_file_from_an_earlier_version_is_kept(tmp_path):
+    p = tmp_path / "g.json"
+    _saved(p, [1.0, 1.0, 1.36, 1.0], SMALL)
+    drive(p, PICKUP, 0.75, 120)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    assert mem.presume(SMALL, ga) and ga.scales[2] == pytest.approx(math.sqrt(1.36))
+
+
+def test_the_other_vehicle_gets_its_own_ratio_when_the_presumed_one_was_wrong(tmp_path):
+    p = tmp_path / "g.json"
+    drive(p, PICKUP, 0.75, 120)
+    drive(p, SMALL, 1.6, 120)
+    ga, mem = GainAdapter(), GainMemory(p, "gta-vcam")
+    assert mem.presume(PICKUP, ga)
+    assert any(mem.see(i * 0.5, V, SMALL, ga) for i in range(40))
+    assert ga.scales[2] == pytest.approx(math.sqrt(1.6), abs=0.07) and ga.scales[0] == 1.0
+
+
+def test_only_the_latest_vehicles_are_kept(tmp_path):
+    p = tmp_path / "g.json"
+    for i in range(GainMemory.keep + 3):
+        w = 0.10 * 1.25**i
+        drive(p, (0.5 - w / 2, 0.5, 0.5 + w / 2, 0.8), 1.6, 60)
+    shapes = [e["shape"] for e in json.loads(p.read_text())["gta-vcam"]]
+    assert len(shapes) == GainMemory.keep and shapes == sorted(shapes) and shapes[-1] == pytest.approx(w / 0.3, abs=0.01)

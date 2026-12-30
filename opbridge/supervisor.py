@@ -194,6 +194,11 @@ class RedHold:
     # longer than a red phase; at night other red lamps are taken for a light. Summed up until the car has moved: 2026-12-20, D84
     # stood 115 s on an empty road before the warning lamps of far towers, the time began again after a release of 1 s
     max_s: float = 60.0
+    # Before the car has driven: a red spot near a junction may also be a stop sign (2026-12-30, D411/D412: 60 s each before one 60 m
+    # away, at night). Nothing in one picture tells the two apart (class "stop sign", letters, height above the horizon, distance
+    # of the junction: all measured, all overlap), but real lights change: 49 waits until green took 7 s (median), 30 s at most,
+    # four real start holds 6-23 s
+    start_max_s: float = 35.0
     again_mps: float = 2.0  # the car has moved: a new stop, the time begins again
     # Before the car has driven at all (start hold): this many vehicles drove past us and on ahead (PassingTraffic) → the
     # "light" is not ours. 2026-12-23, D203/D204: 60 s each standing in a motorway lane for a far lamp while traffic in our
@@ -211,7 +216,7 @@ class RedHold:
 
     @property
     def given_up(self) -> bool:
-        """The "light" stayed red for max_s: do not stop for it a second time."""
+        """The "light" stayed red for too long: do not stop for it a second time."""
         return self._given_up
 
     @property
@@ -233,8 +238,9 @@ class RedHold:
             return self.holding
         self._held, self._last = self._held + now - self._last, now
         self._go_t = (now if self._go_t is None else self._go_t) if accel > self.go_accel else None
-        if self._held > self.max_s:
-            self.holding, self._given_up, self.why = False, True, f"still red after {self.max_s:.0f} s"
+        limit = self.max_s if self._driven else self.start_max_s
+        if self._held > limit:
+            self.holding, self._given_up, self.why = False, True, f"still red after {limit:.0f} s"
         elif not self._driven and passes >= self.start_passes:
             self.holding, self._given_up, self.why = False, True, f"{passes} vehicles drove past us and on: not our light"
         elif not driving or not red or lead_off or v > self.again_mps or (self._go_t is not None and now - self._go_t >= self.go_s):
@@ -359,7 +365,12 @@ class CrawlStop:
 
     2026-12-20, D85, the first long drive with it: it let go at red three times out of five (the lamp not found for 3 s while the
     model still wanted to stop, twice; the model's wish gone for a single moment) and once it stopped the car in the middle of
-    the junction, at green, for 53 s."""
+    the junction, at green, for 53 s.
+
+    2026-12-30, D412: in a turn it needed a red light in sight. The bridge took the wheel 13 m before a stop line and drove over it
+    at 11 km/h while openpilot asked for -0.3 to -0.8 m/s² all the way. In 9 of 20 rolling hand-overs since D60 there was a line or a
+    stop sign ahead, and there openpilot's wish took 3 to 15 km/h off by the corner; in 8 of 9 without one it asked for next to
+    nothing. So until the car turns only the steering is the bridge's: `listens` says so, a stop comes from openpilot's own slowing."""
 
     wish_s: float = 0.3
     stand_s: float = 1.0
@@ -371,6 +382,8 @@ class CrawlStop:
     turned_deg: float = 15.0  # already turning into the new road: too late to stop
     forget_s: float = 5.0  # the turn out of sight this long: the next one is another one
     holding: bool = False
+    listens: bool = False  # before the turn: slowing is openpilot's
+    stopped: bool = False  # openpilot itself has stopped before this turn: once is enough
     _near_t: float = -1e9
     _heading0: float = 0.0
     _done: bool = False
@@ -379,15 +392,26 @@ class CrawlStop:
     _stood_t: float | None = None
     _go_t: float | None = None
 
+    def model_wish(self, now: float, v: float, accel: float, should_stop: bool, red_t: float) -> bool:
+        """`wish` once the turn has begun, from the model alone (openpilot is off). At a red light: it brakes or wants to stay.
+        Without one: it has come to a stop. Standing it always says "stay", so then the car goes on after stand_s."""
+        stay = v < 1.0 and should_stop
+        if now - red_t < (self.red_gap_s if self.holding else self.red_fresh_s):
+            return accel < -0.5 or stay
+        return stay and not self.holding and not self.stopped
+
     def update(self, now: float, v: float, crawl: bool, near: bool, heading: float, wish: bool, red_t: float,
                past: bool = False) -> bool:
-        """crawl: route following without a turn phase. near: a spoken turn is close. heading: of the car (rad). wish: openpilot
+        """crawl: the bridge steers up to a turn, or follows the route without a turn phase. near: a spoken turn is close. heading: of the car (rad). wish: openpilot
         brakes to a stop or wants to stay stopped. red_t: when a red light was last seen. past: the car is in the junction
         already (PastCorner): too late to stop. True = stop, stay stopped."""
-        if crawl and near:
+        if near:
             if now - self._near_t > self.forget_s:
-                self._heading0, self._done, self._wish_t = heading, False, None
+                self._heading0, self._done, self._wish_t, self.stopped = heading, False, None, False
             self._near_t = now
+            if not crawl:
+                self._heading0, self.stopped = heading, self.stopped or v < 0.5
+        self.listens = False
         if self.holding:
             self._stood_t = (now if self._stood_t is None else self._stood_t) if v < 0.5 else None
             self._go_t = None if wish else now if self._go_t is None else self._go_t
@@ -398,7 +422,9 @@ class CrawlStop:
                 self.holding, self._done = False, True
             return self.holding
         turned = abs(math.degrees(math.remainder(heading - self._heading0, math.tau)))
-        if not (crawl and near and wish) or self._done or past or turned > self.turned_deg:
+        before = crawl and near and not self._done and not past and turned <= self.turned_deg
+        self.listens = before and not self.stopped
+        if not (before and wish):
             self._wish_t = None
             return False
         self._wish_t = now if self._wish_t is None else self._wish_t

@@ -202,9 +202,11 @@ def test_the_learned_steering_response_is_not_used_by_default():
     assert 0.5 <= FollowConfig().predict_s <= 0.65 and 1.1 <= FollowConfig().plant_gain <= 1.4
 
 
-def _hold(seconds, red=lambda t: True, accel=lambda t: 0.01, waits=lambda t: True, lead_off=lambda t: False, v=lambda t: 0.0, hz=20):
-    """Spans in which the car is held at the light; red is looked for every 0.5 s."""
+def _hold(seconds, red=lambda t: True, accel=lambda t: 0.01, waits=lambda t: True, lead_off=lambda t: False, v=lambda t: 0.0, hz=20, driven=True):
+    """Spans in which the car is held at the light; red is looked for every 0.5 s. driven: the car has come here on its own."""
     rule, red_t, spans = RedHold(), -1e9, []
+    if driven:
+        rule.update(-1.0, 5.0, True, False, 0.0, red_t, False)
     for i in range(int(seconds * hz)):
         t = i / hz
         if i % 10 == 0 and red(t):
@@ -242,6 +244,14 @@ def test_a_red_lamp_that_never_goes_out_holds_for_a_minute_only():
     (a, b), = _hold(200.0)
     assert 60.0 <= b < 60.2
     assert len(_hold(200.0, v=lambda t: 5.0 if 100.0 < t < 101.0 else 0.0)) == 2  # once it has moved, the next light counts
+
+
+def test_where_it_was_put_the_car_waits_no_longer_than_real_lights_take():
+    """2026-12-30, D411/D412: 60 s before a stop sign 60 m away; 49 real waits took 30 s at most"""
+    (a, b), = _hold(200.0, driven=False)
+    assert 35.0 <= b < 35.2
+    (a, b), = _hold(60.0, red=lambda t: t < 23.0, driven=False)  # the longest real one at the start
+    assert 30.0 < b < 31.2
 
 
 def test_a_turn_waits_as_long_as_the_light_holds():
@@ -433,3 +443,57 @@ def test_a_red_light_missed_for_five_seconds_still_holds_the_car():
     (a, b), = _hold(70.0, red=seen)
     assert a == 0.0 and 45.0 + RED_GAP_S - 0.6 < b < 45.0 + RED_GAP_S + 0.1
     assert _stand(StoppedNoLane(), 40, red=seen) is None
+
+
+def _turn(v0, asks, corner_m=12.0, red=lambda s: False, stood_before=False, turn_at=99.0, hz=20, seconds=14.0):
+    """The bridge has the wheel from 0 m on and would drive at v0; the model asks for asks(metres driven) m/s². Returns (metres, km/h, held)."""
+    rule, past, t, red_t, v, x, out = CrawlStop(), PastCorner(), 100.0, -1e9, v0, 0.0, []
+    for _ in range(20):  # openpilot has the pedals, the turn is announced
+        rule.update(t, 0.0 if stood_before else v0, False, True, 0.0, False, red_t)
+        t += 1 / hz
+    for _ in range(int(seconds * hz)):
+        a = asks(x)
+        if red(x):
+            red_t = t
+        heading = 0.0 if x < turn_at else 0.4
+        rule.update(t, v, True, True, heading, rule.model_wish(t, v, a, v < 0.3 and a < 0.1, red_t), red_t, past.update(t, v, True, corner_m))
+        slow = max(0.0, -a) if rule.listens else 0.0
+        v = 0.0 if rule.holding and v < 0.6 else max(0.0, v - (3.0 if rule.holding else slow) / hz) if rule.holding or slow else min(v0, v + 1.5 / hz)
+        x, t = x + v / hz, t + 1 / hz
+        out.append((x, v * 3.6, rule.holding))
+    return out
+
+
+def test_up_to_the_turn_slowing_stays_with_openpilot():
+    """2026-12-30, D412: line 13 m ahead at the hand-over, openpilot asked for -0.3 to -0.8 m/s², the car drove over it at 11 km/h"""
+    asks = lambda x: float(np.interp(x, [0, 4, 8, 11.5, 13, 16], [-0.34, -0.24, -0.31, -0.81, -1.0, 0.5]))  # noqa: E731
+    at_line = min(_turn(12 / 3.6, asks), key=lambda q: abs(q[0] - 11.5))
+    assert at_line[1] < 8.5
+
+
+def test_a_stop_before_the_turn_is_short_without_a_red_light_and_happens_once():
+    out = _turn(12 / 3.6, lambda x: -1.2 if x < 9 else 0.0, corner_m=20.0)
+    held = sum(h for *_, h in out) / 20
+    assert 1.0 < held < 2.6 and min(v for _, v, _ in out) < 0.5
+    assert out[-1][0] > 12.0  # goes on, although the model, standing, always says "stay"
+    k = max(i for i, q in enumerate(out) if q[2])
+    assert all(v > 1.0 for _, v, _ in out[k + 20:])
+
+
+def test_the_model_no_longer_slows_the_car_once_it_turns_or_after_its_own_stop():
+    slow = lambda x: -1.0  # noqa: E731
+    assert min(v for _, v, _ in _turn(3.0, slow, turn_at=0.0, seconds=6)) > 10.0  # the view swings: its wish means nothing
+    assert min(v for _, v, _ in _turn(3.0, slow, stood_before=True, seconds=6)) > 10.0  # openpilot has stopped at the line already
+
+
+def test_a_red_light_missed_for_a_while_still_holds_the_turn():
+    """D85: 3.8 s without the lamp while the model wanted to stop"""
+    rule, t, red_t, held = CrawlStop(), 100.0, -1e9, []
+    for i in range(20 * 20):
+        s = i / 20
+        if s < 5 or 8.8 < s < 12:
+            red_t = t
+        rule.update(t, 0.0, True, True, 0.0, rule.model_wish(t, 0.0, 0.0, True, red_t), red_t)
+        held.append(rule.holding)
+        t += 0.05
+    assert all(held[10:16 * 20]) and not any(held[19 * 20:])

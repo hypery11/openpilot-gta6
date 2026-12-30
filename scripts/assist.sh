@@ -13,7 +13,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE="${OPGTA6_CONFIG_DIR:-$HOME/.config/openpilot-gta6}/op_profile.json"
-if ! pgrep -f "openpilot/system/manager/manager.py" >/dev/null; then
+# shellcheck source=op_running.sh
+source "$ROOT/scripts/op_running.sh"
+if ! pgrep -f "$OP_MANAGER" >/dev/null; then
   echo "[assist] openpilot is not running: start it first, e.g. OPGTA6_MODEL=big OPGTA6_E2E_LONG=3 opbridge/launch_op.sh" >&2
   exit 1
 fi

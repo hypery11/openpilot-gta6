@@ -255,6 +255,33 @@ def test_another_vehicle_forgets_the_old_box(monkeypatch, tmp_path):
     assert b.speed_scale > 1.2 and ro.load_own_box() is None
 
 
+def test_the_new_vehicle_is_remembered_before_its_height_is_final(monkeypatch, tmp_path):
+    """2026-12-30 (D413/D414): the height was stored, the box only with the last of several corrections, and the drive ended before it.
+    The next one started with the height alone and stood 60 s behind its own tailgate."""
+    import types
+
+    b, ro = _bridge(monkeypatch, tmp_path, 0.80, 0.186)
+    ro.save_own_box((0.4, 0.5, 0.6, 0.9, 0.02))
+    box = (0.412, 0.488, 0.605, 0.857)
+    b.packer.set_ego_rect(box, background=False)
+    b.ego_finder, b.own_box_saved = types.SimpleNamespace(n_seen=20), (*box,)
+    b.packer.set_src_geometry = lambda *a: False  # the picture stays as it is: widths as in the 3.1 m geometry
+    b.sm = {"modelV2": _Lines(2.3)}
+    b.cam_height.body_now = 0.161
+    k = 0
+    while b.cam_height.again == 0:
+        b._camera_height(k * 0.05, 12.0, 0.0)
+        k += 1
+    assert ro.load_own_box() is None and not b.cam_height.done
+    b._camera_height(k * 0.05, 12.0, 0.0)
+    assert ro.load_own_box() == (*box, 0.03), "with the first height, not with the last"
+    b.sm = {"modelV2": _Lines(2.0)}
+    for q in range(k, k + 400):
+        b._camera_height(q * 0.05, 12.0, 0.0)
+        assert ro.load_own_box() == (*box, 0.03), "a better height is not another vehicle"
+    assert b.cam_height.again >= 2
+
+
 @pytest.mark.parametrize("bad", ["x", [0.4, 0.5, 0.6], [0.6, 0.5, 0.4, 0.9, 0.0], [0.4, 0.5, 1.6, 0.9, 0.0], [0.4, 0.5, 0.6, 0.9, 0.5], [None] * 5, 3.0])
 def test_a_broken_own_box_is_ignored(monkeypatch, tmp_path, bad):
     from opbridge import routeodo as ro

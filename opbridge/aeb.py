@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
+
+from opbridge.egocar import EgoFinderConfig, only_part
 
 Rect = tuple[float, float, float, float]  # normalized (x0, y0, x1, y1)
 VEHICLES = ("car", "truck", "bus")
@@ -139,6 +141,17 @@ class AebConfig:
     side_memo_s: float = 10.0
     side_memo_m: float = 5.0
     side_min_lat_m: float = 0.3  # closer to centre than this: no idea which way to go around
+
+
+OWN_CAR_M = ("ego_len_m", "beside_m", "part_max_w_m", "part_slack_m", "part_rear_m")
+
+
+def own_car_lengths(cfg: AebConfig, k: float) -> AebConfig:
+    """The lengths of our own car for this vehicle's chase camera, k times as high and as far away as the one they were measured with
+    (3.1 m): the game puts the camera so that every vehicle fills about the same part of the picture. 2026-12-30 (D414): since the
+    camera height follows the vehicle, the pickup's front was taken 2 m too far back; its own cab was "a car 2.3 m ahead", the brake
+    was held for most of the first 60 s. Checked with a stop line: nose at 18.7, taken at 16.5, now 19.4 (3.1 m geometry x 1.64)."""
+    return cfg if k == 1.0 else replace(cfg, **{n: getattr(cfg, n) * k for n in OWN_CAR_M})
 
 
 @dataclass(frozen=True)
@@ -282,6 +295,8 @@ def own_box(seen: Rect | None, measured: Rect | None, cam: Cam, cfg: AebConfig) 
     rear = cam.ground_dist(seen[3] * cam.height)
     if not math.isfinite(rear) or rear > cam.ground_dist(TYPICAL_EGO[3] * cam.height) + cfg.part_rear_m:
         return (min(seen[0], TYPICAL_EGO[0]), seen[1], max(seen[2], TYPICAL_EGO[2]), TYPICAL_EGO[3])
+    if only_part(seen, EgoFinderConfig()):  # the other way round: only the tailgate, the cab above it is ours as well (2026-12-30, D414)
+        return (min(seen[0], TYPICAL_EGO[0]), TYPICAL_EGO[1], max(seen[2], TYPICAL_EGO[2]), max(seen[3], TYPICAL_EGO[3]))
     return seen
 
 

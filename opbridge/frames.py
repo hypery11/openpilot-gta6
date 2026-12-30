@@ -539,32 +539,73 @@ class VirtualCamera:
         still more (2026-12-30, simulator, standing starts in curves: 2.9 instead of 1.2 m off the lane centre).
 
         First the picture SMOOTH_M / 2 back, then the mean with itself d, 2d and 4d further ahead = 8 steps with 4 warps, at half
-        resolution. The fourth channel counts what was inside the picture."""
+        resolution. The last channel counts what was inside the picture.
+
+        Paint across the road is left out of the average and stays sharp (_paint_across)."""
         import cv2
 
         x0, y0, x1, y1 = self.roi
+        ry, ruv = y[y0:y1, x0:x1], uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2]
+        w, h = (x1 - x0) // 2, (y1 - y0) // 2
+        small = cv2.resize(ry, (w, h), interpolation=cv2.INTER_AREA)
+        paint = self._paint_across(small, motion)
+        q = cv2.merge([small, *cv2.split(ruv), np.full((h, w), 255, np.uint8)])
+        if paint is not None:
+            q = cv2.multiply(q, cv2.merge([1.0 - 0.94 * paint] * 4), dtype=cv2.CV_8U)
+        a, cb, cr, seen = cv2.split(self._along(q, 2, motion))
+        a, cb, cr = (cv2.divide(c, seen, scale=255.0) for c in (a, cb, cr))
+        a, c = cv2.resize(a, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR), cv2.merge([cb, cr])
+        if paint is not None:
+            full = cv2.resize(paint, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+            a, c = cv2.blendLinear(ry, a, full, 1.0 - full), cv2.blendLinear(ruv, c, paint, 1.0 - paint)
+        y, uv = y.copy(), uv.copy()
+        cv2.copyTo(a, self.gfill_y[y0:y1, x0:x1].view(np.uint8), y[y0:y1, x0:x1])
+        cv2.copyTo(c, self.gfill_uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2].view(np.uint8), uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2])
+        return y, uv
+
+    def _along(self, q: np.ndarray, px: int, motion: tuple[float, float] | None) -> np.ndarray:
+        """Mean of the filled area over SMOOTH_M along the road; q: that area with px picture pixels per pixel."""
+        import cv2
+
         dx, dpsi = motion or (0.0, 0.0)
         bend = max(-0.05, min(0.05, dpsi / dx)) if dx > 0.1 else 0.0  # follow the curve we drive
-        w, h = (x1 - x0) // 2, (y1 - y0) // 2
-        full = np.array([[2.0, 0.0, 0.5 + x0], [0.0, 2.0, 0.5 + y0], [0.0, 0.0, 1.0]])  # half-size pixel of the area -> picture pixel
-        half = np.linalg.inv(full)
+        full = np.array([[px, 0.0, 0.5 * (px - 1) + self.roi[0]], [0.0, px, 0.5 * (px - 1) + self.roi[1]], [0.0, 0.0, 1.0]])
+        inv = np.linalg.inv(full)
 
         def shifted(d: float) -> np.ndarray:
-            return cv2.warpPerspective(q, half @ self.motion_h(d, d * bend) @ full, (w, h),
+            return cv2.warpPerspective(q, inv @ self.motion_h(d, d * bend) @ full, (q.shape[1], q.shape[0]),
                                        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
-        q = cv2.merge([cv2.resize(y[y0:y1, x0:x1], (w, h), interpolation=cv2.INTER_AREA),
-                       *cv2.split(uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2]), np.full((h, w), 255, np.uint8)])
         q = shifted(-self.SMOOTH_M / 2)
         for d in (self.SMOOTH_M / 7, self.SMOOTH_M / 3.5, self.SMOOTH_M / 1.75):
             q = cv2.addWeighted(q, 0.5, shifted(d), 0.5, 0.0)
-        a, cb, cr, seen = cv2.split(q)
-        a, cb, cr = (cv2.divide(c, seen, scale=255.0) for c in (a, cb, cr))
-        y, uv = y.copy(), uv.copy()
-        a = cv2.resize(a, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
-        cv2.copyTo(a, self.gfill_y[y0:y1, x0:x1].view(np.uint8), y[y0:y1, x0:x1])
-        cv2.copyTo(cv2.merge([cb, cr]), self.gfill_uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2].view(np.uint8), uv[y0 // 2:y1 // 2, x0 // 2:x1 // 2])
-        return y, uv
+        return q
+
+    PAINT = 1.25  # so much brighter than the mean along the road
+    PAINT_M = 1.5  # and so wide: dashes of a lane line, stones and small arrows are not
+
+    def _paint_across(self, small: np.ndarray, motion: tuple[float, float] | None) -> np.ndarray | None:
+        """Where the filled area (half size) shows a stop line: 0 to 1; None: nowhere.
+
+        2026-12-30: the average showed ONE stop line as eight pale bars over 8 m, and nothing where the line was. openpilot
+        braked right as long as it saw the line ahead of the hidden road and let go over the last 3 m: the nose stood 1 to 2 m past it
+        (D408, D412, D413). With the line in its place it asks for up to 0.4 m/s² more there."""
+        import cv2
+
+        q = cv2.resize(small, (small.shape[1] // 2, small.shape[0] // 2), interpolation=cv2.INTER_AREA)
+        mean, seen = cv2.split(self._along(cv2.merge([q, np.full_like(q, 255)]), 4, motion))
+        mean = cv2.divide(mean, seen, scale=255.0)
+        over = cv2.compare(q, cv2.addWeighted(mean, self.PAINT, mean, 0.0, 4.0), cv2.CMP_GT) & cv2.compare(seen, 60, cv2.CMP_GT)
+        horizon = 0.5 * self.dst_h - self.f * math.tan(math.radians(self.vc.pitch_deg))
+        for r0, r1 in zip(cuts := np.linspace(0, len(over), 7).astype(int), cuts[1:]):  # the nearer, the larger
+            wide = max(3, int(self.PAINT_M * (self.roi[1] + 4 * int(r0) - horizon) / self.vc.height_m / 4))
+            over[r0:r1] = cv2.morphologyEx(over[r0:r1], cv2.MORPH_OPEN, np.ones((1, wide), np.uint8))
+        x0, y0 = self.roi[:2]
+        hidden = self.gfill_y[y0 + 2::4, x0 + 2::4][: len(over), : over.shape[1]]
+        if not over[: len(hidden), : hidden.shape[1]][hidden].any():
+            return None
+        over = cv2.GaussianBlur(cv2.dilate(over, np.ones((3, 3), np.uint8)), (5, 5), 0)
+        return cv2.resize(over, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
 
     def _fade_fill(self, y: np.ndarray, uv: np.ndarray, a: float) -> None:
         """Fade the filled area by a (0–1) towards the mean colour of the road just beyond its top edge."""

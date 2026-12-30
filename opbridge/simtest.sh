@@ -26,7 +26,9 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-if pgrep -f "openpilot/system/manager/manager.py|openpilot\.(selfdrive|system|common|tools)\." >/dev/null; then
+# shellcheck source=../scripts/op_running.sh
+source "$ROOT/scripts/op_running.sh"
+if pgrep -f "$OP_ANY" >/dev/null; then
   echo "[simtest] openpilot is already running: stop it first (opbridge/stop_op.sh)" >&2; exit 1
 fi
 if pgrep -f "opgta6.sim" >/dev/null; then

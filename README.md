@@ -134,11 +134,12 @@ Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0).
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 232 recorded test drives on openpilot 1.0 (23 to 30 December 2026): **191 reached the destination (82%)**. Read it with
+- 235 recorded test drives on openpilot 1.0 (23 to 30 December 2026): **193 reached the destination (82%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
   were avoided. It is not a success rate for the whole map.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
-  geometry and speed follow; that was tried live with one lifted pickup (four drives) and a change back.
+  geometry and speed follow; that was tried live with one lifted pickup (eight drives, one of them
+  ended in a collision) and a change back.
 - Since v0.5 the steering allows for the game's real delay. The wheels touch a lane line 1.5% of the time (9 motorway
   drives) instead of 6.8% (69 earlier drives on all kinds of roads); on the same two motorway curves 0 to 3% instead of
   14 to 27%.
@@ -154,13 +155,14 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   sag on. Above 40 km/h it now wishes to brake 2% of the time instead of 9% (only about 3 minutes of driving each, on
   different roads).
 - Below about 25 km/h a pedal that is held either lets the car roll on or stops it hard. Since v0.7.1 the bridge brakes gently
-  there by letting go of the throttle for a tenth of a second at a time. At one stop line, at night, a small car and a lifted
-  pickup both stopped with the line under the car, so the nose was already past it (one drive each).
-- On the way into a turn the bridge follows the drawn route by itself and can roll through a stop line there without stopping.
+  there by letting go of the throttle for a tenth of a second at a time.
+- It brakes for stop lines but does not stop in front of them. With v0.7.2 at night a lifted pickup stopped twice with its nose
+  about 0.5 to 1.5 m past the line, and once it rolled over the line at 3 km/h. openpilot's wish to stop now also counts while
+  the bridge follows the drawn route into a turn, where the car used to roll through at 11 km/h.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
-  drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp for a traffic light and
-  wait when it should drive. Expect interventions.
+  drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a
+  red light and wait up to 35 seconds before it starts. Expect interventions.
 
 Every number here comes from an unedited recording of the whole run and its telemetry: speed, steering and pedal
 commands, engagement state and every intervention. The overlay is openpilot's own predicted path and lane lines.

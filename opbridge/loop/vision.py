@@ -8,7 +8,7 @@ from __future__ import annotations
 import queue
 import time
 import cv2
-from opbridge.aeb import AebConfig, Cam as AebCam, obstacles as aeb_obstacles, own_box, whole_ego
+from opbridge.aeb import AebConfig, Cam as AebCam, obstacles as aeb_obstacles, own_box, own_car_lengths, whole_ego
 from opbridge.redlight import EVERY_S, MIN_CONF, red_light, still_red
 from opbridge.supervisor import VEH_PASSING, PassingTraffic
 from opbridge.egocar import door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
@@ -54,10 +54,11 @@ class VisionMixin:
             pitch = self.packer.src_pitch_deg if self.profile.vcam is not None else self.chase.pitch_deg
             cam = AebCam(focal=self.chase.focal * w / self.chase.width, width=w, height=h,
                          height_m=self.chase.height_m, pitch_deg=pitch)
+            own_cfg = own_car_lengths(AebConfig() if self.aeb is None else self.aeb.cfg, self.geo_k)
             ego_now = pick_ego(dets, w, h, ego_cfg)
             self.pass_ego = ego_now or getattr(self, "pass_ego", None)  # as measured in start_overtakers.py: the last one seen
             if ego_now is not None:
-                ego_now = whole_ego(dets, ego_now, cam, AebConfig() if self.aeb is None else self.aeb.cfg)
+                ego_now = whole_ego(dets, ego_now, cam, own_cfg)
             # Start hold (RedHold before the car has driven): vehicles that drive past us and on ahead
             if self.red_hold.holding and not self.red_hold.driven:
                 boxes = []
@@ -210,7 +211,7 @@ class VisionMixin:
                 self.cross.update(time.monotonic(), [(n_, c_, b_) for n_, c_, b_ in boxes], ego_bb, v_cross,
                                   camera_yaw_rate(self.arrow_deg), focal_w=cam.focal / w, aspect=w / h,
                                   height_m=cam.height_m, pitch_deg=cam.pitch_deg,
-                                  ego_len_m=AebConfig.ego_len_m if self.aeb is None else self.aeb.cfg.ego_len_m,
+                                  ego_len_m=own_cfg.ego_len_m,
                                   heading_deg=self.arrow_deg or 0.0, curv=self.path_curv)
                 turn = self.turn
                 self.side_hold.update(time.monotonic(), boxes, turn.side if turn is not None and turn.phase == "manual" else None, v_cross,
@@ -260,10 +261,10 @@ class VisionMixin:
                     # the occlusion box has extra margin → subtract it to get the YOLO box
                     x0, y0, x1, y1 = self.packer.ego_rect
                     mr = (x0 + ego_cfg.margin_x, y0 + self.mask_margin_top, x1 - ego_cfg.margin_x, y1 - ego_cfg.margin_bottom)
-                ego = own_box(ego_now, mr, cam, self.aeb.cfg)
+                ego = own_box(ego_now, mr, cam, own_cfg)
                 # The corridor follows the car's heading (minimap arrow angle) and bends with the current path curvature
                 # (openpilot's or route following's)
-                self.aeb.observe(time.monotonic(), aeb_obstacles(list(dets) + cones, ego, cam, self.aeb.cfg, heading_deg=self.arrow_deg,
+                self.aeb.observe(time.monotonic(), aeb_obstacles(list(dets) + cones, ego, cam, own_cfg, heading_deg=self.arrow_deg,
                                                                  curv=self.path_curv, memo=self.aeb.memo,
                                                                  t=time.monotonic()),
                                  forward=not self.recovery.active and not self._cam_misaligned(time.monotonic(), 45.0))

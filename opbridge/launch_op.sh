@@ -10,7 +10,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Only one openpilot at a time (two would fight over the same msgq / VisionIPC)
-if pgrep -f "openpilot/system/manager/manager.py|openpilot\.(selfdrive|system|common|tools)\." >/dev/null; then
+# shellcheck source=../scripts/op_running.sh
+source "$ROOT/scripts/op_running.sh"
+if pgrep -f "$OP_ANY" >/dev/null; then
   echo "[launch_op] openpilot is already running: stop it first with opbridge/stop_op.sh" >&2
   exit 1
 fi

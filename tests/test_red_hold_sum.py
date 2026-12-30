@@ -11,9 +11,15 @@ def _stand(h, t0, seconds, accel=0.0, v=0.0):
     return n * 0.05, t0 + seconds
 
 
+def _driven():
+    h = RedHold()
+    h.update(99.0, 5.0, True, False, 0.0, -1e9, False)
+    return h
+
+
 def test_a_short_release_does_not_start_the_limit_again():
     """2026-12-20, D84: 49 s + 60 s before lamps on far towers"""
-    h = RedHold()
+    h = _driven()
     a, t = _stand(h, 100.0, 49)
     _, t = _stand(h, t, 2, accel=0.4)  # the model wants to go for a moment, the car does not get away
     assert not h.holding
@@ -22,7 +28,7 @@ def test_a_short_release_does_not_start_the_limit_again():
 
 
 def test_the_next_light_gets_the_full_time():
-    h = RedHold()
+    h = _driven()
     _, t = _stand(h, 100.0, 50)
     _, t = _stand(h, t, 5, accel=1.0, v=5.0)
     held, _ = _stand(h, t, 50)
