@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from opbridge.actuators import ActuatorConfig, ActuatorMapper, PedalConfig
+from opbridge.actuators import ROLL_THROTTLE, ActuatorConfig, ActuatorMapper, PedalConfig
 from opbridge.frames import FramePacker, nv12_info
 
 
@@ -48,12 +48,12 @@ def test_actuators_steer_sign_curve_and_slew():
     assert -0.0481 <= u < 0
 
 
-def test_pedals_mutually_exclusive_and_no_reverse_at_standstill():
+def test_no_throttle_worth_mentioning_while_braking_and_no_reverse_at_standstill():
     m = ActuatorMapper(ActuatorConfig(pedals=PedalConfig()))
     thr, brk = m.pedals(1.0, 10.0)
     assert thr > 0 and brk == 0
     thr, brk = m.pedals(-2.0, 10.0)
-    assert thr == 0 and brk > 0
+    assert thr == ROLL_THROTTLE and brk > 0
     assert m.pedals(-2.0, 0.2) == (0.0, 0.0)  # standstill: L2 would become reverse -> release
     assert m.pedals(0.0, 0.1) == (0.0, 0.0)  # stopped and not accelerating: no pedal at all
     thr, brk = m.pedals(0.05, 10.0)
@@ -168,7 +168,7 @@ def test_mild_decel_keeps_partial_throttle():
     thr2, _ = m.pedals(0.0, 8.0)
     assert thr < thr2
     thr3, brk3 = m.pedals(-3.0, 8.0)  # beyond engine braking: press L2
-    assert thr3 == 0 and brk3 > 0
+    assert thr3 == ROLL_THROTTLE and brk3 > 0
 
 
 def test_speed_tracker_converges_on_different_cars():
@@ -197,7 +197,7 @@ def test_speed_tracker_brakes_when_far_too_fast_and_never_reverses():
     tr = SpeedTracker()
     for _ in range(30):  # plan wants -2 m/s² for 1.5 s and the car does not slow -> reference speed falls behind -> press L2
         thr, brk = tr.step(10.0, -2.0, 10.0, 0.05)
-    assert thr == 0 and brk > 0
+    assert thr == ROLL_THROTTLE and brk > 0
     tr.reset()
     assert tr.step(0.0, -1.0, 0.2, 0.05) == (0.0, 0.0)
     tr.reset()
@@ -1001,7 +1001,6 @@ def test_stop_latch_holds_red_light_stop_until_model_wants_to_go():
     the car crept into the intersection bit by bit (measured 2026-11-20). Latch: no acceleration while the model still says should_stop; release when the model wants to go (1 s), the lead drives off, or the 45 s limit is hit."""
     import importlib.util
 
-    import pytest
 
     from opbridge.opdir import openpilot_dir
 
@@ -1175,17 +1174,17 @@ def test_virtual_camera_billboard_stands_vehicles_upright():
 
 def test_speed_tracker_releases_throttle_when_the_plan_decelerates():
     """2026-11-20 intersection: the model asked for -1.9 m/s², but the tracker (integral ≈ throttle holding 50 km/h) switched between throttle 0.43 and braking and only slowed 1.4.
-    Clear planned deceleration -> throttle 0; the part beyond GTA engine braking (about 1.2 m/s²) uses L2; no L2 while stopped (it would reverse)."""
+    Clear planned deceleration -> no throttle (ROLL_THROTTLE); the part beyond what that slows (about 1.2 m/s²) uses L2; no L2 while stopped (it would reverse)."""
     from opbridge.actuators import SpeedTracker
 
     st = SpeedTracker()
     st.i = 0.5  # already learned the throttle that holds cruise speed
     st.v_ref = 13.0
     thr, brk = st.step(13.0, -1.9, 13.2, 0.01)  # reference speed only 0.2 below actual (old version: kept the throttle on)
-    assert thr == 0.0 and 0.05 < brk < 0.2, (thr, brk)
-    thr, brk = st.step(13.0, -0.8, 13.0, 0.01)  # gentle deceleration: just release the throttle (engine braking is enough)
-    assert thr == 0.0 and brk == 0.0, (thr, brk)
-    assert st.i == 0.5  # the integral was not wound down
+    assert thr == ROLL_THROTTLE and 0.03 < brk < 0.2, (thr, brk)  # 1.5 + 11 x L2 m/s²
+    thr, brk = st.step(13.0, -0.8, 13.0, 0.01)  # gentle deceleration: less throttle, no L2 (throttle 0 would be 1.1 m/s²)
+    assert 0.0 < thr < 0.2 and brk == 0.0, (thr, brk)
+    assert abs(st.i - 0.5) < 1e-3  # the integral was not wound down
     thr, brk = st.step(13.0, -0.2, 13.0, 0.01)  # nearly constant speed: hold with the integral as usual
     assert thr > 0.3 and brk == 0.0
     st.v_ref = 0.0
@@ -1975,7 +1974,6 @@ def test_speed_tracker_kickdown_floors_it_only_when_asked_and_below_the_accel_ca
 
 
 def test_anti_deadzone_maps_small_commands_just_past_the_game_deadzone():
-    import pytest
 
     from opbridge.actuators import anti_deadzone
 
@@ -1994,7 +1992,6 @@ def test_anti_deadzone_maps_small_commands_just_past_the_game_deadzone():
 def test_lane_stick_undoes_the_deadzone_0_curve_before_skipping_the_deadzone():
     """2026-12-19: with the game's deadzone on, the stick responds linearly past it. Sending the curve-corrected stick on top
     made the car turn 2-4x the request for small commands (28 drives; 1.0x with the deadzone at 0)."""
-    import pytest
 
     from opbridge.actuators import ActuatorConfig, ActuatorMapper
     from opgta6.control.lateral import LateralConfig
@@ -2015,7 +2012,6 @@ def test_lane_stick_undoes_the_deadzone_0_curve_before_skipping_the_deadzone():
 def test_lane_stick_starts_where_the_car_really_reacts():
     """2026-12-20: the car reacts from about stick 0.220 on (D53-D58; 0.231 was an extrapolation), not from 0.240. Small requests turned 1.3-1.4x, so the learned
     gain left bends at 0.7-0.8x."""
-    import pytest
 
     from opbridge.actuators import ActuatorConfig, ActuatorMapper
     from opbridge.cli import GAME_DEADZONE
@@ -2033,7 +2029,6 @@ def test_lane_stick_starts_where_the_car_really_reacts():
 
 
 def test_speed_tracker_backs_off_the_throttle_when_the_car_pulls_too_hard():
-    import pytest
 
     from opbridge.actuators import SpeedTrackConfig, SpeedTracker
 
@@ -2044,12 +2039,11 @@ def test_speed_tracker_backs_off_the_throttle_when_the_car_pulls_too_hard():
     base = thr(1.0)
     assert base > 0.2
     assert thr(3.5) == pytest.approx(0.5 * base)  # 0.5 m/s^2 over the cap: half the throttle
-    assert thr(4.2) == 0.0  # well over: no throttle (openpilot latches "excessive actuation" past 4)
+    assert thr(4.2) == ROLL_THROTTLE  # well over: no throttle (openpilot latches "excessive actuation" past 4)
     assert thr(1.0, kickdown_accel=1.5) == 0.9 and thr(3.6, kickdown_accel=1.5) < 0.9  # kickdown obeys the cap too
 
 
 def test_speed_predictor_adds_the_speed_change_the_camera_has_not_seen_yet():
-    import pytest
 
     from opbridge.actuators import SpeedPredictConfig, SpeedPredictor
 
@@ -2086,127 +2080,6 @@ def test_speed_predictor_stops_the_cruise_surge_on_the_bench():
         on = sim.run(SpeedTrackConfig(), predict=SpeedPredictConfig(), alpha=alpha, beta=beta, **flat)
         assert off["sd"] > 3.0  # the lags make the loop surge (real drives: sd 4.7 km/h)
         assert on["sd"] < 0.5 * off["sd"] and abs(on["mean"] - 60.0) < 2.0
-
-
-def _route_guard_run(true_v, est_v, seconds=20.0, misread=None, jump_at=None, a_pedals=lambda t: 0.0):
-    """Feeds 20 Hz estimates and 2 Hz route distances (10 m steps, like the km display); returns (guard, [(t, floor)])."""
-    from opbridge.routeodo import RouteSpeedGuard
-
-    g, d, out = RouteSpeedGuard(), 5000.0, []
-    for i in range(int(seconds * 20)):
-        t = i * 0.05
-        d -= true_v(t) * 0.05
-        g.add_est(t, est_v(t), a_pedals(t))
-        if i % 10 == 0:
-            x = round(d / 10.0) * 10.0
-            if jump_at is not None and t >= jump_at:
-                x += 900.0
-            g.add_gt(t, misread(i // 10, x) if misread else x)
-        out.append((t, g.floor(t)))
-    return g, out
-
-
-def test_route_speed_guard_catches_an_estimate_that_is_far_too_low():
-    g, out = _route_guard_run(lambda t: 17.0, lambda t: 3.0)
-    first = next(t for t, f in out if f is not None)
-    assert first < 5.0 and abs(out[-1][1] - 17.0) < 2.0 and g.activations == 1
-
-
-def test_route_speed_guard_helps_on_the_motorway():
-    # D44 (2026-12-20): true 18.5 m/s, estimate 14 for seconds without usable flow -> steered too little, ran along the guard rail
-    g, out = _route_guard_run(lambda t: 18.5, lambda t: 14.0)
-    assert g.activations == 1 and all(abs(f - 18.5) < 2.0 for _, f in out if f is not None)  # 10 m steps: +-1.5
-    # slow traffic, where the route speed is mostly stop and go: the old, wide limits (4 m/s) still hold
-    g, out = _route_guard_run(lambda t: 8.0, lambda t: 4.5)
-    assert g.activations == 0
-    # an exact estimate never triggers it, whatever the phase of the 10 m steps
-    for v in (11.0, 14.0, 17.0, 20.5, 24.0, 28.0):
-        g, out = _route_guard_run(lambda t, v=v: v, lambda t, v=v: v)
-        assert g.activations == 0, v
-
-
-def test_route_speed_guard_stays_out_of_the_way():
-    # ordinary scale error (12 %): may step in since 2026-12-20, but must end up closer to the truth than the estimate was
-    g, out = _route_guard_run(lambda t: 16.0, lambda t: 14.0)
-    assert all(abs(f - 16.0) < 1.5 for _, f in out if f is not None)
-    for true_v, est_v in ((lambda t: 5.0, lambda t: 16.0),  # estimate too high: the route cannot prove that
-                          (lambda t: min(17.0, 3.0 * t), lambda t: min(17.0, 3.0 * t)),  # pulling away
-                          (lambda t: max(0.0, 17.0 - 6.0 * t), lambda t: max(0.0, 17.0 - 6.0 * t)),  # braking hard
-                          (lambda t: -8.0, lambda t: 8.0)):  # driving away from the destination
-        g, out = _route_guard_run(true_v, est_v)
-        assert g.activations == 0 and all(f is None for _, f in out)
-
-
-def test_route_speed_guard_survives_misreads_and_reroutes():
-    # one reading in five loses its decimal point; the estimate is right -> no false alarm
-    g, _ = _route_guard_run(lambda t: 16.0, lambda t: 15.5, misread=lambda k, x: x / 100.0 if k % 5 == 3 else x)
-    assert g.activations == 0
-    g, _ = _route_guard_run(lambda t: 16.0, lambda t: 15.5, jump_at=10.0)  # rerouted: +900 m
-    assert g.activations == 0
-    # misreads do not hide a real problem either, and it lets go once the estimate recovers
-    g, out = _route_guard_run(lambda t: 17.0, lambda t: 3.0 if t < 12 else 16.5, seconds=24.0,
-                              misread=lambda k, x: x / 100.0 if k % 7 == 3 else x)
-    assert g.activations == 1 and any(f for t, f in out if t < 10) and out[-1][1] is None
-
-
-def test_route_speed_guard_drops_readings_the_car_cannot_have_reached():
-    """2026-12-20, D54: 2530, 2920, 2910, 2510, 2, 2490, 2, 2460 m within 3 s; the guard let go and needed 7 s to come back."""
-    from opbridge.routeodo import RouteSpeedGuard
-
-    g, lost = RouteSpeedGuard(), 0
-    for i in range(400):
-        t = i * 0.05
-        g.add_est(t, 8.0)
-        if i % 8 == 0:
-            d = round((5000.0 - 20.0 * t) / 10.0) * 10.0
-            g.add_gt(t, {30: d + 400.0, 31: d + 400.0, 34: 2.0, 36: 2.0, 38: d + 200.0}.get(i // 8, d))
-        lost += t > 6.0 and g.floor(t) is None
-    assert g.activations == 1 and lost == 0 and abs(g.v_route - 20.0) < 1.5
-    for i in range(400, 520):  # a real new route: three readings in a row that fit together
-        g.add_est(i * 0.05, 8.0)
-        if i % 8 == 0:
-            g.add_gt(i * 0.05, 9000.0 - 20.0 * (i - 400) * 0.05)
-    assert g.gt[0][1] > 8000.0 and abs(g.v_route - 20.0) < 1.0
-
-
-def test_route_speed_guard_does_not_hold_the_speed_up_while_we_brake():
-    # 2026-12-19 live: the car had all but stopped and the estimate was still held at 33-44 km/h
-    from opbridge.state import pedal_decel
-
-    def true_v(t):
-        return 16.0 if t < 8.0 else max(0.0, 16.0 + pedal_decel(0.0, 0.12) * (t - 8.0))
-
-    _, out = _route_guard_run(true_v, lambda t: 3.0, seconds=16.0,
-                              a_pedals=lambda t: 0.0 if t < 8.0 else pedal_decel(0.0, 0.12))
-    late = [f - true_v(t) for t, f in out if f is not None and t > 8.0]
-    assert late and max(late) < 2.5
-    assert min(f - true_v(t) for t, f in out if f is not None and 4.0 < t <= 8.0) > -2.5
-
-
-def test_route_floor_rises_and_falls_gently():
-    from opbridge.state import MotionEstimator
-
-    m = MotionEstimator()
-    t, v = 0.0, []
-    for i in range(400):
-        t += 0.05
-        m.update(t, 3.0, 0.0)
-        est = m.apply_floor(17.0 if i < 200 else None, 0.05)  # the readings stop after 10 s
-        assert est == pytest.approx(3.0, abs=0.01)  # the estimate itself stays untouched
-        v.append(m.m.v)
-    step = [b - a for a, b in zip(v[5:], v[6:])]
-    assert max(step) <= 3.0 * 0.05 + 1e-6 and min(step) >= -2.0 * 0.05 - 1e-6
-    assert v[199] == pytest.approx(17.0) and v[210] > 15.0 and v[-1] == pytest.approx(3.0, abs=0.01)
-
-
-def test_route_floor_never_lowers_the_speed():
-    from opbridge.state import MotionEstimator
-
-    m = MotionEstimator()
-    for i in range(100):
-        m.update(0.05 * (i + 1), 15.0, 0.0)
-        m.apply_floor(9.0, 0.05)
-    assert m.m.v == pytest.approx(15.0, abs=0.01)
 
 
 def _aeb_run(cars, v=5.0, dt=0.1):

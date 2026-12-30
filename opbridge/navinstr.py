@@ -8,15 +8,14 @@ arrow in the cyan square on its right) → direction and distance.
 - Direction: shape of the black arrow in the square. In "↰" (left turn) the arrowhead is top left and the stem bottom
   right; "↱" (right turn) is the reverse → horizontal centroid of the black pixels in the top half − that of the bottom
   half: negative = left, positive = right, about equal = other (straight, U-turn…).
-- Distance: the digits of the second white text line (y 847–868) go to tesseract (as in routeodo); "公尺" (meters) is an
-  integer, "公里" (km) has a decimal.
+- Distance: the digits of the second white text line (y 847–868), read as in routeodo; "公尺" (meters) is an integer, "公里"
+  (km, has a decimal) counts as unreadable. The length of the line must fit the number (number_fits).
 The Chinese characters are not read (the arrow is enough for direction), so no Chinese OCR is needed.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -67,6 +66,21 @@ def _icon_side(icon_bgr: np.ndarray) -> str | None:
     return "other"
 
 
+# The line starts at a fixed x and ends with "公尺", so where it ends says how wide the number is: LINE_END + the widths of its
+# digits, within 2 px in 2093 crops of 107 recordings. A number that lost a faint digit ends at least 8 px too early
+LINE_END = 64.5
+DIGIT_PX, ONE_PX = 14.3, 8.5
+LINE_TOL_PX = 5.0
+
+
+def number_fits(gray: np.ndarray, number: str) -> bool:
+    """Whether the line of text in DIST_BOX is as long as "<number> 公尺" is. 2026-12-30, D406: "133" and "123" in a blurred picture
+    read as 13 and 12 with nothing read before; route following began the turn 110 m early, on a bridge."""
+    xs = np.nonzero((gray >= 180).any(axis=0))[0]
+    want = LINE_END + sum(ONE_PX if c == "1" else DIGIT_PX for c in number if c != ".")
+    return len(xs) > 0 and abs(float(xs[-1]) - want) <= LINE_TOL_PX
+
+
 def _read_dist(bgr: np.ndarray) -> float | None:
     import cv2
 
@@ -74,30 +88,21 @@ def _read_dist(bgr: np.ndarray) -> float | None:
 
     x0, y0, x1, y1 = DIST_BOX
     g = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-    out = ocr_digits(g, thr=200, patterns=(r"\d+\.\d", r"\d{1,4}"))
+    out = ocr_digits(g, thr=200, patterns=(r"\d+\.\d", r"\d{1,4}"), fits=lambda s: number_fits(g, s))
     if out is None:
         return None
-    if re.fullmatch(r"\d+\.\d+", out):
-        return float(out) * 1000.0
-    if re.fullmatch(r"\d{1,4}", out):
-        return float(out)
-    return None
+    # Kilometres count as unreadable: nothing looks that far ahead, and in 107 recordings the box showed none (the two readings of
+    # 11.2 and 1.2 km were 113 and 102 m)
+    return float(out) if "." not in out else None
 
 
 class DistCheck:
     """A distance reading that falls faster than any car drives is held back until two more readings confirm it.
 
-    The digits are blurred by the video and both readers cut them short: 2026-12-22, D125, live readings 134, 11, 1, 96, 9, 93
-    for a turn about 130 m ahead ("111" read as 11, "107" as 1, "93" as 9). TurnAssist began its turn approach at "11 m" and
-    braked from 41 to 24 km/h 110 m before the corner; a reading below 12 m with any side street on the minimap within 30 m
-    starts route following through the wrong corner. In all live drives 17 of 52 approaches begun below 30 m at over 18 km/h
-    were dropped again within 3 s. Misreads come in bursts of a second or more (12, 11, 1) and fit each other, so agreeing
-    readings are not enough: a fall whose digits are the start or the end of a number the countdown can still be at ("11"
-    of 111, "1" of 107, "38" of 138) is a cut-off reading and never taken while the countdown is fresh. Any other fall needs
-    three readings that agree.
     A held-back reading comes out as unreadable (dist_m None): TurnAssist treats that as "not seen" for at most lost_s. A true
     sudden fall (route recalculated to a nearer turn) is taken two readings (about 1 s) later. A rise is always taken (next
-    instruction); after `stale_s` without a reading anything is taken."""
+    instruction); after `stale_s` without a reading anything is taken. Numbers that lost a digit ("111" read as 11: D125, D126,
+    D406) are refused by number_fits already."""
 
     def __init__(self, max_mps: float = 40.0, margin_m: float = 10.0, stale_s: float = 3.0, confirm_n: int = 3) -> None:
         self.max_mps, self.margin_m, self.stale_s, self.confirm_n = max_mps, margin_m, stale_s, confirm_n
@@ -106,17 +111,6 @@ class DistCheck:
 
     def _fits(self, t0: float, d0: float, t: float, d: float) -> bool:
         return d >= d0 - (self.max_mps * max(0.0, t - t0) + self.margin_m)
-
-    def _cut_off(self, t: float, d: float) -> bool:
-        """d (whole meters) reads like a number in the countdown's range with digits missing at the start or the end."""
-        if self.last is None or d != int(d) or d >= 1000:
-            return False
-        t0, d0 = self.last
-        r = str(int(d))
-        # at most one second of countdown below the last good reading: further down nearly every number would match, and a
-        # real fall (route recalculated) would be held back for good
-        lo, hi = max(0, int(d0 - self.max_mps * min(1.0, max(0.0, t - t0)) - self.margin_m)), int(d0 + self.margin_m)
-        return any(len(n) > len(r) and (n.startswith(r) or n.endswith(r)) for n in map(str, range(lo, hi + 1)))
 
     def update(self, t: float, instr: TurnInstr | None) -> TurnInstr | None:
         if instr is None or instr.dist_m is None:
@@ -127,9 +121,6 @@ class DistCheck:
         if self.last is None or self._fits(*self.last, t, d):
             self.last, self.chain = (t, d), []
             return instr
-        if self._cut_off(t, d):
-            self.chain = []
-            return TurnInstr(instr.side, None, instr.kind)
         if self.chain:
             p = self.chain[-1]
             if not (t - p[0] <= self.stale_s and self._fits(*p, t, d) and d <= p[1] + self.margin_m):

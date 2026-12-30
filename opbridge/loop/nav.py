@@ -14,7 +14,7 @@ import numpy as np
 from opgta6.protocol import BTN_R3, CMD_AUTOPILOT, Pad
 from opbridge.fuel import red_pump
 from opbridge.navinstr import arrow_heading, read_turn, rotate_route, route_cues
-from opbridge.routeodo import read_route_distance, save_scale
+from opbridge.routeodo import read_route_distance, read_route_label, save_scale
 from opbridge.supervisor import line_beside, route_shift
 from opbridge.turnassist import (ForwardEnd, kept_offset, lane_line_offset, offset_path, real_path, route_is_behind, route_side)
 from opbridge.wrongway import recovery_path
@@ -35,6 +35,26 @@ class NavMixin:
         if time.monotonic() - getattr(self, "_water_said", -1e9) > 10.0:
             self._water_said = time.monotonic()
             print("[opbridge] the way to the GPS line leads through water -> not going there", flush=True)
+
+    def label_loop(self) -> None:
+        """Background (10 Hz, about 1 ms each): distance to the destination on the minimap → RouteSpeed. Separate from odo_loop, whose
+        rounds take much longer and run twice a second. The darkest channel is the second try where the cyan route line runs
+        behind the text (D173); its misreads do not continue the way and are dropped by RouteSpeed."""
+        while not self.exit.is_set():
+            try:
+                t, crop = self.label_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                d = read_route_label(crop) or read_route_label(crop, darkest=True)
+            except Exception as e:  # noqa: BLE001  the speed then comes from the picture alone
+                if self.route_read is None or self.route_read[0] >= 0.0:
+                    print(f"[opbridge] distance on the minimap: {e!r}", flush=True)
+                self.route_read = (-1.0, 0.0)
+                continue
+            if d is not None:
+                self.route_read = (time.monotonic(), d[0])
+                self.route_speed.see(t, d[0], d[1] == "m")
 
     def odo_loop(self) -> None:
         """Background (2 Hz): navigation OCR. Turn instruction → TurnAssist; remaining distance → speed scale calibrator
@@ -180,23 +200,8 @@ class NavMixin:
                 lab = None
             if self.calib is None or self.rec_phase:
                 continue  # reverse recovery: navigation distance grows
-            # D173 (2026-12-23): the cyan route line behind the text left the guard without readings for 4 s on a ramp; the
-            # darkest-channel reading goes to the guard only (it drops readings that do not continue the line), not to the
-            # speed scale or "destination set". Replay of 56 recordings: route speed +5.8 % of the time,
-            # 7 of 8 extra take-overs on readings that continue the line, 1 from a misread (35 km/h taken for 42)
-            lab_g = lab if lab is not None or self.route_guard is None else read_route_distance(bgr, darkest=True)
-            if lab_g is None:
-                continue
-            if self.route_guard is not None:
-                with self.lock:
-                    n0 = self.route_guard.activations
-                    self.route_guard.add_gt(t, lab_g[0])
-                    n1, vr = self.route_guard.activations, self.route_guard.v_route
-                if n1 > n0:
-                    print(f"[opbridge] speed estimate far too low: the GPS route says {3.6 * (vr or 0.0):.0f} km/h "
-                          f"-> throttle off, speed corrected", flush=True)
             if lab is None:
-                continue  # a darkest-channel reading only: not for learning
+                continue
             old = self.speed_scale
             cal = self.calib
             new = cal.add_gt(t, lab[0])

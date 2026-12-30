@@ -19,16 +19,19 @@ the car leaves the route (distance doesn't decrease steadily) are discarded.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import os
 import re
 import subprocess
 import tempfile
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
+from opbridge.actuators import BRAKE_GAIN, BRAKE_LEAST, BRAKE_START, ROLL_DECEL_V, ROLL_THROTTLE, self_stop
 from opgta6.paths import config_dir
 
 LABEL_BOX = (36, 886, 240, 922)  # position of the route distance text on 1920x1080 (top left of the minimap)
@@ -51,13 +54,13 @@ def _tesseract(img: np.ndarray) -> str:
 
 
 def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"\d+(\.\d+)?",), accept: float = 0.7,
-               clean_edges: bool = False, fallback: bool = True) -> str | None:
+               clean_edges: bool = False, fallback: bool = True, fits: Callable[[str], bool] | None = None) -> str | None:
     """Leading digits of a line of white text (grayscale) → the first tesseract result matching patterns; unreadable → None.
 
     Digit span: white (>= thr) columns, up to the first gap >= 6 px wide (the unit text follows).
     Reads once with each of three preprocessings, then majority vote (ties go to the soft threshold): soft threshold (also
     works on the light daytime minimap), inverted grayscale + Otsu (most accurate at night, only the outline survives in
-    daytime), contrast stretch. (Hard threshold + nearest-neighbour
+    daytime), contrast stretch. fits: a result it refuses counts as not read. (Hard threshold + nearest-neighbour
     upscaling got only 4/11: 8 and 5 often read as 3 and 9.)"""
     import cv2
 
@@ -69,7 +72,7 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
         r = read_number(gray, thr, clean_edges=clean_edges)
         if r is not None and r[0] == "":
             return None  # cut-off number (hudocr.CUT): tesseract guesses worse on these (replay 2026-12-22, see hudocr.CUT)
-        if r is not None and r[1] >= accept and any(re.fullmatch(p, r[0]) for p in patterns):
+        if r is not None and r[1] >= accept and any(re.fullmatch(p, r[0]) for p in patterns) and (fits is None or fits(r[0])):
             return r[0]
     except (OSError, KeyError, ValueError):
         pass  # no template file
@@ -106,7 +109,7 @@ def ocr_digits(gray: np.ndarray, thr: int = 215, patterns: tuple[str, ...] = (r"
     outs = []
     for img in (v1, v2, v3):
         out = _tesseract(img)
-        if out and any(re.fullmatch(p, out) for p in patterns):
+        if out and any(re.fullmatch(p, out) for p in patterns) and (fits is None or fits(out)):
             outs.append(out)
     if not outs:
         return None
@@ -120,7 +123,7 @@ def read_route_distance(bgr: np.ndarray, thr: int = 215, darkest: bool = False) 
 
     darkest: read the darkest colour channel instead of the grey image. The white text stays white, the cyan route line drawn
     behind it turns dark (red channel). 2026-12-23, D173: on a ramp the line ran behind "1.97 公里" for 4 s, the grey reading
-    gave nothing, and RouteSpeedGuard had no route speed while the estimate read 46 km/h at a true 64-72. Only as a second try
+    gave nothing, and the speed estimate had no distance while it read 46 km/h at a true 64-72. Only as a second try
     when the grey reading gives nothing: on pictures both read, they disagree 7 % of the time (the templates were made from grey),
     and of the extra readings 11 of 85 that could be checked were wrong (logs/services/label-fallback-eval.txt)."""
     import cv2
@@ -128,7 +131,21 @@ def read_route_distance(bgr: np.ndarray, thr: int = 215, darkest: bool = False) 
     if bgr.shape[:2] != (1080, 1920):
         bgr = cv2.resize(bgr, (1920, 1080), interpolation=cv2.INTER_AREA)
     x0, y0, x1, y1 = LABEL_BOX
-    crop = bgr[y0:y1, x0:x1]
+    return read_route_label(bgr[y0:y1, x0:x1], thr, darkest)
+
+
+def label_crop(nv12: np.ndarray) -> np.ndarray:
+    """The part of a 1920x1080 NV12 picture that read_route_label needs (BGR)."""
+    import cv2
+
+    x0, y0, x1, y1 = LABEL_BOX
+    return cv2.cvtColor(np.vstack([nv12[y0:y1, x0:x1], nv12[1080 + y0 // 2:1080 + y1 // 2, x0:x1]]), cv2.COLOR_YUV2BGR_NV12)
+
+
+def read_route_label(crop: np.ndarray, thr: int = 215, darkest: bool = False) -> tuple[float, str] | None:
+    """read_route_distance for the piece LABEL_BOX of the picture (about 1 ms)."""
+    import cv2
+
     g = np.ascontiguousarray(crop.min(axis=2)) if darkest else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     # 2026-12-25: edge cleanup + template answers from 0.6 (daytime templates score 0.61-0.68 on correct reads; below 0.7 the
     # tesseract fallback read 530 as 80, 39 as 89). 9 recordings D332-D343 at 4 Hz, judged against a robust line through all
@@ -258,127 +275,165 @@ class SpeedScaleCalibrator:
 
 @dataclass
 class RouteSpeedConfig:
-    # route-distance readings used for one speed. 3.5 s is too short for the thresholds below: at a steady 17 m/s, read twice a
-    # second, the 10 m steps of the display can make it 20
-    window_s: float = 4.5
-    min_samples: int = 5
-    min_span_s: float = 3.0
-    max_resid_m: float = 9.0  # the km display moves in 10 m steps (rms 3 m); more scatter = reroute or misreads
-    min_inliers: float = 0.75
-    max_age_s: float = 1.5  # no reading for this long -> no opinion
-    # the route says we are faster by more than on_abs (m/s) and by on_rel -> take over; back within off_abs -> let go.
-    # Until 2026-12-20: 4.0, 0.3, 2.0. On smooth motorways the optical flow is usable 1-14 % of the time; in D44 the estimate was
-    # more than 25 % too low for 18 % of the time, and in a gentle bend (true 65-70 km/h, estimate 49-57) the car did not turn enough
-    # and ran along the guard rail. With these values 6 % (replay). On 15 recordings with stops the mean error is smaller
-    on_abs: float = 2.5
-    on_rel: float = 0.17
-    off_abs: float = 1.0
-    # below fast_v the old values: there the estimate is better, and the route speed is mostly stop and go
-    fast_v: float = 10.0
-    slow_on_abs: float = 4.0
-    slow_on_rel: float = 0.3
-    slow_off_abs: float = 2.0
-    max_v: float = 60.0
-    # A reading the car cannot have reached since the last one (max_v, plus slack for the 10 m steps) is a misread. 2026-12-20, D54:
-    # 2520 -> 2920 and 2490 -> 2 m, four within 4.5 s; the line fit gave up and the estimate fell to 28 km/h at a true 79, throttle on.
-    # This many in a row that agree with each other = the route was recalculated
-    slack_m: float = 30.0
-    reroute_n: int = 3
+    fine_sd_m: float = 0.4  # the display shows whole metres below 1 km ...
+    coarse_sd_m: float = 5.0  # ... and 10 m steps above
+    gate_sd: float = 4.0  # further from the expected distance than this = a misread, or another route
+    gate_m: float = 3.0  # but never closer than this (10 times that in the 10 m steps)
+    reroute_n: int = 4  # this many in a row that agree with each other = another route: go on from there
+    picture_late_s: float = 0.5  # the speed from the picture is this old (23 recorded drives)
+    # Its error is slow (1.2 m/s for seconds at 60 km/h), so one picture of 20 a second says little; and it is a share of the speed: full
+    # at picture_full, picture_low of it at a standstill. With the same error at every speed (until 2026-12-30) the picture hardly
+    # counted after a start, the reading stood at "1.40 km" and we took 7 km/h for a true 19: openpilot asked for 2.5 times the curve
+    # it needed and the car crossed the road (D403). More than a third too low after pulling away, 24 drives read in 10 m steps:
+    # 24 % of the time, now 4 %, picture alone 5 % (in metres 11 %, 5 %, 5 %); scratch/op10/speed/coarse_eval.py
+    picture_sd: float = 8.0
+    picture_full: float = 16.0  # m/s
+    picture_low: float = 0.15
+    picture_usual: float = 1.5  # m/s; further off than this it counts for less and less (unlit roads: 10 km/h read at a true 61)
+    alone_sd: float = 1.5  # the same while no distance can be read: follow the picture
+    alone_s: float = 2.0
+    # Never below this share of the picture's speed when that is at least floor_v: then we have left the route (D318, turning off it: the
+    # distance shrank slowly, 10 km/h instead of 45). The picture was never that much too fast in 76 other drives
+    floor_share: float = 0.6
+    floor_v: float = 8.0
+    # What the pedals do: throttle_accel x throttle - rolling - drag x speed (5023 moments of 24 drives, true speed from the metres); L2,
+    # the released R2 and creeping: opbridge/actuators.py
+    throttle_accel: float = 4.7
+    throttle_lag_s: float = 0.3  # this late
+    drag: float = 0.054
+    rolling: float = 0.27  # hills and other cars: learned from there on, and forgotten within rolling_s
+    rolling_s: float = 10.0
+    accel_noise: float = 0.8  # what the pedals do not explain
+    accel_noise_manual: float = 3.0  # somebody else is on the pedals
+    hold_noise: float = 0.2  # how fast hills change
 
 
-class RouteSpeedGuard:
-    """Catches a speed estimate that is far too low, using the route distance on the minimap.
+class RouteSpeed:
+    """The car's speed from the picture, corrected by the distance to the destination on the minimap.
 
-    2026-12-19, unlit highway at night: only the car's own headlight pool was visible, optical flow and the model's
-    odometry both read about 10 km/h at a true 46-77 km/h, so openpilot kept the throttle on until the car left the road.
-    One direction only: the distance can shrink more slowly than we drive (detours, near the destination), so the route
-    never proves that we are slower than estimated, and correcting downwards would make the car speed up.
+    The distance is the game's own number, shown in whole metres below 1 km: the best measure of speed there is. Until 2026-12-30 it
+    only served as a lower limit when the picture read far too low (RouteSpeedGuard). The speed from the picture is off by 4.4 km/h
+    (sd) for seconds at a time and 0.5 s late; openpilot corrected those errors as if they were real, so the true speed swung by as
+    much, and the driving model carried on every slowing: "needless braking". With the distance the mean error is 1.7 instead of 3.7
+    km/h (true speed from every second reading, the filter had only the others; better in 21 of 21 drives, scratch/op10/speed/est_split.py).
 
-    The route speed is an average, so it describes the middle of the window, 2-3 s ago. Taken as the present speed it kept
-    the estimate at 33-44 km/h while the car had all but stopped, and the car went on braking in the middle of the road
-    (first live night drive) -> floor() takes off what our own pedals have slowed the car by since then."""
+    A Kalman filter: way, speed and resistance (hills, the car) moved on by the pedals, corrected by both sources, each at the moment it belongs to. Without a
+    destination it follows the picture."""
 
     def __init__(self, cfg: RouteSpeedConfig | None = None) -> None:
         self.cfg = cfg or RouteSpeedConfig()
-        self.gt: deque[tuple[float, float]] = deque()
-        self.est: deque[tuple[float, float, float]] = deque()  # (time, estimate, expected deceleration <= 0)
-        self.v_route: float | None = None  # speed along the route over the window (m/s)
-        self.active = False
-        self.activations = 0
-        self.odd: list[tuple[float, float]] = []  # readings in a row that do not continue self.gt
+        self.new: deque[tuple[float, float, bool]] = deque(maxlen=20)  # readings since the last step (reader thread)
+        self.reset()
 
-    def add_est(self, t: float, v: float, a_pedals: float = 0.0) -> None:
-        """a_pedals: deceleration to expect from our own pedals (state.pedal_decel, <= 0)."""
-        self.est.append((t, max(0.0, v), min(0.0, a_pedals)))
-        while self.est and t - self.est[0][0] > self.cfg.window_s + self.cfg.max_age_s:
-            self.est.popleft()
+    def reset(self) -> None:
+        self.new.clear()
+        self.x: np.ndarray | None = None  # way (m), speed (m/s), resistance (m/s²)
+        self.P = np.eye(3)
+        self.past: deque[list[float]] = deque()  # [time, way, speed] of the last 1.5 s
+        self.engine = self.brake = self.cut_s = 0.0
+        self.t = 0.0
+        self.zero: float | None = None  # way + distance left, constant while we follow one route
+        self.odd: list[float] = []  # `zero` of readings in a row that do not fit
+        self.good_t = -1e9  # last reading that did
+        self.last: deque[tuple[float, float]] = deque()  # readings of the last second
+        self.way: deque[tuple[float, float, float]] = deque()  # [time, distance, step of the display] of the last 3 s
 
-    def add_gt(self, t: float, dist_m: float) -> None:
+    def see(self, t: float, dist_m: float, fine: bool) -> None:
+        """A distance read from the picture of time t; fine: whole metres, not 10 m steps."""
+        self.new.append((t, float(dist_m), bool(fine)))
+
+    def step(self, t: float, v_pic: float, thr: float | None, brk: float) -> float:
+        """v_pic: speed from the picture; thr, brk: the pedals we send (thr None = somebody else drives). Returns the speed."""
         c = self.cfg
-        while self.gt and t - self.gt[0][0] > c.window_s:
-            self.gt.popleft()
-        if self.gt and not self._follows(self.gt[-1], t, dist_m):
-            self.odd = [*self.odd, (t, dist_m)] if self.odd and self._follows(self.odd[-1], t, dist_m) else [(t, dist_m)]
-            if len(self.odd) < c.reroute_n:
+        v_pic = max(0.0, v_pic)
+        if self.x is None or t - self.t > 1.0 or t < self.t:
+            self.reset()
+            self.engine, self.brake = thr or 0.0, brk
+            self.x, self.P, self.t = np.array([0.0, v_pic, -c.rolling]), np.diag([1.0, 4.0, 0.3]), t
+        dt, self.t = t - self.t, t
+        self.engine += dt / (c.throttle_lag_s + dt) * ((thr or 0.0) - self.engine)
+        self.brake += dt / (c.throttle_lag_s + dt) * (brk - self.brake)
+        cut = thr is not None and (thr < 0.8 * ROLL_THROTTLE or brk > 0.8 * BRAKE_LEAST)  # the game brakes by itself
+        self.cut_s = self.cut_s + dt if cut else 0.0
+        v, a = float(self.x[1]), 0.0
+        if thr is not None:
+            a = c.throttle_accel * self.engine - c.drag * v
+            if self.brake > 0.5 * BRAKE_LEAST:
+                a = min(a, c.rolling - BRAKE_START - BRAKE_GAIN * self.brake)
+            if self.cut_s > c.throttle_lag_s:
+                a = min(a, c.rolling - self_stop(v))
+            a += self.x[2]
+            if not cut and self.engine > 0.8 * ROLL_THROTTLE and v < ROLL_DECEL_V[0]:
+                a = max(a, 0.0)  # it creeps: this throttle alone never stops the car
+        keep = math.exp(-dt / c.rolling_s)
+        self.x = np.array([self.x[0] + v * dt, max(0.0, v + a * dt), -c.rolling + keep * (self.x[2] + c.rolling)])
+        f = np.array([[1.0, dt, 0.0], [0.0, 1.0, 0.0 if thr is None else dt], [0.0, 0.0, keep]])
+        q = c.accel_noise_manual if thr is None else c.accel_noise
+        self.P = f @ self.P @ f.T + np.diag([1e-4, q * q * dt, c.hold_noise ** 2 * dt])
+        self.past.append([t, float(self.x[0]), float(self.x[1])])
+        while len(self.past) > 2 and self.past[1][0] <= t - 1.5:
+            self.past.popleft()
+        e = v_pic - self._then(t - c.picture_late_s, 2)
+        share = min(1.0, max(c.picture_low, max(float(self.x[1]), v_pic, self._shrinks()) / c.picture_full))
+        self._correct(1, e, share * c.picture_sd * max(1.0, abs(e) / c.picture_usual) if t - self.good_t < c.alone_s else c.alone_sd)
+        while self.new:
+            self._distance(*self.new.popleft())
+        if v_pic >= c.floor_v and self.x[1] < c.floor_share * v_pic:
+            self._correct(1, c.floor_share * v_pic - self.x[1], 0.1)
+            self.zero, self.odd, self.good_t = None, [], -1e9
+        return float(self.x[1])
+
+    def _distance(self, t: float, dist_m: float, fine: bool) -> None:
+        c = self.cfg
+        sd = c.fine_sd_m if fine else c.coarse_sd_m
+        while self.last and t - self.last[0][0] > 1.0:
+            self.last.popleft()
+        grown = sum(dist_m > d + (1.5 if fine else 15.0) for _, d in self.last) > 1  # one smaller reading may be a misread
+        self.last.append((t, dist_m))
+        self.way.append((t, dist_m, 1.0 if fine else 10.0))
+        while t - self.way[0][0] > 3.0:
+            self.way.popleft()
+        if grown:
+            # Nobody gets further away by driving along the route: we drive away from the destination, or the route is a new one. Taken
+            # as a way we did not make, it read 16 km/h at 39 (D318), and openpilot would have stepped on the throttle
+            self.way.clear()
+            self.zero, self.odd, self.good_t = None, [], -1e9
+            return
+        zero = self._then(t, 1) + dist_m
+        if self.zero is not None:
+            e = self.zero - zero  # > 0: further on than we thought
+            if abs(e) <= max(c.gate_sd * math.sqrt(self.P[0, 0] + sd * sd), c.gate_m * (1.0 if fine else 10.0)):
+                self.odd = []
+                self.good_t = t
+                self._correct(0, e, sd)
                 return
-            self.gt = deque(self.odd)
-        else:
-            self.gt.append((t, dist_m))
-        self.odd = []
-        self.v_route = self._fit()
-        if self.v_route is None:
-            self.active = False
-            return
-        lo, hi = self.gt[0][0], self.gt[-1][0]
-        e = [v for te, v, _ in self.est if lo <= te <= hi]
-        if not e:
-            self.active = False
-            return
-        gap = self.v_route - float(np.mean(e))
-        fast = self.v_route >= c.fast_v
-        on = max(c.on_abs, c.on_rel * self.v_route) if fast else max(c.slow_on_abs, c.slow_on_rel * self.v_route)
-        if self.active:
-            self.active = gap > (c.off_abs if fast else c.slow_off_abs)
-        elif gap > on:
-            self.active = True
-            self.activations += 1
+        self.odd = [*(z for z in self.odd[-c.reroute_n:] if abs(z - zero) < 15.0), zero]
+        if self.zero is None or len(self.odd) >= c.reroute_n:
+            self.zero, self.odd = zero, []
+            self.P[0, :] = self.P[:, 0] = 0.0
+            self.P[0, 0] = sd * sd
 
-    def _follows(self, last: tuple[float, float], t: float, dist_m: float) -> bool:
-        """Could the car have got from the last reading to this one?"""
-        c = self.cfg
-        return last[1] - c.max_v * (t - last[0]) - c.slack_m <= dist_m <= last[1] + c.slack_m
+    def _shrinks(self) -> float:
+        """At least this fast (m/s) the distance has gone down in the last 3 s, whatever we believe: on an unlit road the picture and with
+        it our estimate can read 10 km/h at a true 61, and must not be trusted for being slow."""
+        w = self.way
+        if len(w) < 8 or self.t - w[-1][0] > 1.0:
+            return 0.0
+        first, last = sorted(d for _, d, _ in list(w)[:3])[1], sorted(d for _, d, _ in list(w)[-3:])[1]
+        return max(0.0, first - last - w[-1][2]) / max(1.0, w[-1][0] - w[0][0])
 
-    def _fit(self) -> float | None:
-        """Median of pairwise slopes (single misreads do not matter); None when the readings do not form one line."""
-        c = self.cfg
-        a = np.array(self.gt)
-        if len(a) < c.min_samples or a[-1, 0] - a[0, 0] < c.min_span_s:
-            return None
-        i, j = np.triu_indices(len(a), 1)
-        dt = a[j, 0] - a[i, 0]
-        k = dt > 1.0
-        if not k.any():
-            return None
-        slope = float(np.median((a[j, 1] - a[i, 1])[k] / dt[k]))
-        r = a[:, 1] - slope * a[:, 0]
-        ok = np.abs(r - np.median(r)) <= c.max_resid_m
-        if float(np.mean(ok)) < c.min_inliers:
-            return None
-        # a straight line through the good readings averages the 10 m steps of the display out better than the median slope
-        slope = float(np.polyfit(a[ok, 0], a[ok, 1], 1)[0])
-        return -slope if 0.0 <= -slope <= c.max_v else None
+    def _then(self, t: float, k: int) -> float:
+        """Way (k = 1) or speed (k = 2) at time t."""
+        return float(np.interp(t, [p[0] for p in self.past], [p[k] for p in self.past]))
 
-    def floor(self, t: float) -> float | None:
-        """The speed we are at least doing, or None while the estimate agrees with the route or nothing can be read."""
-        if not self.active or self.v_route is None or not self.gt or t - self.gt[-1][0] > self.cfg.max_age_s:
-            return None
-        t_mid = 0.5 * (self.gt[0][0] + self.gt[-1][0])
-        v, t_prev = self.v_route, t_mid
-        for te, _, a in self.est:
-            if te > t_mid:
-                v += a * min(0.2, te - t_prev)
-                t_prev = te
-        return max(0.0, v)
+    def _correct(self, k: int, e: float, sd: float) -> None:
+        g = self.P[:, k] / (self.P[k, k] + sd * sd)
+        self.P = self.P - np.outer(g, self.P[k, :])
+        self.x = self.x + g * e
+        self.x[1], self.x[2] = max(0.0, self.x[1]), min(1.5, max(-3.5, self.x[2]))
+        for p in self.past:  # the past moves with it: a reading that comes late must not correct the same error twice
+            p[1] += (g[0] - g[1] * (self.t - p[0])) * e
+            p[2] += g[1] * e
 
 
 _STATE_LOCK = threading.Lock()

@@ -65,7 +65,7 @@ from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
 from opbridge.picrate import PictureRate  # noqa: E402
 from opbridge.opready import wait_until_ready  # noqa: E402
-from opbridge.routeodo import RouteSpeedGuard, SpeedScaleCalibrator, load_body, load_own_box, load_scale, stored  # noqa: E402
+from opbridge.routeodo import RouteSpeed, SpeedScaleCalibrator, load_body, load_own_box, load_scale, stored  # noqa: E402
 from opbridge.camheight import CameraHeight, geometry  # noqa: E402
 from opbridge.settings import DEFAULT_FILES, Settings, SettingsError  # noqa: E402
 from opbridge.redlight import LIGHT_M, GreenLight  # noqa: E402
@@ -184,13 +184,14 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         # odometer (opbridge/routeodo.py); the value learned last drive is the starting point
         self.odo_q: queue.Queue | None = None
         self.calib: SpeedScaleCalibrator | None = None
-        self.route_guard: RouteSpeedGuard | None = None  # catches a speed estimate that is far too low (unlit roads)
-        self.route_floor: float | None = None  # the speed the route says we are at least doing (m/s), None = no objection
+        self.route_speed: RouteSpeed | None = None  # corrects the speed with the distance on the minimap ...
+        self.label_q: queue.Queue = queue.Queue(maxsize=1)  # ... which its own thread reads from this piece of the picture
+        self.route_read: tuple[float, float] | None = None  # last reading: (monotonic time, metres)
         if args.speed_calib == "on" and not args.replay and self.profile.vcam is not None:
             self.speed_scale = load_scale(pc.speed_scale, self.profile.name)
             self.calib = SpeedScaleCalibrator(self.speed_scale, S["route_calib"])
-            if args.route_speed_guard == "on":
-                self.route_guard = RouteSpeedGuard()
+            if args.route_speed == "on":
+                self.route_speed = RouteSpeed()
             print(f"[opbridge] speed scale {self.speed_scale:.3f} (learning from the GPS route distance)", flush=True)
         # How high this vehicle's chase camera is (opbridge/camheight.py). geo_k: its height and distance / the configuration's
         self.cam_height: CameraHeight | None = None
@@ -667,6 +668,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             threading.Thread(target=self.vision_loop, daemon=True).start()
         if self.odo_q is not None:
             threading.Thread(target=self.odo_loop, daemon=True).start()
+        if self.route_speed is not None:
+            threading.Thread(target=self.label_loop, daemon=True).start()
         for t in threads:
             t.start()
         rk = Ratekeeper(100, None)

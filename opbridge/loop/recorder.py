@@ -116,7 +116,10 @@ class RecorderMixin:
             "pack_ms": round(self.stats.get("pack_ms", 0.0), 1), "gap_ms": round(self.stats.get("send_gap_ms", 0.0), 1),
             "lead_ms": round(self.stats.get("lead_ms", 0.0), 1), "even": int(self.settings["picture"].even), "roof_on": int(self.settings["ego_finder"].roof),
             "cam_miss": self.stats["cam_miss"],
-            "v_route": None if self.route_floor is None else round(self.route_floor, 2),
+            # speed from the picture alone, last distance read on the minimap (m) and how old it is (s): RouteSpeed
+            "v_pic": None if self.motion.speed.v is None else round(float(self.motion.speed.v), 3),
+            "route_m": None if self.route_read is None else self.route_read[1],
+            "route_age": None if self.route_read is None else round(time.monotonic() - self.route_read[0], 2),
             # chase camera of this vehicle against the profile's (1 = the same), and the speed scale the lane width alone gives
             "geo_k": round(self.geo_k, 3),
             "s_width": None if self.cam_height is None or self.cam_height.by_width is None else round(self.cam_height.by_width, 3),

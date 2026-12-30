@@ -280,7 +280,8 @@ class DriveMixin:
             slow = self.turn.decel(v) if self.turn is not None and not self.gas_override else 0.0
             if slow > 0:
                 # navigation turn ahead and openpilot brakes too gently for it (TurnConfig.approach_decel)
-                thr, brk = 0.0, max(brk, self.mapper.pedals(-slow, v)[1])
+                roll, more = self.mapper.pedals(-slow, v)
+                thr, brk = min(thr, roll), max(brk, more)
                 self.speed_tracker.reset()
             elif self.turn is not None and not self.gas_override and str(lp.longitudinalPlanSource) == "cruise" \
                     and not lp.shouldStop and not self._model_waits(v) and float(lp.aTarget) < 0.0 \
@@ -292,11 +293,6 @@ class DriveMixin:
             if self.red_hold.holding:  # no L2 while stopped: that is reverse
                 thr = 0.0
                 self.speed_tracker.reset()
-            if self.route_floor is not None:
-                # the route shows we are much faster than estimated (RouteSpeedGuard): no throttle until the reported
-                # speed has caught up, whatever the plan computed from the wrong speed asks for
-                if v < self.route_floor - 1.0:
-                    thr = 0.0
         aeb_mode = ""
         if self.aeb is not None:
             lo = self.sm["radarState"].leadOne

@@ -13,7 +13,8 @@ import numpy as np
 from opbridge.hud import view_thumbnail
 from opbridge.navinstr import arrow_heading_luma, camera_turn
 from opbridge.frames import EvenClock, PictureLead, SendPacer, picture_motion, sleep_until
-from opbridge.state import accel_bounds, pedal_decel
+from opbridge.routeodo import label_crop
+from opbridge.state import accel_bounds
 from opbridge.sources import letterbox
 
 
@@ -159,24 +160,27 @@ class CameraMixin:
                     self.odo_q.put_nowait((time.monotonic(), nv12))
                 except queue.Full:
                     pass
+            if self.route_speed is not None and meta is None and self.frame_id % 2 == 0 and not self.rec_phase:
+                try:
+                    self.label_q.put_nowait((t_src, label_crop(nv12)))
+                except queue.Full:
+                    pass
             with self.lock:
                 # Driving ourselves (openpilot engaged, not in recovery) → use the sent
                 # pedals to bound changes in the speed estimate (see state.accel_bounds)
                 ab = accel_bounds(self.out[1], self.out[2]) if (self.driving and not self.rec_phase) else None
-                t_prev = self.motion.m.t
-                self.motion.update(t_src, v, r, ab)
+                rs = self.route_speed if meta is None else None
+                if rs is not None and (self.rec_phase or self.stands.on):
+                    rs.reset()  # camera turned round, or known to stand: starts afresh
+                    rs = None
+                pedals = (self.out[1] if self.driving else None, self.out[2] if self.driving else 0.0)
+                self.motion.update(t_src, v, r, ab, None if rs is None else (lambda u: rs.step(t_src, u, *pedals)))
                 if self.calib is not None and not self.rec_phase and self.v_flow_raw is not None and meta is None:
                     # the scale is the flow's: learned from the flow alone it ends at the same value whatever it starts from (18 drives,
                     # start 0.70-0.92 -> 0.83); learned from the merged speed it kept the error of the start and crept up
                     self.calib.add_est(time.monotonic(), self.v_flow_raw)
                 if v is not None:
                     self.motion_wall_t = time.monotonic()
-                    v_est = self.motion.m.v
-                    if self.route_guard is not None:
-                        self.route_floor = None if self.rec_phase else self.route_guard.floor(time.monotonic())
-                        v_est = self.motion.apply_floor(self.route_floor, t_src - t_prev if t_prev else 0.0)
-                        # compared without its own correction
-                        self.route_guard.add_est(time.monotonic(), v_est, pedal_decel(self.out[1], self.out[2]))
 
     def _map_frame(self, nv12: np.ndarray, t_src: float) -> None:
         """--start-from-map: only openpilot gets the pictures of the map. For everything else the car stands still; no speed, route,

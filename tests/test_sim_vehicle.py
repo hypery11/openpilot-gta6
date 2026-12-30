@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from opgta6.sim.vehicle import GEAR_DRIVE, GEAR_REVERSE, Vehicle, VehicleParams, speed_reduction, steady_state_curvature
+from opgta6.sim.vehicle import GEAR_DRIVE, GEAR_REVERSE, Vehicle, VehicleParams, VehicleState, speed_reduction, steady_state_curvature
 
 DT = 1.0 / 120.0
 
@@ -45,7 +45,7 @@ def test_speed_reduction_formula():
 @pytest.mark.parametrize("stick", [-0.6, -0.15, -0.05, 0.03, 0.1, 0.3, 1.0])
 def test_steady_state_curvature_matches_model(v, stick):
     # the steady-state lateral model holds at constant speed: turn off longitudinal resistance so the speed is truly constant within each tick
-    p = VehicleParams(rolling_decel=0.0, drag_coeff=0.0, engine_brake_decel=0.0, understeer_scrub=0.0)
+    p = VehicleParams(rolling_decel=0.0, drag_coeff=0.0, engine_brake_decel=0.0, release_brake=0.0, understeer_scrub=0.0)
     k_sim = _hold_speed_curvature(p, v, stick)
     # hand-computed model: δ = -u·f(v)·40° (left positive), κ = tan(δ)/L, lateral limit 8 m/s² (soft saturation above 0.85 × limit)
     delta = -stick * _f_hand(v) * math.radians(40.0)
@@ -157,10 +157,37 @@ def test_light_brake_hold_does_not_reverse_while_moving():
 
 
 def test_coast_down_has_drag_and_rolling():
-    p = VehicleParams()
+    p = VehicleParams(release_brake=0.0)
     for v in (5.0, 20.0, 40.0):
         veh = Vehicle(p)
         veh.s.v = v
         veh.step(DT, 0.0, 0.0, 0.0)
         expect = p.rolling_decel + p.drag_coeff * v * v + (p.engine_brake_decel if v > 1 else 0.0)
         assert -veh.s.a_long == pytest.approx(expect, rel=0.02)
+
+
+def test_the_game_brakes_by_itself_at_low_speed_without_any_throttle():
+    """2026-12-30: 20 km/h to a standstill in 1.5 s with nothing pressed; R2 at 0.03 is enough to roll on"""
+    def slow(v, r2, l2=0.0):
+        veh = Vehicle(VehicleParams())
+        veh.s.v, veh.s.r2, veh.s.l2 = v, r2, l2
+        veh.step(DT, 0.0, r2, l2)
+        return -veh.s.a_long
+    assert slow(4.0, 0.0) == pytest.approx(3.55, abs=0.1)
+    assert slow(12.0, 0.0) == pytest.approx(1.2, abs=0.1)
+    assert slow(3.0, 0.03) < 0.7
+    assert slow(3.0, 0.0, 0.1) == pytest.approx(slow(3.0, 0.0), abs=0.1)  # a light L2 adds nothing
+
+
+def test_low_speed_pedals_like_the_game():
+    """2026-12-30, measured in the game: a trace of throttle rolls down to 9.8 km/h and creeps on; the released throttle or a light brake
+    stops the car from there at once"""
+    def run(v, r2, l2, seconds):
+        car = Vehicle(VehicleParams(), VehicleState(v=v, r2=r2))
+        for _ in range(int(seconds / 0.01)):
+            car.step(0.01, 0.0, r2, l2)
+        return car.s.v
+    assert 2.5 < run(6.0, 0.03, 0.0, 15.0) < 2.9
+    assert 2.5 < run(6.0, 0.03, 0.02, 15.0) < 2.9
+    for r2, l2 in ((0.0, 0.0), (0.03, 0.03), (0.03, 0.05)):
+        assert run(2.7, r2, l2, 1.0) == 0.0, (r2, l2)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -194,20 +195,21 @@ class MotionEstimator:
         self.m = GameMotion()
         self._v_prev: float | None = None
         self._t_prev: float | None = None  # time of _v_prev (frames where flow failed do not count)
-        self._floor: float | None = None  # see apply_floor
 
     def reset(self) -> None:
         self.speed.reset()
-        self._floor = None
         self.m = GameMotion()
         self._v_prev = self._t_prev = None
 
     def update(self, t: float, v_raw: float | None, yaw_raw: float | None,
-               a_bounds: tuple[float, float] | None = None) -> GameMotion:
+               a_bounds: tuple[float, float] | None = None, correct: Callable[[float], float] | None = None) -> GameMotion:
+        """correct: what else is known about the speed (routeodo.RouteSpeed), applied to the filtered speed of the picture."""
         m = self.m
         dt = min(0.5, max(1e-3, t - m.t)) if m.t else 0.05
         if v_raw is not None and math.isfinite(v_raw):
             v = self.speed.update(v_raw, t, a_bounds)
+            if correct is not None:
+                v = correct(v)
             if self._v_prev is not None and self._t_prev is not None:
                 # use the time since the last "valid" speed: when a few frames of flow fail
                 # in between, a single-frame dt would inflate acceleration several times
@@ -227,24 +229,6 @@ class MotionEstimator:
         m.y += m.v * math.sin(m.heading) * dt
         m.t = t
         return m
-
-    def apply_floor(self, floor: float | None, dt: float, up: float = 3.0, down: float = 2.0) -> float:
-        """Raise the reported speed to `floor` (RouteSpeedGuard: the route shows we are at least this fast); call after
-        update(). Returns the estimate without the floor. It moves by at most up/down m/s²: a jump would look like a huge
-        acceleration to openpilot (excessiveActuation locks the whole drive), and dropping back at once when a few
-        readings are missing would put the throttle straight back on."""
-        est = self.m.v
-        dt = min(0.2, max(0.0, dt))
-        if floor is not None and floor > est:
-            self._floor = max(est, min(floor, (est if self._floor is None else self._floor) + up * dt))
-        elif self._floor is not None:
-            self._floor -= down * dt
-        if self._floor is not None:
-            if self._floor <= est:
-                self._floor = None
-            else:
-                self.m.v = self._floor
-        return est
 
     def stale(self, now: float) -> bool:
         return (not self.m.valid) or (now - self.m.t) > self.stale_s

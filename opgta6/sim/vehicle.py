@@ -19,6 +19,8 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, fields
 
+import numpy as np
+
 GEAR_DRIVE = 1
 GEAR_REVERSE = -1
 
@@ -54,6 +56,13 @@ class VehicleParams:
     rolling_decel: float = 0.25  # rolling resistance (m/s²)
     drag_coeff: float = 0.0005  # air drag a = c·v² (1/m)
     engine_brake_decel: float = 0.3  # engine braking when off the throttle (m/s²)
+    # With R2 released, or any L2 past its dead zone, the game brakes by itself at low speed (2026-12-30, '97: 4.5 m/s² below 2 m/s, 3.6 at
+    # 4, 2.4 at 6, 1.2 from 9 on): release_brake x this share on top of the above, unless L2 gives more. With R2 just pressed the car
+    # slows down only to creep_speed and goes on at that
+    release_brake: float = 3.9
+    release_brake_v: tuple = (2.0, 4.0, 6.0, 9.0)
+    release_brake_share: tuple = (1.0, 0.77, 0.46, 0.15)
+    creep_speed: float = 2.7
     trigger_deadzone: float = 0.0  # trigger deadzone (0..1, rescaled)
     throttle_tau_s: float = 0.10  # throttle response time constant
     brake_tau_s: float = 0.05  # brake response time constant
@@ -205,8 +214,14 @@ class Vehicle:
                 drive = s.r2 * min(p.drive_accel_max, p.drive_power / max(v0, 1e-3))
             else:
                 drive = s.r2 * p.drive_accel_max
-            brake = s.l2 * p.brake_decel_max
+            brake = s.l2 * p.brake_decel_max if s.l2 > 0.025 else 0.0  # a dead zone
             engine_brake = p.engine_brake_decel if (s.r2 < 0.05 and v0 > 1.0) else 0.0
+            if p.release_brake > 0.0:
+                if s.r2 < 0.02 or s.l2 > 0.025:
+                    own = p.release_brake * float(np.interp(v0, p.release_brake_v, p.release_brake_share))
+                    engine_brake += max(0.0, own - brake)
+                elif 0.5 < v0 < p.creep_speed:
+                    drive = max(drive, engine_brake + p.rolling_decel + p.drag_coeff * v0 * v0)
             if stopped and l2 > p.trigger_on and r2 < p.trigger_on:
                 s.rev_timer += dt
                 if s.rev_timer >= p.reverse_engage_s:

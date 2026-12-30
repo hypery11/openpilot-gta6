@@ -64,11 +64,6 @@ def test_two_misreads_that_disagree_are_both_held_back():
     assert feed([130, 13, 1, 120]) == [130, None, None, 120]
 
 
-def test_d125_replay_burst_of_three_agreeing_misreads():
-    # offline 2 Hz replay of D125: 125 (right), then 12, 11, 1 for 1.5 s (cut-off digits that agree), then 96
-    assert feed([125, 12, 11, 1, 96]) == [125, None, None, None, 96]
-
-
 def test_d126_leading_digit_lost():
     # D126 27 s: "138" read as 38
     assert feed([141, 38, 135]) == [141, None, 135]

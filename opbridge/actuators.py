@@ -20,6 +20,48 @@ import numpy as np
 from opgta6.control.lateral import LateralConfig, LateralController
 
 
+# What the pedals do when slowing down, measured in the game (2026-12-30: '97 on asphalt, D401-D407, 26 pulses on an airstrip, 145 moments
+# of D300-D400 with the true speed). A lifted pickup, 9 pulses on the same strip, does the same: it stops by itself within 15 % of the
+# table, L2 0.02 does nothing, 0.03 to 0.10 all stop it alike; only its creeping is slower, 5.7 km/h.
+# R2 at ROLL_THROTTLE and no L2: the car rolls, m/s -> m/s², down to 9.8 km/h (2.7 m/s), and creeps on at that speed for ever.
+ROLL_THROTTLE = 0.03
+ROLL_DECEL_V = (2.7, 3.5, 8.0, 10.0, 14.0)
+ROLL_DECEL_A = (0.0, 0.7, 0.7, 0.9, 1.2)
+# R2 released: the game brakes by itself, the harder the slower; from creeping the car stands within 0.4 s. Any L2 that works at all does the same
+SELF_STOP_V = (2.0, 4.0, 6.0, 9.0)
+SELF_STOP_A = (4.5, 3.6, 2.4, 1.2)
+# L2: BRAKE_START + BRAKE_GAIN x L2 in total where that is more than the above; nothing at all up to 0.02
+BRAKE_START = 1.5
+BRAKE_GAIN = 11.0
+BRAKE_LEAST = 0.03
+
+
+def roll_decel(v: float) -> float:
+    """Deceleration (m/s²) of a car rolling at v (m/s) with R2 at ROLL_THROTTLE and no L2."""
+    return float(np.interp(v, ROLL_DECEL_V, ROLL_DECEL_A))
+
+
+def self_stop(v: float) -> float:
+    """Deceleration (m/s²) at v (m/s) with R2 released and no L2."""
+    return float(np.interp(v, SELF_STOP_V, SELF_STOP_A))
+
+
+def slow_down(decel: float, v: float, too_fast: bool = False) -> tuple[float, float]:
+    """(R2, L2) for a deceleration (m/s², positive) at v (m/s).
+
+    Between rolling and the lightest braking the game has nothing: 0.7 or 3 m/s² at 18 km/h, 0 or 4 at 10. There it is one or the other,
+    whichever is nearer, and the lightest braking as soon as the car is `too_fast` for what was asked so far: right on average.
+    Pressing on with R2 0 stopped D400 13 m before the line; waiting for more than the request took D407 over it."""
+    least = max(self_stop(v), BRAKE_START + BRAKE_GAIN * BRAKE_LEAST)
+    if decel >= least:
+        return ROLL_THROTTLE, min(1.0, (decel - BRAKE_START) / BRAKE_GAIN)
+    roll = roll_decel(v)
+    if decel > 0.5 * (roll + least) or (too_fast and decel > roll):
+        # the released throttle rather than L2 where they do the same: L2 held a moment too long is reverse
+        return (0.0, 0.0) if self_stop(v) >= least else (ROLL_THROTTLE, BRAKE_LEAST)
+    return ROLL_THROTTLE, 0.0
+
+
 @dataclass
 class PedalConfig:
     # GTA's R2 behaves more like "acceleration" than "throttle position": measured on an old pickup, R2 0.35 gives
@@ -33,12 +75,9 @@ class PedalConfig:
     throttle_per_speed: float = 0.035  # extra R2 per 1 m/s of speed
     throttle_per_accel: float = 0.08  # extra R2 per 1 m/s²
     throttle_max: float = 0.8
-    brake_per_decel: float = 0.12  # L2 per 1 m/s² of deceleration
     brake_max: float = 1.0
     coast_band: float = 0.15  # |accel| below this → hold throttle, no brake
     stop_speed: float = 0.5  # below this speed and asked to slow down → release L2 (otherwise it becomes reverse)
-    # releasing the throttle gives roughly this much deceleration (m/s²); only stronger deceleration uses L2
-    engine_brake: float = 1.5
     # Launch: at standstill the feedforward is only 0.06 + 0.08·a ≈ 0.15, too little to
     # move a heavy pickup → taken for "stuck" and triggers reverse (measured 2026-11-19)
     launch_speed: float = 1.5  # below this speed with openpilot asking to accelerate → at least launch_throttle
@@ -133,22 +172,25 @@ class ActuatorMapper:
         return anti_deadzone(u, max(0.0, dz - self.cfg.lane_edge_below))
 
     def pedals(self, accel: float, v: float) -> tuple[float, float]:
-        """openpilot desired acceleration (m/s²) → (R2, L2), mutually exclusive.
+        """openpilot desired acceleration (m/s²) → (R2, L2).
 
-        Releasing the throttle in GTA gives strong engine braking (measured ≈ 2 m/s² at 8 km/h): small decelerations
-        (≥ −engine_brake) use "less throttle" without releasing it or braking; only deceleration beyond engine braking uses
-        L2. The residual is left to openpilot's longcontrol integrator.
+        Slowing down: less throttle down to ROLL_THROTTLE, which slows by roll_decel(), then slow_down(). The residual is left to
+        openpilot's longcontrol integrator; at walking pace, where rolling does not slow, any request stops the car.
         """
         p = self.cfg.pedals
         if v < p.stop_speed and accel < p.coast_band:
             return 0.0, 0.0  # stopped and no acceleration needed: press nothing (L2 at standstill = reverse)
-        thr = p.throttle_hold + p.throttle_per_speed * max(v, 0.0) + p.throttle_per_accel * accel
+        thr = p.throttle_hold + p.throttle_per_speed * max(v, 0.0)
+        if accel < 0.0:
+            rd = roll_decel(v)
+            if -accel < rd:
+                return min(p.throttle_max, max(ROLL_THROTTLE, thr * (1.0 + accel / rd))), 0.0
+            thr, brk = slow_down(-accel, v, too_fast=rd < 0.35)
+            return thr, min(p.brake_max, brk)
+        thr += p.throttle_per_accel * accel
         if v < p.launch_speed and accel > p.launch_accel:
             thr = max(thr, p.launch_throttle)
-        if accel >= -p.engine_brake:
-            return min(p.throttle_max, max(0.0, thr)), 0.0
-        brk = p.brake_per_decel * (-accel - p.engine_brake)
-        return 0.0, min(p.brake_max, max(0.0, brk))
+        return min(p.throttle_max, thr), 0.0
 
 
 # time points of openpilot longitudinalPlan.speeds (ModelConstants.T_IDXS[:CONTROL_N])
@@ -167,11 +209,8 @@ class SpeedTrackConfig:
     i_init: float = 0.15
     i_max: float = 0.75
     ff_accel: float = 0.06  # feedforward of planned acceleration (per m/s²)
-    # use L2 only when faster than the reference speed by more than this (m/s) (GTA engine braking is strong on its own)
-    brake_err: float = 0.8
+    brake_err: float = 0.8  # faster than the reference speed by more than this (m/s): no throttle, L2 if that is not enough
     ref_band: float = 1.5  # max lead/lag of the reference speed relative to the current speed (m/s)
-    kp_brake: float = 0.12
-    ff_brake: float = 0.08  # feedforward of planned deceleration (per m/s²)
     launch_speed: float = 1.5
     launch_throttle: float = 0.26
     # if the launch doesn't move the car, ramp up (2026-11-20 sedan: 0.26 pushed for
@@ -183,8 +222,7 @@ class SpeedTrackConfig:
     # Release the throttle completely when the plan clearly decelerates (aTarget ≤ coast_accel). 2026-11-20: at a red light
     # the model wanted −1.9 m/s², the tracker's integral (the throttle that holds cruise) made it switch between
     # throttle 0.43 and brake 0.2 every half second, and it only decelerated 1.4 m/s² → ran into the intersection, AEB
-    # stopped it in front of crossing traffic. Releasing the throttle in GTA
-    # already gives about engine_brake of deceleration; only more than that uses L2
+    # stopped it in front of crossing traffic. ("Released" is ROLL_THROTTLE, which already slows by roll_decel(); more needs L2.)
     coast_accel: float = -0.5
     # ... but with feedback. Without it the throttle stayed at 0 and L2 stayed pressed however fast the car was slowing already:
     # 2026-12-19, D31, an empty ramp uphill: asked -0.5 to -1.3, got -2.0 to -2.7, and 59 km/h ended in a standstill. Over that day's
@@ -192,15 +230,9 @@ class SpeedTrackConfig:
     # was already slower than the reference. Now: slower than the reference by more than brake_err = no L2, and for a moderate
     # request (weaker than ease_accel) at ease_min_mps or more also part of the throttle that holds the speed. Not below that
     # speed: stopping a little early is better than creeping into a junction.
+    # Since 2026-12-30 that part is `err_accel` below: throttle and L2 follow the wanted acceleration without a step.
     ease_accel: float = -1.5
     ease_min_mps: float = 8.0  # 6.0 still gave throttle 4-6 m before the standstill at recorded red lights (open-loop replay)
-    engine_brake: float = 1.2  # at high speed (old fixed value; now interpolated by speed from engine_brake_v/_a)
-    # Coasting deceleration by speed (2026-11-20, three measured drives, openpilot engaged, no brake): 47–65 km/h ≈ 1.2,
-    # 32–47 km/h ≈ 1.0, 18–32 km/h almost 0 → moderate deceleration requests at low speed (−0.8 to −1.2) used to get no
-    # brake at all and only decelerated 0.2
-    engine_brake_v: tuple = (5.0, 8.0, 10.0, 14.0)
-    engine_brake_a: tuple = (0.1, 0.4, 0.9, 1.2)
-    brake_per_decel: float = 0.12  # L2 per 1 m/s² beyond engine braking (same as PedalConfig)
     # Kickdown (aggressive mode): openpilot's plan asks for ≥ kickdown_accel (the MPC has already considered the lead car:
     # asking this much = clear road ahead and far from the target speed) → go straight to the throttle limit. Return to
     # PI once measured acceleration ≥ kickdown_amax: openpilot's excessiveActuation locks the whole session when
@@ -227,6 +259,14 @@ class SpeedTrackConfig:
     # L2 0.05-0.11 while openpilot asked +2.0: 25 s at 19 km/h (GPS distance: 135 m), 9.3 s of L2. In all 123 drives since
     # 12-20: 261 s of L2 while openpilot asked > 1 m/s² (AEB not counted), mostly right after the start.
     no_brake_accel: float = 0.3
+    # Requests between ease_accel and no_brake_accel at ease_min_mps or more: wanted acceleration = plan + err_accel x (reference -
+    # speed), and the pedals follow it without a step: the holding throttle at 0, none at engine braking, L2 only beyond that.
+    # Before, 0.8 m/s above the reference (the speed estimate swings by 1.0) or a request of -0.5 took the throttle from 0.30 to 0
+    # at once. That slowed the car by 1.2 m/s² for the 0 to 0.5 asked, and the driving model carries on a slowing it sees: the
+    # "needless braking" (D376-D397, > 40 km/h, no car ahead: the step acted 17 % of the time, and in the 2 s before 27 of 32
+    # braking wishes; wish < -0.5 in 0.3 % of the moments when the car had held its speed, in 12 % after it had slowed by > 1 m/s²).
+    err_accel: float = 0.5  # 1/s
+    hold_brake: float = 0.4  # how far the learned holding throttle may go below 0: a long way downhill needs steady L2
 
 
 class SpeedTracker:
@@ -286,6 +326,16 @@ class SpeedTracker:
             return 0.0, 0.0  # stopped: press nothing (L2 at standstill = reverse)
         e = v_tgt - v
         self.e = e
+        if v >= c.ease_min_mps and c.ease_accel < a_tgt <= c.no_brake_accel:
+            need = a_tgt + c.err_accel * e
+            if need < 0.0 or a_tgt <= c.coast_accel:
+                self.launch_s = 0.0
+                self.i = max(-c.hold_brake, min(c.i_max, self.i + c.ki * e * dt))
+                roll, hold = roll_decel(v), max(self.i, c.i_init)
+                u = self.i + min(0.0, need) / roll * hold
+                if u < 0.0:
+                    return slow_down(roll * (1.0 - u / hold), v)
+                return min(self.throttle_max, max(ROLL_THROTTLE, u)), 0.0
         if a_tgt <= c.coast_accel:
             # integral frozen: releasing the throttle is temporary,
             # the throttle needed to hold cruise is still remembered
@@ -293,26 +343,19 @@ class SpeedTracker:
             if v < c.stop_speed:
                 return 0.0, 0.0
             if e > c.brake_err:
-                if a_tgt <= c.ease_accel or v < c.ease_min_mps:
-                    return 0.0, 0.0
-                return min(self.throttle_max, self.i * min(1.0, (e - c.brake_err) / max(1e-3, c.ref_band - c.brake_err))), 0.0
-            eb = float(np.interp(v, c.engine_brake_v, c.engine_brake_a))
-            brk = c.brake_per_decel * max(0.0, -a_tgt - eb)
-            if e < -c.brake_err:
-                brk += c.kp_brake * (-e - c.brake_err)
-            return 0.0, min(1.0, max(0.0, brk))
+                return ROLL_THROTTLE, 0.0
+            return self._slow(a_tgt, e, v)
         if e < -c.brake_err:
             self.launch_s = 0.0
             self.i = max(0.0, self.i + c.ki * e * dt)
             if v < c.stop_speed:
                 return 0.0, 0.0
             if a_tgt > c.no_brake_accel:  # the plan wants more speed: ease the throttle, never brake (D156)
-                return min(self.throttle_max, max(0.0, self.i + c.kp * e + c.ff_accel * a_tgt)), 0.0
-            brk = c.kp_brake * (-e - c.brake_err) + c.ff_brake * max(0.0, -a_tgt)
-            return 0.0, min(1.0, max(0.0, brk))
+                return min(self.throttle_max, max(ROLL_THROTTLE, self.i + c.kp * e + c.ff_accel * a_tgt)), 0.0
+            return self._slow(a_tgt, e, v)
         thr = self.i + c.kp * e + c.ff_accel * a_tgt
         if not (thr >= self.throttle_max and e > 0):  # stop integrating upwards while saturated (anti-windup)
-            self.i = min(c.i_max, max(0.0, self.i + c.ki * e * dt))
+            self.i = min(c.i_max, max(-c.hold_brake if v >= c.ease_min_mps else 0.0, self.i + c.ki * e * dt))
         if v < c.launch_speed and a_tgt > 0.3:
             self.launch_s += dt
             thr = max(thr, min(c.launch_throttle_max, c.launch_throttle + c.launch_ramp_per_s * self.launch_s))
@@ -323,7 +366,11 @@ class SpeedTracker:
             thr = self.throttle_max
         if a_meas is not None and c.accel_cap > 0 and a_meas > c.accel_cap:
             thr *= max(0.0, 1.0 - (a_meas - c.accel_cap) / max(c.accel_rolloff, 1e-3))
-        return min(self.throttle_max, max(0.0, thr)), 0.0
+        return min(self.throttle_max, max(ROLL_THROTTLE if v >= c.stop_speed else 0.0, thr)), 0.0
+
+    def _slow(self, a_tgt: float, e: float, v: float) -> tuple[float, float]:
+        """Pedals for the plan plus the correction towards the reference speed."""
+        return slow_down(-a_tgt - self.cfg.err_accel * e, v, too_fast=e < -self.cfg.brake_err and a_tgt < 0.0)
 
 
 @dataclass
