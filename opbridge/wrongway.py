@@ -18,7 +18,7 @@ Detection (chase camera frame, processed at 960×540):
   arrow angle = car heading relative to the camera); a line is fitted to points 2–20 m ahead of the car → lateral position
   (left positive) and direction at 6 m ahead of the car. The direction must be roughly parallel to the car heading (< 25°).
 Decision: yellow line on the right (< −0.5 m) and none on the left for hold_s seconds → wrong-way. Yellow line on the left
-(or no yellow line) for clear_s seconds → cleared.
+(or no yellow line) for clear_s seconds → cleared. At once when that line was on our left just before (CrossedLine).
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ class WrongWayConfig:
     # At least this long on the ground (2026-11-20: clumps of sunlit leaves in woods and bushes; some thin but all short)
     min_extent_m: float = 4.0
     max_resid_m: float = 0.25  # lateral RMS residual of the fitted line: markings are straight, bushes are irregular
+    split: bool = False  # two lines joined into one spot are read as two (yellow_lines_far)
     # Upright things (trunks, branches, poles) project onto the ground as lines radiating from the point below the camera: a
     # line fitted in camera coordinates that passes this close to the point below the camera → not a ground marking
     # (2026-11-20: thin sunlit trunks in woods were taken as a yellow line on the right)
@@ -209,6 +210,36 @@ def white_paint(colour: tuple[float, float, float] | None, cfg: WrongWayConfig) 
             and colour[0] >= cfg.paint_blue_red and colour[1] >= cfg.paint_green_red)
 
 
+def _two_lines(x: np.ndarray, y: np.ndarray, cfg: WrongWayConfig) -> list[tuple]:
+    """Two parallel lines that a cross piece joins into one spot -> [(x, y, slope, offset)] of both; [] if it is not that."""
+    k, b = np.polyfit(x, y, 1)
+    for _ in range(12):  # two parallel lines: one slope, two offsets
+        d = y - k * x
+        lo, hi = np.percentile(d, 10), np.percentile(d, 90)
+        for _ in range(4):
+            up = d > 0.5 * (lo + hi)
+            if up.all() or not up.any():
+                return []
+            lo, hi = float(np.median(d[~up])), float(np.median(d[up]))
+        near = np.abs(d - np.where(up, hi, lo)) < 0.5 * (hi - lo) * 0.7
+        xc = x - np.where(up, x[up & near].mean() if (up & near).any() else 0.0, x[~up & near].mean() if (~up & near).any() else 0.0)
+        yc = y - np.where(up, y[up & near].mean() if (up & near).any() else 0.0, y[~up & near].mean() if (~up & near).any() else 0.0)
+        k2 = float((xc[near] * yc[near]).sum() / max(1e-6, (xc[near] ** 2).sum()))
+        if abs(k2 - k) < 1e-4:
+            break
+        k = k2
+    out = []
+    for side in (up, ~up):
+        q = side & near
+        if q.sum() < cfg.seg_min_pts or np.ptp(x[q]) < cfg.min_extent_m:
+            return []
+        ks, bs = np.polyfit(x[q], y[q], 1)
+        if float(np.sqrt(np.mean((y[q] - (ks * x[q] + bs)) ** 2))) > cfg.max_resid_m:
+            return []
+        out.append((x[q], y[q], ks, bs))
+    return out if near.mean() > 0.8 else []
+
+
 def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, pitch_deg: float,
                  ego_rect: tuple[float, float, float, float] | None, arrow_deg: float | None,
                  cfg: WrongWayConfig | None = None, exclude=(), white: list[YellowLine] | None = None) -> list[YellowLine]:
@@ -274,13 +305,15 @@ def yellow_lines(bgr: np.ndarray, hfov_deg: float, cam_h: float, cam_x: float, p
             if xs_.max() - xs_.min() < cfg.seg_min_extent_m:
                 continue
             k, b0 = np.polyfit(xs_, ys_, 1)
+            parts = [(xs_, ys_, k, b0)]
             if float(np.sqrt(np.mean((ys_ - (k * xs_ + b0)) ** 2))) > cfg.max_resid_m:
-                continue  # not a straight line (bushes, leaves)
-            ang = math.degrees(math.atan(k))
-            if abs(ang) > cfg.max_angle_deg:
-                continue
-            segs.append({"x": xs_, "y": ys_, "y_e": float(k * cfg.x_eval + b0), "ang": ang, "in_ego": in_ego,
-                         "px": (ys + y, xs + x)})
+                parts = _two_lines(xs_, ys_, cfg) if cfg.split else []  # not a straight line (bushes, leaves)
+            for xs_, ys_, k, b0 in parts:
+                ang = math.degrees(math.atan(k))
+                if abs(ang) > cfg.max_angle_deg:
+                    continue
+                segs.append({"x": xs_, "y": ys_, "y_e": float(k * cfg.x_eval + b0), "ang": ang, "in_ego": in_ego,
+                             "px": (ys + y, xs + x)})
     # Merge segments of the same line (lateral position and angle agree)
     groups: list[list[dict]] = []
     for sg in sorted(segs, key=lambda q: -len(q["x"])):
@@ -345,6 +378,17 @@ def yellow_lines_dim(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, 
     return yellow_lines(cv2.convertScaleAbs(bgr, alpha=gain) if gain > 1.02 else bgr, *args, c, exclude=exclude)
 
 
+def yellow_lines_far(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, exclude=()) -> list[YellowLine]:
+    """yellow_lines() up to 50 m ahead: the center line of the road beyond a junction, which our own path may be heading left of.
+
+    2026-12-31, D423: a green light, beyond it the road went on 2 m further right. The yellow line there was in sight all the
+    time and not read once: beyond 20 m, straight ahead (taken for something upright), small, and joined to a second one by
+    cross pieces. openpilot drove straight on, nose to nose with the waiting cars. Only as one of two signs, as yellow_lines_dim."""
+    c = cfg or WrongWayConfig()
+    c = replace(c, x_range=(c.x_range[0], 50.0), min_cam_offset_m=0.0, max_fill=0.6, min_len_px=25.0, split=True)
+    return yellow_lines(bgr, *args, c, exclude=exclude)
+
+
 def yellow_left_relaxed(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = None, exclude=()) -> list[YellowLine]:
     """Yellow paint on our LEFT by the looser line test (WrongWayConfig.left_*): only to veto "yellow line on the right only".
     Same arguments as yellow_lines(). The scene tint gate is off here: it already stopped the strict test when it applies."""
@@ -352,6 +396,87 @@ def yellow_left_relaxed(bgr: np.ndarray, *args, cfg: WrongWayConfig | None = Non
     rc = replace(c, max_angle_deg=c.left_max_angle_deg, max_side_m=c.left_max_side_m, min_extent_m=c.left_min_extent_m,
                  tint_b=999.0, tint_a=999.0)
     return [ln for ln in yellow_lines(bgr, *args, rc, exclude=exclude) if ln.y_m > c.side_m]
+
+
+@dataclass
+class _Track:
+    """One yellow line followed by its place and by the angle between it and our heading (Kalman filter with two states)."""
+    y: float  # metres to our left
+    a: float  # variances: of y, of both, of the angle
+    seen: float
+    t: float
+    angle: float = 0.0  # our heading against the line (rad, left positive): y shrinks by speed x angle
+    b: float = 0.0
+    d: float = 0.12 ** 2
+    left_t: float = -1e9  # when it was last read clearly on our left
+    right: int = 0  # readings clearly on our right since then
+    dist: float = 0.0  # metres driven since the last reading
+    n: int = 1
+
+    def move(self, now: float, v: float, yaw: float, bend: float) -> None:
+        dt, self.t = now - self.t, now
+        f = -v * dt
+        self.y += f * (self.angle + 0.5 * yaw * dt)
+        self.angle += yaw * dt
+        self.a, self.b = self.a + 2 * f * self.b + f * f * self.d + 0.0025 * dt, self.b + f * self.d
+        self.d += (bend * v) ** 2 * dt
+        self.dist += v * dt
+
+    def read(self, now: float, y: float, var: float) -> None:
+        e, s = y - self.y, self.a + var
+        k1, k2 = self.a / s, self.b / s
+        self.y, self.angle = self.y + k1 * e, self.angle + k2 * e
+        self.d, self.b, self.a = self.d - k2 * self.b, self.b * (1 - k1), self.a * (1 - k1)
+        self.seen, self.dist, self.n = now, 0.0, self.n + 1
+
+
+@dataclass
+class CrossedLine:
+    """The same yellow line first on our left and then on our right: we drove over it, no need to wait and see.
+
+    While the car is over the line, its own body hides it, and beyond it the line is read with gaps; every gap started the
+    1.2 s of WrongWay again. 2026-12-31, D425: 3.7 m on the left, 2.6 s nothing, 2.4 m on the right with gaps, never
+    reported, into the path of a lorry. Read again from 501 live recordings: 12 hits, and every time the car really had
+    crossed the line; WrongWay alone found 6 of these, 0.6 to 6.7 s later. (In 2 of the 12 there was yellow on the left as
+    well; as before nothing is done then, a turn lane in the middle looks the same.) In 21 places one line went out of sight on the
+    left and ANOTHER one appeared on the right: no hit (scratch/op10/yc_track.py)."""
+    side_m: float = 0.7
+    sigma_m: float = 0.25  # of one reading
+    gate: float = 2.5  # a reading belongs to a line within this many standard deviations ...
+    spread_m: float = 2.75  # ... and this many metres of where the line should be by now
+    max_sd_m: float = 3.0  # less sure than this where it is: forgotten
+    max_gap_s: float = 4.0
+    max_gap_m: float = 45.0
+    bend: float = 0.006  # the road's own bend is not known (1/m per sqrt(s))
+    left_s: float = 8.0  # it was on our left at most this long ago
+    need: int = 2  # readings on the right
+    _tracks: list[_Track] = field(default_factory=list)
+    _t: float | None = None
+
+    def update(self, now: float, ys: list[float], v: float, yaw: float, driving: bool = True) -> bool:
+        """ys: yellow lines of this picture, metres to the left; yaw: rate, left positive; driving: openpilot drives."""
+        if self._t is not None and now - self._t > 1.0:
+            self._tracks.clear()
+        self._t, hit = now, False
+        for q in self._tracks:
+            q.move(now, max(0.0, v), yaw, self.bend)
+        self._tracks = [q for q in self._tracks if now - q.seen <= self.max_gap_s and q.dist <= self.max_gap_m
+                        and q.a < self.max_sd_m ** 2]
+        free, var = list(ys), self.sigma_m ** 2
+        for q in sorted(self._tracks, key=lambda q: -q.n):
+            y = min(free, key=lambda y, q=q: abs(y - q.y), default=None)
+            if y is None or abs(y - q.y) > min(self.gate * math.sqrt(q.a + var), self.spread_m):
+                continue
+            free.remove(y)
+            q.read(now, y, var)
+            if y > self.side_m:
+                q.left_t, q.right = now, 0
+            elif y < -self.side_m:
+                q.right += 1
+                hit = hit or (driving and v > 1.0 and q.right >= self.need and q.y < -self.side_m
+                              and now - q.left_t < self.left_s)
+        self._tracks += [_Track(y, var, now, now, left_t=now if y > self.side_m else -1e9) for y in free]
+        return hit
 
 
 @dataclass
@@ -364,6 +489,8 @@ class WrongWay:
     ok_since: float | None = None
     ok_kind: str = ""  # whether ok_since started as left/both or none (they need different clear times)
     last: str = "none"  # left / right / both / on / none (this frame)
+    crossing: CrossedLine = field(default_factory=CrossedLine)
+    crossed_t: float = -1e9  # when we were last seen to drive over the line
 
     def confirm(self) -> None:
         """Wrong side, confirmed elsewhere (supervisor.YellowAndLine); cleared as usual."""
@@ -386,9 +513,11 @@ class WrongWay:
         return min(-ln.y_m for ln in lines) - rl / c.op_scale > c.far_gap_m
 
     def update(self, now: float, lines: list[YellowLine], v: float | None = None,
-               lane: tuple[float, float] | None = None) -> bool:
-        """v: our speed (m/s); None = not known, then the time alone decides. lane: see beyond_our_lane."""
+               lane: tuple[float, float] | None = None, yaw: float | None = None, driving: bool = True) -> bool:
+        """v: our speed (m/s); None = not known, then the time alone decides. lane: see beyond_our_lane. yaw, driving: see
+        CrossedLine; None = not known, then it is not used."""
         c = self.cfg
+        crossed = v is not None and yaw is not None and self.crossing.update(now, [ln.y_m for ln in lines], v, yaw, driving)
         if self.beyond_our_lane(lines, lane):
             self.last = "far"  # neither counts nor resets
             return self.active
@@ -404,6 +533,8 @@ class WrongWay:
             else:
                 self.driven += max(0.0, v or 0.0) * dt
             self.ok_since = None
+            if crossed:
+                self.active, self.crossed_t = True, now
             if not self.active and now - self.since >= c.hold_s and (v is None or self.driven >= c.min_drive_m):
                 self.active = True
         else:
@@ -443,6 +574,11 @@ class LeftYellow:
         if any(self.min_m < ln.y_m < self.max_m for ln in lines):
             self.seen_t = max(self.seen_t, t_lines)
         return now - self.seen_t < self.hold_s
+
+
+def with_far(near: list[YellowLine], far: list[YellowLine], same_m: float = 0.5) -> list[YellowLine]:
+    """Both readings together, a line read twice only once (the nearer reading)."""
+    return near + [q for q in far if all(abs(q.y_m - p.y_m) > same_m for p in near)]
 
 
 def recovery_path(lines: list[YellowLine], offset_m: float = 1.9, x_eval: float = 6.0,

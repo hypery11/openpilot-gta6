@@ -437,6 +437,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.ww_dim: list = []  # the same with the detector for poor light, only for yellow_and_line
         self.ww_left: list = []  # yellow on the left by the looser test, only when ww_lines are all on the right
         self.ww_white: list = []  # lines on the right dropped as white paint in coloured light, only for the log
+        self.beside: float | None = None  # GPS line beside us, metres to the left (route_shift), None = not read just now
         self.ww_both = False  # wrong side confirmed by yellow_and_line: until that is over, ww_lines holds ww_dim
         self.ww_t = -1e9
         self.left_yellow = LeftYellow()  # no lane change to the left next to a yellow line
@@ -1024,6 +1025,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             rt, rxy = self.route_xy if self.route_xy is not None else (-1e9, None)
             beside = route_shift(rxy) if now - rt < 1.0 else None
             by = line_beside(rxy) if now - rt < 1.0 else None
+            self.beside = beside  # for the yellow-line reader (vision.py)
             # "keep right" at a motorway exit: the line is meant to leave us, KeepAssist changes lanes for it
             ti = self.turn_instr
             exiting = ti is not None and ti[1] is not None and now - ti[0] < 3.0 and getattr(ti[1], "kind", "") == "keep" \
@@ -1118,7 +1120,8 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             # 0.05–0.14, wrong-way check muted, stuck facing an oncoming van for minutes)
             # only immediately to the right (≤ 3.5 m: when on the wrong side the center line is right next to us);
             # farther long yellow lines (4.7–5.3 m, other roads, curbs) have shown
-            # up in recordings, and those still need openpilot to see a lane
+            # up in recordings, and those still need openpilot to see a lane.
+            # And when that line was on our left a moment ago (CrossedLine): then it is the center line of our road
             strong_right = (now - self.ww_t < 1.0
                             and any(q.strong and -3.5 <= q.y_m < -ww.cfg.side_m for q in self.ww_lines)
                             if ww is not None else False)
@@ -1138,7 +1141,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 print("[opbridge] openpilot takes over: the wrong-side state from before is dropped, must be seen again",
                       flush=True)
             ww_on = (ww is not None and ww.active and ww.last not in ("left", "both") and now - self.ww_t < 1.0
-                     and (now - self.lane_seen_t < 3.0 or strong_right) and now >= self.ww_mute_until)
+                     and (now - self.lane_seen_t < 3.0 or strong_right or now - ww.crossed_t < 1.0) and now >= self.ww_mute_until)
             # the yellow line and the GPS line agree: no lanes needed, also standing and while a turn further on is announced
             both = ww is not None and self.yellow_and_line.update(
                 now, [q.y_m for q in self.ww_dim] if now - self.ww_t < 1.0 else [], beside, v,

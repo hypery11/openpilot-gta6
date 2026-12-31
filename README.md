@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
-  <a href="#status-v03-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+  <a href="#status-v09-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
 </p>
 
 ## What this is
@@ -134,12 +134,15 @@ Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0).
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 238 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **196 reached the destination (82%)**. Read it with
-  care: these are short drives (median 1.1 km), mostly on marked highways, and routes through places known to go wrong
-  were avoided. It is not a success rate for the whole map.
+- 245 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **199 reached the destination (81%)**. Read it with
+  care: these are short drives (median 1.1 km), mostly on marked highways in one country area, and routes through places
+  known to go wrong were avoided. It is not a success rate for the whole map.
+- **Outside that area it is much worse: 3 of 7 arrived** (city, suburbs and a motorway, all with a lifted pickup; part of
+  the 245). Three times the car got left of the yellow center line. Two more attempts are not counted: one was cut short
+  after 20 seconds by an overloaded computer, and the next one ended at the start because of that stop.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
-  geometry and speed follow; that was tried live with one lifted pickup (nine drives, one of them
-  ended in a collision) and a change back.
+  geometry and speed follow; that was first tried live with one lifted pickup (nine drives, one
+  of them ended in a collision) and a change back.
 - Since v0.5 the steering allows for the game's real delay. The wheels touch a lane line 1.5% of the time (9 motorway
   drives) instead of 6.8% (69 earlier drives on all kinds of roads); on the same two motorway curves 0 to 3% instead of
   14 to 27%.
@@ -167,8 +170,12 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   about 10 m before the pin; it does not pull over, so take over there. Tried live twice, both at night: once it stopped gently 8 m
   before the pin; once, in roadworks, the emergency brake stopped the car first, 23 m before the pin, for something it took for a
   truck. Engaging at 60 km/h with only 120 m to go is too late to stop in time. `--stop-at-destination off` switches it off.
+- Since v0.9.1 it notices sooner that it is left of the yellow center line, and then steers back to its own side. It follows the
+  line from one picture to the next and looks up to 50 m ahead for it instead of 20 m. On 501 recorded drives the first part
+  reported 12 crossings, all real; half of them went unnoticed before. It does not keep the car from crossing the line, it
+  needs a line it can read, and it has not had to act in a live drive yet.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
-- Not reliable yet: intersections, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
+- Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a
   red light and wait up to 35 seconds before it starts. Expect interventions.
 

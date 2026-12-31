@@ -13,7 +13,7 @@ from opbridge.redlight import EVERY_S, MIN_CONF, red_light, still_red
 from opbridge.supervisor import VEH_PASSING, PassingTraffic
 from opbridge.egocar import door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
 from opbridge.egocar import fmt as fmt_rect
-from opbridge.wrongway import yellow_left_relaxed, yellow_lines, yellow_lines_dim
+from opbridge.wrongway import with_far, yellow_left_relaxed, yellow_lines, yellow_lines_dim, yellow_lines_far
 from opbridge.common import box_iou
 from opbridge.crossing import camera_yaw_rate
 
@@ -277,6 +277,11 @@ class VisionMixin:
                                   for d in dets if d.name in ("car", "truck", "bus", "person", "motorcycle", "bicycle")]
                         view = (bgr, self.chase.hfov_deg, self.chase.height_m, self.chase.x_m, pitch, ego_bb, self.arrow_deg)
                         self.ww_dim = yellow_lines_dim(*view, cfg=self.wrongway.cfg, exclude=others)
+                        # GPS line on our right: is the center line of the road beyond the junction there as well? Not from
+                        # a standstill: at a red light we are still in our own lane before it (D423)
+                        if self.ww_both or (self.beside is not None and self.beside <= -self.yellow_and_line.line_m
+                                            and (self.own_v or 0.0) > 1.0):
+                            self.ww_dim = with_far(self.ww_dim, yellow_lines_far(*view, cfg=self.wrongway.cfg, exclude=others))
                         self.ww_white = []
                         lines = self.ww_dim if self.ww_both else yellow_lines(*view, self.wrongway.cfg, exclude=others,
                                                                               white=self.ww_white)
@@ -294,8 +299,10 @@ class VisionMixin:
                     was = self.wrongway.active
                     el = self.ego_lane  # openpilot's own lane, if fresh: a yellow line well beyond it is not the center line
                     lane = (el[1], el[2]) if el is not None and tw - el[0] < 0.3 else None
-                    self.wrongway.update(tw, lines + self.ww_left, self.own_v, lane=lane)
+                    self.wrongway.update(tw, lines + self.ww_left, self.own_v, lane=lane,
+                                         yaw=self.vc_vy[1] if self.vc_vy is not None else None, driving=self.op_was_active)
                     self.ww_lines, self.ww_t = lines, tw
                     if self.wrongway.active != was:
-                        print("[opbridge] wrong side of the road: yellow line on our right" if self.wrongway.active
+                        print("[opbridge] wrong side of the road: yellow line on our right"
+                              + (" (we drove over it)" if self.wrongway.crossed_t == tw else "") if self.wrongway.active
                               else "[opbridge] right side of the road again (yellow line on our left)", flush=True)

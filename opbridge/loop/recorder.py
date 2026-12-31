@@ -179,7 +179,8 @@ class RecorderMixin:
                                                       [round(q.y_m, 1) for q in self.ww_left],
                                                       # [y, blue/red, green/red, road light] of the lines on the right: kept, white
                                                       [[[round(q.y_m, 1), *(round(c, 3) for c in q.paint)] for q in ls if q.paint]
-                                                       for ls in (self.ww_lines, self.ww_white)]],
+                                                       for ls in (self.ww_lines, self.ww_white)],
+                                                      int(time.monotonic() - self.wrongway.crossed_t < 1.0)],  # we drove over it
             "blinker": [bool(cs.leftBlinker), bool(cs.rightBlinker)],
             "desire": [round(float(q), 2) for q in self.sm["modelV2"].meta.desireState],
             "aeb": None if self.aeb is None or self.aeb.obs is None else

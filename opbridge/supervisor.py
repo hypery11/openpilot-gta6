@@ -793,7 +793,8 @@ class YellowAndLine:
     visible lanes that check is not trusted alone. The GPS line was 2-4 m to the right, but RouteSide wants 3 m, does not look while
     a turn is announced, nor while the car stands. Together they need neither lanes nor an unbroken reading.
     Read again from 11.8 h of recordings: 39 hits, in 38 the car really was left of the yellow line (oncoming lane, shoulder,
-    median); the other was a turn lane at night 11 m before the turn, left out in run.py."""
+    median); the other was a turn lane at night 11 m before the turn, left out in run.py.
+    2026-12-31: with the lines up to 50 m ahead as well (wrongway.yellow_lines_far) 7 hits more in 219 recordings, all of them real."""
 
     line_m: float = 1.0  # GPS line at least this far to the right
     near_m: float = 3.5  # yellow line at most this far to the right: farther ones belong to other roads
