@@ -63,7 +63,7 @@ from opbridge.minimap_dest import OffRoad  # noqa: E402
 from opbridge.navinstr import DistCheck  # noqa: E402
 from opbridge.arrival import Arrival  # noqa: E402
 from opbridge.compass import Compass  # noqa: E402
-from opbridge.crossing import CrossTraffic, SideHold  # noqa: E402
+from opbridge.crossing import CrossTraffic, SideHold, alongside  # noqa: E402
 from opbridge.oncoming import OncomingSide, oncoming_speed  # noqa: E402
 from opbridge.picrate import PictureRate  # noqa: E402
 from opbridge.opready import wait_until_ready  # noqa: E402
@@ -95,7 +95,7 @@ from opbridge.supervisor import (  # noqa: E402
 )
 from opbridge.mapscale import SCALE, MapScale  # noqa: E402
 from opbridge.mapstart import MapStart  # noqa: E402
-from opbridge.turnassist import (ForwardEnd, KeepAssist, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
+from opbridge.turnassist import (ForwardEnd, KeepAssist, LineLane, RouteFollower, TurnAssist, corner_ahead,  # noqa: E402
                                  )
 from opbridge.frames import ChaseCam, FramePacker, VirtualCamera  # noqa: E402
 from opbridge.steerid import GainAdapter, GainMemory, SteerId, TurnLoop, gain_key  # noqa: E402
@@ -441,6 +441,10 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.ww_both = False  # wrong side confirmed by yellow_and_line: until that is over, ww_lines holds ww_dim
         self.ww_t = -1e9
         self.left_yellow = LeftYellow()  # no lane change to the left next to a yellow line
+        # the same when the GPS line lies in the lane on our left: that lane is there, a yellow line on its far side (3.5-5 m) does
+        # not count (2026-12-31: 12 of 28 such asks), only one that is our own lane line
+        self.left_yellow_own = LeftYellow(max_m=2.8)
+        self.line_lane = LineLane()  # the lane the game wants
         self.ww_on_since: float | None = None  # since when the wrong-way verdict has held (all thresholds passed)
         self.ww_n = 0
         # wrong-way → the adapter drives back along "the yellow line shifted
@@ -872,8 +876,19 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 lc = {"preLaneChange": 1, "laneChangeStarting": 2, "laneChangeFinishing": 3}.get(
                     str(self.sm["modelV2"].meta.laneChangeState), 0)
                 left_yellow = self.left_yellow.update(now, self.ww_t, self.ww_lines)
-                self.keep.update(now, instr, v, ok and not self.turn.active,
-                                 self._outer_gap(instr.side if instr is not None else None), lc, left_yellow)
+                own_yellow = self.left_yellow_own.update(now, self.ww_t, self.ww_lines)
+                keep_ok = ok and not self.turn.active
+                lane = self.line_lane
+                rt, rxy = self.route_xy if self.route_xy is not None else (-1e9, None)
+                pos = self.sm["modelV2"].position
+                off = (LineLane.beside(rxy, list(pos.x), [-y for y in pos.y], self.map_scale.k)
+                       if keep_ok and rt != lane.read_t else None)
+                lane.update(now, rt, off)
+                want = lane.side if lane.side in ("left", "right") else instr.side if instr is not None else None
+                vd = self.vis_dets
+                self.keep.update(now, instr, v, keep_ok, self._outer_gap(want), lc,
+                                 left_yellow if lane.side is None else own_yellow, lane.side, lane.lean,
+                                 alongside(vd[1]) if vd is not None and now - vd[0] < 0.5 else (), self.route_speed.left())
                 if self.keep.last_event != ke0 or (self.keep.phase != k0 and self.keep.phase == "signal"):
                     print(f"[opbridge] GPS keep: {self.keep.last_event}", flush=True)
                 blink = self.turn.blinker or self.keep.blinker

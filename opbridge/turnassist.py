@@ -948,20 +948,75 @@ class TurnAssist:
 
 
 @dataclass
+class LineLane:
+    """Which lane does the game want us in? The GPS line says it: it is drawn in the lane we are in, and in the lane beside us as soon
+    as the route needs that one (an exit-only lane, a lane that turns off).
+
+    2026-12-31, all 250 drives since D178 (330 min of openpilot driving, line against openpilot's own plan 3-6 map metres ahead):
+    three heaps, -0.3 (our lane), +1.3 (one lane left), -2.0 (one lane right), nothing in between; the same for the small car and
+    the pickup. The words "keep left/right" are much coarser: of 42 lane changes made for them the line lay in our own lane in 32
+    (nearly all without a lane to go to; D420 ended on the grass) and on the other side in 4 (D409: along the shoulder)."""
+
+    usual_m: float = -0.3  # map metres, left positive
+    beside_m: float = 1.1  # this far from the usual place: a lane beside us ...
+    own_m: float = 0.8  # ... until it is this close again
+    far_m: float = 4.0  # more than two lanes over: another road (D248: the other ramp, behind posts), not a lane to change to
+    # The game works its route out anew every few seconds; the line can lie one lane over until then and jumps back at once: in 20
+    # of 61 asks after 2.2-2.8 s. The ones that lead somewhere stay.
+    hold_s: float = 3.0
+    max_age_s: float = 1.0
+    off_m: float | None = None  # last reading: sideways distance from the usual place
+    side: str | None = None  # "left" / "right": a lane beside us for hold_s; "own"; None: the line cannot be read
+    lean: str | None = None  # the side of the last reading, at once
+    read_t: float = -1e9
+    _since: float = 0.0
+
+    @staticmethod
+    def beside(route_xy, path_x, path_y_left, k: float) -> float | None:
+        """Sideways distance (map metres, left positive) from openpilot's plan to the line, median of 3-6 map metres ahead.
+        route_xy: the line in the car frame in map metres; path: openpilot's plan in real metres; k: real metres per map metre."""
+        if route_xy is None or len(route_xy) < 3 or not k or len(path_x) < 2:
+            return None
+        p = np.asarray(route_xy, float)
+        p = p[np.argsort(p[:, 0])]
+        if p[-1, 0] < 6.0:
+            return None
+        x = np.arange(3.0, 7.0)
+        return float(np.median(np.interp(x, p[:, 0], p[:, 1]) - np.interp(x * k, path_x, path_y_left) / k))
+
+    def update(self, now: float, read_t: float, off_map_m: float | None) -> str | None:
+        """read_t: when the line was read; off_map_m: beside() of that reading (None: not readable there)."""
+        if read_t != self.read_t and off_map_m is not None and now - read_t < self.max_age_s:
+            gap, self.read_t = read_t - self.read_t, read_t
+            d = self.off_m = off_map_m - self.usual_m
+            far = abs(d) >= (self.own_m if self.side in ("left", "right") else self.beside_m)
+            lean = ("left" if d > 0 else "right") if far and abs(d) <= self.far_m else "own"
+            if lean != self.lean or gap > self.max_age_s:
+                self._since = read_t
+            self.lean = lean
+            self.side = lean if read_t - self._since >= self.hold_s - 0.05 or lean == "own" else "own"
+        elif now - self.read_t > self.max_age_s:
+            self.side = self.lean = self.off_m = None
+        return self.side
+
+
+@dataclass
 class KeepConfig:
     trigger_m: float = 300.0  # within this distance of "keep left/right", start moving to the outermost lane on that side
     give_up_m: float = 25.0  # too close: do not change lanes (no time)
     min_kph: float = 35.0  # openpilot lane change minimum is 32 km/h
+    blink_kph: float = 33.0  # below 32 km/h a blinker means "turn at the junction" to openpilot (patch 0005): switch it off
     outer_gap_m: float = 1.8  # lane line to road edge on this side < this → already in the outermost lane
     nudge_s: float = 0.5  # how long to nudge the steering wheel after signaling
     torque: int = 1600  # simulated driver torque (Civic threshold 1200; positive = left)
     max_changes: int = 3
     settle_s: float = 3.0  # wait this long after one lane change before deciding on another
+    pin_m: float = 150.0  # so close to the destination the line leads to the lane the pin stands in: no lane change for that
 
 
 class KeepAssist:
-    """Navigation "keep left/right" (highway exits, forks) → use openpilot's own lane change (turn signal + steering
-    nudge) to move to that side.
+    """The lane the game wants (LineLane; the words "keep left/right" only while the line cannot be read) → use openpilot's own
+    lane change (turn signal + steering nudge) to move to that side.
 
     openpilot lane change: speed ≥ 32 km/h and turn signal → preLaneChange → driver applies torque that way →
     laneChangeStarting → the model changes lanes. Here we simulate the driver's turn signal and torque; once done
@@ -975,11 +1030,12 @@ class KeepAssist:
         self.phase = ""
         self.t_phase = 0.0
         self.changes = 0
+        self.slow = False
         self.last_event = ""
 
     @property
     def blinker(self) -> str | None:
-        return self.side if self.phase in ("signal", "changing") else None
+        return self.side if self.phase in ("signal", "changing") and not self.slow else None
 
     def torque(self, now: float) -> int:
         if self.phase == "signal" and now - self.t_phase < self.cfg.nudge_s:
@@ -991,22 +1047,39 @@ class KeepAssist:
         if why:
             self.last_event = why
 
+    def _wanted(self, instr, line_side: str | None, lean: str | None, left_m: float | None) -> tuple[str | None, str]:
+        """(side, reason) of the lane the game wants now; (None, "") = the one we are in."""
+        c = self.cfg
+        words = (instr is not None and getattr(instr, "kind", "") == "keep" and instr.side in ("left", "right")
+                 and instr.dist_m is not None and instr.dist_m <= c.trigger_m)
+        if line_side is None:
+            return (instr.side, f"keep {instr.side} in {instr.dist_m:.0f} m") if words else (None, "")
+        if left_m is not None and left_m < c.pin_m:
+            return None, ""
+        if words and instr.side == lean:
+            return instr.side, f"keep {instr.side} in {instr.dist_m:.0f} m, GPS line one lane to the {lean}"
+        return (line_side, f"GPS line one lane to the {line_side}") if line_side in ("left", "right") else (None, "")
+
     def update(self, now: float, instr, v_mps: float, engaged: bool, outer_gap: float | None,
-               lc_state: int, left_yellow: bool = False) -> str:
-        """outer_gap: "lane line to road edge" distance on the instructed side (m, None = not visible); lc_state:
+               lc_state: int, left_yellow: bool = False, line_side: str | None = None, lean: str | None = None,
+               beside=(), left_m: float | None = None) -> str:
+        """outer_gap: "lane line to road edge" distance on the wanted side (m, None = not visible); lc_state:
         modelV2.meta.laneChangeState; left_yellow: the line immediately to the left is yellow (center line of a two-way
         road) → the left is the oncoming lane, no lane change to the
-        left (2026-11-20: crossed the double yellow on a two-lane road)."""
+        left (2026-11-20: crossed the double yellow on a two-lane road). line_side, lean: LineLane; beside: sides on which a vehicle
+        is alongside (crossing.alongside), no change starts toward it; left_m: metres to the destination."""
         c = self.cfg
-        keep = (instr is not None and getattr(instr, "kind", "") == "keep" and instr.side in ("left", "right")
-                and instr.dist_m is not None)
-        if not engaged or not keep or instr.dist_m > c.trigger_m:
+        want, why = self._wanted(instr, line_side, lean, left_m) if engaged else (None, "")
+        self.slow = v_mps * 3.6 < c.blink_kph
+        if engaged and self.phase == "changing" and want != self.side:
+            want = self.side  # the line jumps over with us while we change: finish it
+        if want is None:
             if self.phase:
-                self._go("", now, "keep done" if self.phase == "hold" else "keep cancelled")
+                self._go("", now, "keep done" if self.phase in ("hold", "settle") else "keep cancelled")
             self.side, self.changes = None, 0
             return self.phase
-        if self.side != instr.side:
-            self.side, self.changes = instr.side, 0
+        if self.side != want:
+            self.side, self.changes = want, 0
             self._go("", now)
         outermost = outer_gap is not None and outer_gap < c.outer_gap_m
         if self.side == "left" and left_yellow and self.phase in ("", "signal"):
@@ -1016,15 +1089,19 @@ class KeepAssist:
         if self.phase == "":
             if outermost:
                 self._go("hold", now, f"keep {self.side}: already in the outer lane")
-            elif instr.dist_m < c.give_up_m or v_mps * 3.6 < c.min_kph or self.changes >= c.max_changes:
+            elif self.side in beside:
+                self.last_event = f"keep {self.side}: a vehicle is beside us there -> waiting"
+            elif (line_side is None and instr.dist_m < c.give_up_m) or v_mps * 3.6 < c.min_kph or self.changes >= c.max_changes:
                 pass
             else:
-                self._go("signal", now, f"keep {self.side} in {instr.dist_m:.0f} m: lane change {self.changes + 1}")
+                self._go("signal", now, f"{why}: lane change {self.changes + 1}")
         elif self.phase == "signal":
             if lc_state >= 2:  # laneChangeStarting / Finishing
                 self._go("changing", now)
+            elif self.side in beside:  # it came up just now, openpilot has not started yet
+                self._go("", now, f"keep {self.side}: a vehicle is beside us there -> waiting")
             # openpilot has not started the change (too slow, car alongside…) → cancel the signal, retry later
-            elif now - self.t_phase > 3.0:
+            elif now - self.t_phase > 3.0 or self.slow:
                 self._go("settle", now, f"keep {self.side}: lane change did not start")
         elif self.phase == "changing":
             if lc_state < 2 or now - self.t_phase > 10.0:

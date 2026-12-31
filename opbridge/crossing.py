@@ -204,6 +204,21 @@ def beside_box(boxes, side: str, cfg: SideConfig | None = None):
     return None
 
 
+def alongside(boxes) -> set[str]:
+    """Sides ("left", "right") on which a vehicle is in the lane beside us, as wide as the chase picture shows it: next to us or up to a
+    few metres behind or ahead. For lane changes: openpilot's own blind-spot input, which a Civic of 2022 does not have.
+    2026-12-31: a vehicle was there in 17 of the 42 lane changes the bridge asked for."""
+    out = set()
+    for name, conf, (x0, y0, x1, y1) in boxes:
+        if name not in NAMES or conf < 0.35 or y1 < 0.62 or y1 - y0 < 0.12 or (x0 < 0.05 and y1 > 0.9 and x1 < 0.4):
+            continue  # the last one: the minimap read as a car, see beside_box
+        if x0 < 0.33 and x1 < 0.45:
+            out.add("left")
+        elif x1 > 0.67 and x0 > 0.55:
+            out.add("right")
+    return out
+
+
 class SideHold:
     """Route following is about to start (or creep) into a turn while a vehicle is right beside us on that side: wait for it.
 

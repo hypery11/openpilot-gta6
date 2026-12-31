@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
-  <a href="#status-v09-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+  <a href="#status-v010-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
 </p>
 
 ## What this is
@@ -128,18 +128,20 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.9, on openpilot 1.0)
+## Status (v0.10, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 245 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **199 reached the destination (81%)**. Read it with
+- 246 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **200 reached the destination (81%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways in one country area, and routes through places
   known to go wrong were avoided. It is not a success rate for the whole map.
-- **Outside that area it is much worse: 3 of 7 arrived** (city, suburbs and a motorway, all with a lifted pickup; part of
-  the 245). Three times the car got left of the yellow center line. Two more attempts are not counted: one was cut short
-  after 20 seconds by an overloaded computer, and the next one ended at the start because of that stop.
+- **Outside that area it is much worse: 4 of 8 arrived** (city, suburbs and motorways, all with a lifted pickup; part of
+  the 246). Three times the car got left of the yellow center line. Three more attempts are not counted: one was cut short
+  after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
+  parked the car on a lane line in a bend with roadworks: openpilot saw no lane there and the car left the road after 17
+  seconds.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
   geometry and speed follow; that was first tried live with one lifted pickup (nine drives, one
   of them ended in a collision) and a change back.
@@ -174,6 +176,13 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   line from one picture to the next and looks up to 50 m ahead for it instead of 20 m. On 501 recorded drives the first part
   reported 12 crossings, all real; half of them went unnoticed before. It does not keep the car from crossing the line, it
   needs a line it can read, and it has not had to act in a live drive yet.
+- Since v0.10 it picks its lane by the route line on the minimap, which lies in the lane the game wants. Before, it only had the
+  words "keep left" and "keep right": on 250 recorded drives, 32 of the 42 lane changes made for them began while the line was
+  still in the car's own lane, some of them with no lane to move into. It signals, waits while a vehicle is beside it, and
+  changes over. Played over the same drives it asks 38 times, about 6 of them needlessly, because the game had only redrawn the
+  line. Tried live once: on a city motorway it let the traffic pass, moved one lane to the left and took the left branch. The
+  game moves the line late, about 60 m before the split there, so in heavy traffic it can still miss one. openpilot changes lanes
+  only above about 35 km/h, so slow junctions in town gain little.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a
