@@ -329,12 +329,15 @@ def test_video_realtime_paces_frames(video_path: Path) -> None:
         frames = [src.read(0.5) for _ in range(10)]
         elapsed = time.monotonic() - t0
     assert all(f is not None for f in frames)
-    assert [f.frame_index for f in frames] == list(range(10))
+    # a reader that comes more than one frame late loses that frame, as meant (next test): a slow machine may lose one or two here
+    # (CI, 2027-01-01: frame 6). Every frame in order is checked in fast mode
+    idx = np.array([f.frame_index for f in frames])
+    assert idx[0] == 0 and np.all(np.diff(idx) >= 1) and idx[-1] <= 12
     assert 0.22 < elapsed < 0.8  # 9 intervals × 33 ms
     t = np.array([f.t_capture_ns for f in frames])
     # wall-clock timestamps: released on the video timeline, never early (on a slow machine, when decoding lags it releases frames back to back to catch up, so those intervals are short,
     # so we don't check each interval, only that no frame is earlier than its due time)
-    due = t_open + np.arange(len(t)) * (1e9 / 30.0)
+    due = t_open + idx * (1e9 / 30.0)
     assert np.all(t >= due - 2e6)
 
 
