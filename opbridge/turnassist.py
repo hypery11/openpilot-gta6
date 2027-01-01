@@ -965,9 +965,12 @@ class LineLane:
     # of 61 asks after 2.2-2.8 s. The ones that lead somewhere stay.
     hold_s: float = 3.0
     max_age_s: float = 1.0
+    ahead_s: float = 3.5  # most of a lane change is done this long after the signal (D430, D432: across the line after 4.3 s)
+    stays_m: float = 2.7  # the line is still one lane beside us there (1.1-2.7 map metres, two lanes: 3.3)
     off_m: float | None = None  # last reading: sideways distance from the usual place
     side: str | None = None  # "left" / "right": a lane beside us for hold_s; "own"; None: the line cannot be read
     lean: str | None = None  # the side of the last reading, at once
+    room: bool = True  # lasts() of the last reading: time enough for a lane change
     read_t: float = -1e9
     _since: float = 0.0
 
@@ -983,6 +986,22 @@ class LineLane:
             return None
         x = np.arange(3.0, 7.0)
         return float(np.median(np.interp(x, p[:, 0], p[:, 1]) - np.interp(x * k, path_x, path_y_left) / k))
+
+    @classmethod
+    def lasts(cls, route_xy, path_x, path_y_left, k: float, v_mps: float) -> bool:
+        """Is the lane of the line still beside ours when a lane change that starts now is nearly over? Not if the roads part before:
+        then an island, barrels or a crash cushion lie between (2027-01-01: 5 of 38 changes asked for in the recordings came too late;
+        with the command given openpilot's plan went 2.5-4.8 m toward the island of D241). Posts between lanes that run side by side
+        (D220) do not show in the line. A line that leaves the minimap before that place is judged by its end."""
+        if route_xy is None or len(route_xy) < 3 or not k or len(path_x) < 2:
+            return True
+        p = np.asarray(route_xy, float)
+        p = p[np.argsort(p[:, 0])]
+        x = min(max(v_mps * cls.ahead_s / k, 6.0), p[-1, 0] - 1.0, path_x[-1] / k - 1.0) + np.array([-1.0, 0.0, 1.0])
+        if x[0] < 3.0:
+            return True
+        off = float(np.median(np.interp(x, p[:, 0], p[:, 1]) - np.interp(x * k, path_x, path_y_left) / k))
+        return abs(off - cls.usual_m) <= cls.stays_m
 
     def update(self, now: float, read_t: float, off_map_m: float | None) -> str | None:
         """read_t: when the line was read; off_map_m: beside() of that reading (None: not readable there)."""
@@ -1003,7 +1022,7 @@ class LineLane:
 @dataclass
 class KeepConfig:
     trigger_m: float = 300.0  # within this distance of "keep left/right", start moving to the outermost lane on that side
-    give_up_m: float = 25.0  # too close: do not change lanes (no time)
+    give_up_s: float = 2.5  # a junction or split this close: too late for sure; not more, D430 made it from about 3 s before the split
     min_kph: float = 35.0  # openpilot lane change minimum is 32 km/h
     blink_kph: float = 33.0  # below 32 km/h a blinker means "turn at the junction" to openpilot (patch 0005): switch it off
     outer_gap_m: float = 1.8  # lane line to road edge on this side < this → already in the outermost lane
@@ -1062,12 +1081,12 @@ class KeepAssist:
 
     def update(self, now: float, instr, v_mps: float, engaged: bool, outer_gap: float | None,
                lc_state: int, left_yellow: bool = False, line_side: str | None = None, lean: str | None = None,
-               beside=(), left_m: float | None = None) -> str:
+               beside=(), left_m: float | None = None, room: bool = True) -> str:
         """outer_gap: "lane line to road edge" distance on the wanted side (m, None = not visible); lc_state:
         modelV2.meta.laneChangeState; left_yellow: the line immediately to the left is yellow (center line of a two-way
         road) → the left is the oncoming lane, no lane change to the
         left (2026-11-20: crossed the double yellow on a two-lane road). line_side, lean: LineLane; beside: sides on which a vehicle
-        is alongside (crossing.alongside), no change starts toward it; left_m: metres to the destination."""
+        is alongside (crossing.alongside), no change starts toward it; left_m: metres to the destination; room: LineLane.lasts."""
         c = self.cfg
         want, why = self._wanted(instr, line_side, lean, left_m) if engaged else (None, "")
         self.slow = v_mps * 3.6 < c.blink_kph
@@ -1082,6 +1101,7 @@ class KeepAssist:
             self.side, self.changes = want, 0
             self._go("", now)
         outermost = outer_gap is not None and outer_gap < c.outer_gap_m
+        next_m = getattr(instr, "dist_m", None)  # to the next junction or split, whichever way it leads
         if self.side == "left" and left_yellow and self.phase in ("", "signal"):
             if self.phase == "signal" or self.last_event != "keep left: the line on the left is yellow (oncoming lane)":
                 self._go("hold", now, "keep left: the line on the left is yellow (oncoming lane)")
@@ -1091,8 +1111,10 @@ class KeepAssist:
                 self._go("hold", now, f"keep {self.side}: already in the outer lane")
             elif self.side in beside:
                 self.last_event = f"keep {self.side}: a vehicle is beside us there -> waiting"
-            elif (line_side is None and instr.dist_m < c.give_up_m) or v_mps * 3.6 < c.min_kph or self.changes >= c.max_changes:
+            elif v_mps * 3.6 < c.min_kph or self.changes >= c.max_changes:
                 pass
+            elif not room or (next_m is not None and next_m < v_mps * c.give_up_s):
+                self.last_event = f"keep {self.side}: the roads part ahead, too late to change lanes"
             else:
                 self._go("signal", now, f"{why}: lane change {self.changes + 1}")
         elif self.phase == "signal":

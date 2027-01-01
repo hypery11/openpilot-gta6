@@ -884,11 +884,13 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                 off = (LineLane.beside(rxy, list(pos.x), [-y for y in pos.y], self.map_scale.k)
                        if keep_ok and rt != lane.read_t else None)
                 lane.update(now, rt, off)
+                lane.room = (lane.lean not in ("left", "right")
+                             or LineLane.lasts(rxy, list(pos.x), [-y for y in pos.y], self.map_scale.k, v))
                 want = lane.side if lane.side in ("left", "right") else instr.side if instr is not None else None
                 vd = self.vis_dets
                 self.keep.update(now, instr, v, keep_ok, self._outer_gap(want), lc,
                                  left_yellow if lane.side is None else own_yellow, lane.side, lane.lean,
-                                 alongside(vd[1]) if vd is not None and now - vd[0] < 0.5 else (), self.route_speed.left())
+                                 alongside(vd[1]) if vd is not None and now - vd[0] < 0.5 else (), self.route_speed.left(), lane.room)
                 if self.keep.last_event != ke0 or (self.keep.phase != k0 and self.keep.phase == "signal"):
                     print(f"[opbridge] GPS keep: {self.keep.last_event}", flush=True)
                 blink = self.turn.blinker or self.keep.blinker

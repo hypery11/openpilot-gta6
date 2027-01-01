@@ -92,6 +92,8 @@ played offline in story mode.
    ```
 4. Get in a car, set a destination on the map, double-press **Create**. Brake, steer or double-press Create again
    to take over.
+   Start on a straight road, in the middle of a lane, with the GPS line on the minimap pointing straight ahead: in a bend,
+   on the shoulder or on a lane line openpilot often sees no lane at first.
 
 `uv run python tools/doctor.py` checks every piece and tells you what is missing.
 
@@ -134,12 +136,13 @@ Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0).
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 246 recorded test drives on openpilot 1.0 (23 to 31 December 2026): **200 reached the destination (81%)**. Read it with
+- 248 recorded test drives on openpilot 1.0 (23 December 2026 to 1 January 2027): **202 reached the destination (81%)**. Read it with
   care: these are short drives (median 1.1 km), mostly on marked highways in one country area, and routes through places
   known to go wrong were avoided. It is not a success rate for the whole map.
-- **Outside that area it is much worse: 4 of 8 arrived** (city, suburbs and motorways, all with a lifted pickup; part of
-  the 246). Three times the car got left of the yellow center line. Three more attempts are not counted: one was cut short
-  after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
+- **Outside that area it is much worse: 6 of 10 arrived** (city, suburbs and motorways, eight of them with a lifted pickup;
+  part of the 248). Three of the six arrivals were short drives on one stretch of city motorway, made to try lane changes;
+  without them it is 3 of 7. Three times the car got left of the yellow center line. Three more attempts are not counted:
+  one was cut short after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
   parked the car on a lane line in a bend with roadworks: openpilot saw no lane there and the car left the road after 17
   seconds.
 - Nearly all of these drives were with one small car. Since v0.4 a tall vehicle is noticed while driving and the camera
@@ -179,10 +182,15 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
 - Since v0.10 it picks its lane by the route line on the minimap, which lies in the lane the game wants. Before, it only had the
   words "keep left" and "keep right": on 250 recorded drives, 32 of the 42 lane changes made for them began while the line was
   still in the car's own lane, some of them with no lane to move into. It signals, waits while a vehicle is beside it, and
-  changes over. Played over the same drives it asks 38 times, about 6 of them needlessly, because the game had only redrawn the
-  line. Tried live once: on a city motorway it let the traffic pass, moved one lane to the left and took the left branch. The
-  game moves the line late, about 60 m before the split there, so in heavy traffic it can still miss one. openpilot changes lanes
-  only above about 35 km/h, so slow junctions in town gain little.
+  changes over. Tried live in two drives on a city motorway, with two cars, by day and by night: both changes ended in the
+  correct lane. In the second one the car cut across the last 20 m or so of the painted wedge where two lanes merge. The
+  game moves the line late, about 60 m before the split in the first drive, so in heavy traffic it can still miss one. openpilot
+  changes lanes only above about 35 km/h, so slow junctions in town gain little.
+- **v0.10.0 could ask for a lane change too late**, with an island, barrels or a crash cushion already between the two lanes: 5
+  of 38 requests when played over the 250 drives. Since v0.10.1 it also checks that the lane is still beside the car 3.5 seconds
+  ahead, and asks for nothing within 2.5 seconds of a junction or split. Over the same drives it now asks 30 times; 4 of those 5
+  are gone. The fifth, with plastic posts between the lanes, is still there. About 7 of the 30 are needless, because the game
+  had only redrawn the line.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a

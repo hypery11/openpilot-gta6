@@ -117,3 +117,46 @@ def test_no_blinker_below_the_lane_change_speed():
     k.update(**keep(line_side="left", lean="left"))
     k.update(**keep(now=0.6, line_side="left", lean="left", lc_state=2))
     assert k.update(**keep(now=1.0, v_mps=8.9, line_side="left", lean="left", lc_state=2)) == "changing" and k.blinker is None
+
+
+def parting(y, at_m, slope):
+    """A line one lane over that leaves for good from at_m (map metres ahead) on: the roads part there."""
+    x = np.arange(0.0, 25.0)
+    side = 1.0 if y > 0 else -1.0
+    return np.stack([x, np.minimum(x / 3.0, 1.0) * y + side * slope * np.maximum(x - at_m, 0.0)], axis=1)
+
+
+def test_the_lane_has_to_last_until_we_are_in_it():
+    """2027-01-01: of 38 lane changes asked for in the recordings, 5 came too late: an island (D241), barrels (D244), a crash
+    cushion (D220) between us and the lane. The line itself shows it 3.5 s ahead."""
+    k, v = 5.0, 15.0  # 3.5 s = 52 m = 10.5 map metres
+    far = np.linspace(0.0, 120.0, 60)
+    lasts = lambda xy, v=v: LineLane.lasts(xy, far, 0 * far, k, v)  # noqa: E731
+    assert lasts(line(1.3)) and lasts(line(-2.0)) and lasts(parting(1.3, 12.0, 0.8))
+    assert not lasts(parting(-2.0, 4.0, 0.8)) and not lasts(parting(1.3, 4.0, 0.8))
+    assert lasts(parting(-2.0, 7.0, 0.8), v=8.0)  # slower: the change is over before that
+    assert lasts(line(1.3)[:8]) and lasts(None)  # a short line that stays beside us: no reason against it
+    assert not lasts(parting(-2.0, 4.0, 0.8)[:10])  # D241: it left the minimap sideways before that place
+
+
+def test_no_lane_change_without_room():
+    k = KeepAssist()
+    a = dict(line_side="right", lean="right")
+    assert k.update(**keep(**a, v_mps=5.0, room=False)) == "" and not k.last_event  # too slow for a lane change anyway
+    assert k.update(**keep(**a, room=False)) == "" and k.blinker is None and "too late" in k.last_event
+    assert k.update(**keep(now=1.0, **a, room=True)) == "signal"
+    assert k.update(**keep(now=1.5, **a, room=True, lc_state=2)) == "changing"
+    assert k.update(**keep(now=2.0, **a, room=False, lc_state=2)) == "changing"  # under way: finish it
+
+
+def test_no_lane_change_right_before_a_junction_or_split():
+    """D240: "keep right" in 12 m at 55 km/h, road works between the roads; D220: in 25 m at 41 km/h, a guard rail 3 s later; D289: a
+    right turn in 13 m. The limit held only while the line could not be read."""
+    k = KeepAssist()
+    a = dict(line_side="own", lean="right")
+    assert k.update(**keep(instr=TurnInstr("right", 12.0, "keep"), **a)) == "" and "too late" in k.last_event
+    assert k.update(**keep(now=1.0, instr=TurnInstr("right", 45.0, "keep"), **a)) == "signal"
+    a = dict(line_side="right", lean="right")
+    for instr, v in ((TurnInstr("right", 13.0, "turn"), 12.0), (TurnInstr("left", 12.0, "keep"), 12.0), (TurnInstr("right", 25.0, "keep"), 11.4)):
+        assert KeepAssist().update(**keep(instr=instr, v_mps=v, **a)) == ""
+    assert KeepAssist().update(**keep(instr=TurnInstr("right", None, "turn"), **a)) == "signal"

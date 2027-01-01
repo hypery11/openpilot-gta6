@@ -151,7 +151,7 @@ class RecorderMixin:
             "v_tgt": round(self.v_tgt, 2), "v_corr": round(self.speed_pred.corr, 2) if self.speed_pred is not None else None, "thr_i": round(self.speed_tracker.i, 3), "spd_scale": round(self.speed_scale, 3),
             "nav": None if self.turn is None else [self.turn.phase, self.turn.side, self.turn.dist,
                                                    round(self.turn.turned_deg, 1)],
-            "line_lane": None if self.line_lane.off_m is None else [round(self.line_lane.off_m, 2), self.line_lane.side],
+            "line_lane": None if self.line_lane.off_m is None else [round(self.line_lane.off_m, 2), self.line_lane.side, self.line_lane.room],
             "keep": None if self.keep is None else [self.keep.phase, self.keep.side, self.keep.changes],
             "arrow": None if self.arrow is None or self.arrow[1] is None else round(self.arrow[1], 1),
             "dest": (None if self.arrival is None or not self.arrival.phase else
