@@ -1,5 +1,8 @@
 """SideHold: route following waits while a vehicle is right beside us on the side it turns to (D92). Drawn boxes only."""
+import numpy as np
+
 from opbridge.crossing import SideConfig, SideHold, beside_box
+from opbridge.turnassist import RouteFollower
 
 VAN_RIGHT = ("truck", 0.8, (0.86, 0.45, 1.0, 0.96))  # D92 192.8 s: van coming up in the lane to our right
 CAR_AHEAD = ("car", 0.9, (0.45, 0.30, 0.60, 0.48))
@@ -87,3 +90,34 @@ def test_guard_not_without_route_following():
     s = SideHold()
     s.update(1.0, [COUPE_LEFT], None, 6.0, route=False)
     assert s.steer(1.0, -0.4, 6.0) == (-0.4, False)
+
+
+def test_guard_lasts_with_the_real_follower():
+    """D422 (2026-12-31), every drive since v0.8.0: told that the stick went to 0, the follower starts again from there, its next wish
+    was 0.12, below guard_min_steer, and the guard let go after 0.05 s: 21 of 23 acts, before that 5 of 36."""
+    f, s, dt, acting, sent = RouteFollower(), SideHold(), 0.05, [], []
+    x = np.arange(0.0, 15.0, 0.5)
+    line = np.stack([x, 0.06 * x**2], axis=1)  # bends away to the left
+    for i in range(100):
+        t = round(i * dt, 3)
+        s.update(t, [COUPE_LEFT] if 1.0 <= t < 2.5 else [], None, 4.0, route=True)
+        st, act = s.steer(t, f.step(t, line, 4.0, 0.0)[0], 4.0)
+        if act:
+            f.sent(st)
+        acting.append(act)
+        sent.append(st)
+    assert sent[19] < -0.15 and all(acting[20:50]) and sent[20:50] == [0.0] * 30
+    assert not any(acting[57:]) and sent[70] < -0.15
+
+
+def test_guard_ends_when_the_wish_turns_away():
+    s = SideHold()
+    s.update(1.0, [COUPE_LEFT], None, 6.0, route=True)
+    assert s.steer(1.0, -0.4, 6.0) == (0.0, True) and s.steer(1.05, -0.05, 6.0) == (0.0, True)
+    assert s.steer(1.1, 0.05, 6.0) == (0.05, False) and s.steer(1.15, -0.05, 6.0) == (-0.05, False)
+    s.steer(7.0, -0.4, 6.0)
+    s.update(7.1, [COUPE_LEFT], None, 6.0, route=True)
+    assert s.steer(7.1, -0.4, 6.0)[1]
+    s.update(7.2, [], None, 6.0, route=False)  # openpilot drives again: the next time it takes a real wish to begin
+    s.update(7.3, [COUPE_LEFT], None, 6.0, route=True)
+    assert s.steer(7.3, -0.05, 6.0) == (-0.05, False)

@@ -181,7 +181,7 @@ class SideConfig:
     max_wait_s: float = 4.0  # a parked car beside us does not go away: after waiting this long …
     pause_s: float = 5.0  # … only the AEB counts for this long
     # At speed (v >= max_v): route following steers toward a side where a vehicle is right beside us → no steering that way
-    guard_min_steer: float = 0.15  # stick share: smaller corrections are not a move toward that side
+    guard_min_steer: float = 0.15  # stick share: smaller corrections are not a move toward that side (to begin with)
     guard_seen_s: float = 0.3  # the vehicle was seen this recently
     guard_brake: float = 0.3  # and slow down a little so that it can pass (above 3 m/s)
     guard_max_s: float = 2.0  # a parked car beside a corner does not go away: steer again after this long …
@@ -242,6 +242,7 @@ class SideHold:
 
     def reset(self) -> None:
         self.hold, self.what, self._since = False, "", None
+        self.guard, self._g_since = False, None
         self.beside_t = {"left": -1e9, "right": -1e9}
 
     def update(self, now: float, boxes, side: str | None, v: float, route: bool = False) -> bool:
@@ -276,7 +277,10 @@ class SideHold:
         car came up in that lane; we touched it and kept steering into it for 1.5 s, its driver got out. Replayed over all route
         following since 2026-12-20 (2756 s): steering toward a vehicle beside us 69 s (2.5 %). Returns (stick, acting)."""
         c = self.cfg
-        side = "left" if st <= -c.guard_min_steer else "right" if st >= c.guard_min_steer else None
+        # Once it acts, any wish toward that side counts: the follower starts again from the 0 we sent, its next wish is only 0.12
+        # (v0.8.0-v0.10.1: 21 of 23 acts ended after 0.05 s, 2026-12-31 D422)
+        least = 1e-3 if self.guard else c.guard_min_steer
+        side = "left" if st <= -least else "right" if st >= least else None
         act = (side is not None and v >= c.max_v and now - self.beside_t[side] <= c.guard_seen_s and now >= self._g_pause)
         if act:
             self._g_since = self._g_since if self._g_since is not None else now
