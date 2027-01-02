@@ -693,6 +693,22 @@ class BlindBesideRoute:
         return self._held >= self.hold_s - 0.1
 
 
+def bend_watch(instr, beside_m: float | None, turn_m: float) -> tuple[bool, str | None]:
+    """What the announced instruction leaves to BendAway: (may it look, only at lines that leave to this side; None = both).
+
+    A spoken turn close ahead is the business of TurnAssist. "Keep left/right" is not: KeepAssist changes lanes, and without a lane in
+    sight it cannot. 2027-01-02, D435: "keep left, 0 m" stood there for 16 s of a left bend without visible markings, the rule was off all
+    the time, and openpilot drove straight on into a flower bed; D265 and D423 waited 1-1.5 s for the same reason. Only to its own side: a
+    line that goes the other way behind the fork is the next corner (D436, the same junction: openpilot was in its lane)."""
+    side = getattr(instr, "side", None)
+    if side not in ("left", "right"):
+        return True, None
+    near = instr.dist_m is None or instr.dist_m < turn_m
+    if getattr(instr, "kind", "") != "keep":
+        return not near, None
+    return True, side if near or keep_explains(side, beside_m) else None
+
+
 @dataclass
 class BendAway:
     """openpilot drives, sees no lane, and the GPS line bends away from where openpilot is going → hand over before the bend, not
@@ -703,11 +719,16 @@ class BendAway:
     of them it was 8 s later. On 24 pictures spread over all 255 about 19 were right, also most of those without that outcome
     (shoulder, grass, dirt road). D20: 18.4 s instead of 35.6 s, D21: 10.1 s instead of 33 s.
 
-    weak: it does see a line, but only one of the two well. 2026-12-19, D23: the road bent right, openpilot kept to the one line it
-    saw (0.2-0.5), crossed into the oncoming lanes and met a car; the GPS line was 0.5 m from its path 3 s before and 8 m off at
-    26.9 s, route following took over at 51 s. There the line must have been on openpilot's path just before and must leave at an
-    angle: a line a few lanes over on a motorway is no reason. 2.7 h with a line in sight: 28 hits, in 17 the car was >= 6 m
-    beside the line within 8 s, in none did openpilot take the bend itself (without these two conditions: 95 hits, many wrong).
+    "Where openpilot is going" is its own plan. Until 2027-01-02 it was the curvature it wants now, and that in real metres against a
+    line in map metres (3-5 times longer while driving): a car in the middle of a bend seemed to go straight on. Of 38 hand-overs read
+    again from 261 drives (D178-D441) 8 were not needed, openpilot was taking the bend (D315, D425: out of the bend, stop, three changes
+    of driver), and one more probably not (D424 at 131 s: it asked for 0.025 1/m, the bend needed 0.027). 8 others come 0.4-4 s earlier,
+    toward railings, grass and a flower bed, 6 come 0.4-0.9 s later; 6 are new, 4 of them under "keep left/right" (bend_watch).
+
+    Only without any lane in sight. Until 2027-01-02 one line of two was enough to hand over as well (2026-12-19, D23, when openpilot
+    could not steer below 14 km/h). All 7 live acts since D178, in pictures: openpilot was braking for a red light (D425, run over;
+    D438), was in its lane (D248, D441), was already in the wrong branch, and route following went for a tree or across the yellow line
+    (D284, D318); one right (D244), and there the last line was gone 0.5 s later.
 
     gentle: a line that leaves at a small angle lies beside us, it does not bend away. 2026-12-20, D80: 23 deg, 4.5 m, on a straight
     road 42 m before a spoken right turn -> route following, which knows no lights, drove 34 s (D74, D75: the same at 17-27 deg).
@@ -720,31 +741,38 @@ class BendAway:
     adds no hand-over, it makes 3 come 0.6-2.0 s earlier, all 3 real in the pictures (D160, the same junction on 12-23 01:21, a
     grass embankment on 12-20); none above 60 km/h."""
 
-    limit_m: float = BESIDE_M  # between the line and openpilot's path, 11 m ahead (8 m if the line ends before that)
+    # all lengths in metres of the minimap configuration (1.6-5.2 real ones, opbridge/mapscale.py)
+    limit_m: float = BESIDE_M  # between the line and openpilot's plan, 11 m ahead (8 m if the line ends before that)
     hold_s: float = 0.5
     min_mps: float = 0.8
     max_mps: float = 16.7  # 60 km/h (was 40 until D160)
-    turn_m: float = 15.0  # a spoken turn this close is the business of TurnAssist
-    weak_limit_m: float = 5.0
+    turn_m: float = 15.0  # (real metres) a spoken turn this close is the business of TurnAssist
     gentle_deg: float = 30.0  # the line's direction 5 -> 11 m ahead, seen from the car; below this ...
-    gentle_limit_m: float = 6.0  # ... it has to be this far off (no lane in sight)
-    near_m: float = 3.0  # "on openpilot's path" ...
-    near_s: float = 4.0  # ... at most this long ago
+    gentle_limit_m: float = 6.0  # ... it has to be this far off
     diff_m: float | None = None  # last reading, left positive
-    _near_t: float = -1e9
     _since: float | None = None
     _side: int = 0
     _read_t: float = -1e9
 
     @staticmethod
-    def apart(route_xy, curv_left: float) -> float | None:
-        """GPS line minus openpilot's path (m, left positive); None if the line cannot be read that far ahead."""
+    def apart(route_xy, plan, curv_left: float, k: float) -> float | None:
+        """GPS line minus openpilot's plan (map metres, left positive); None if the line cannot be read that far ahead.
+        plan: (x, y left positive) in real metres or None; curv_left: curvature openpilot wants now (1/m); k: real metres per map metre.
+        A plan that ends before the place looked at (slow, or about to stop) swings about at its end (9 wrong hits in 261 drives with its
+        last point): then the curvature."""
         if route_xy is None or len(route_xy) < 2:
             return None
         p = np.asarray(route_xy, float)
         p = p[np.argsort(p[:, 0])]
         x = next((x for x in (11.0, 8.0) if p[-1, 0] >= x), None)
-        return line_beside(route_xy) if x is None else float(np.interp(x, p[:, 0], p[:, 1])) - 0.5 * curv_left * x * x
+        if x is None:
+            return line_beside(route_xy)
+        ours = 0.5 * curv_left * k * x * x
+        if plan is not None and len(plan[0]) > 2:
+            n = int(np.argmax(plan[0])) + 1  # a plan that turns more than 90 deg comes back
+            if plan[0][n - 1] >= x * k:
+                ours = float(np.interp(x * k, plan[0][:n], plan[1][:n])) / k
+        return float(np.interp(x, p[:, 0], p[:, 1])) - ours
 
     @staticmethod
     def direction(route_xy) -> float | None:
@@ -756,28 +784,25 @@ class BendAway:
         y5, y11 = np.interp([5.0, 11.0], p[:, 0], p[:, 1])
         return abs(math.degrees(math.atan2(y11 - y5, 6.0)))
 
-    def update(self, read_t: float, route_xy, curv_left: float, v: float, blind: bool, weak: bool = False) -> bool:
-        """read_t, blind: as in BlindBesideRoute; curv_left: curvature openpilot wants (1/m, left positive); weak: as blind, but one
-        line of the lane is in sight. True = hand over now."""
+    def update(self, read_t: float, route_xy, plan, curv_left: float, k: float, v: float, blind: bool, only: str | None = None) -> bool:
+        """read_t, blind: as in BlindBesideRoute; plan, curv_left, k: as in apart(); only: count only a line that leaves to this side
+        (bend_watch). True = hand over now."""
         dt, fresh = read_t - self._read_t, read_t != self._read_t
         self._read_t = read_t
         if fresh:
-            self.diff_m = self.apart(route_xy, curv_left)
-            if self.diff_m is not None and abs(self.diff_m) < self.near_m:
-                self._near_t = read_t
-        if not (blind or weak) or not self.min_mps <= v <= self.max_mps:
+            self.diff_m = self.apart(route_xy, plan, curv_left, k)
+        if not blind or not self.min_mps <= v <= self.max_mps:
             self._since = None
             return False
         if not fresh:
             return False
         y, limit = self.diff_m, self.limit_m
-        if not blind:
-            leaving = read_t - self._near_t <= self.near_s and route_shift(route_xy) is None
-            limit = self.weak_limit_m if leaving else math.inf
-        elif y is not None:
+        if y is not None:
             deg = self.direction(route_xy)
             limit = self.gentle_limit_m if deg is not None and deg < self.gentle_deg else limit
         side = 0 if y is None or abs(y) < limit else (1 if y > 0 else -1)
+        if only is not None and side != (1 if only == "left" else -1):
+            side = 0
         if side == 0 or side != self._side or dt > 1.6 or self._since is None:
             self._since = read_t if side else None
             self._side = side

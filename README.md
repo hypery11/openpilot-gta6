@@ -136,12 +136,12 @@ Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0).
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 257 recorded test drives on openpilot 1.0 (23 December 2026 to 2 January 2027): **207 reached the destination (81%)**. Read it with
+- 258 recorded test drives on openpilot 1.0 (23 December 2026 to 3 January 2027): **207 reached the destination (80%)**. Read it with
   care: these are short drives (median about 1 km), mostly on marked highways in one country area, and routes through places
   known to go wrong were avoided. It is not a success rate for the whole map.
-- **Outside that area it is much worse: 11 of 19 arrived** (city, suburbs and motorways, most of them with a lifted pickup;
-  part of the 257). Three of the eleven arrivals were short drives on one stretch of city motorway, made to try lane changes;
-  without them it is 8 of 16. Three times the car got left of the yellow center line, and once it ran into a motorcyclist ahead
+- **Outside that area it is much worse: 11 of 20 arrived** (city, suburbs and motorways, most of them with a lifted pickup;
+  part of the 258). Three of the eleven arrivals were short drives on one stretch of city motorway, made to try lane changes;
+  without them it is 8 of 17. Three times the car got left of the yellow center line, and once it ran into a motorcyclist ahead
   (see v0.11 below). Three more attempts are not counted:
   one was cut short after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
   parked the car on a lane line in a bend with roadworks: openpilot saw no lane there and the car left the road after 17
@@ -202,6 +202,10 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   car, they count as red for 674 seconds instead of 960. Of 94 stops at real lights one gets shorter, and there the old version had
   waited for the wrong lamp. The limit was chosen on these same recordings. Tried live once, at a large light by day: it waited 14
   seconds and left about 1.5 seconds after green.
+- Since v0.11.2 the change from openpilot to the GPS line, where no lane is in sight, is decided by openpilot's own planned path. Before,
+  it came 16 seconds too late in one drive, which ended in a flower bed. Played over 261 recorded drives, 8 of the old 38 changes
+  were not needed and are gone; 8 come earlier (0.4 to 4 seconds), 6 come 0.4 to 0.9 seconds later, and 6 are new. Live there was
+  one drive: one of its three changes is new, and it kept the car from rolling on towards an oncoming truck.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can still mistake a distant red lamp, a stop sign or the signals of a

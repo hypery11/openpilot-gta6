@@ -73,11 +73,16 @@ class Ocr:
         self.n = 0
         self.proc: subprocess.Popen | None = None
         self.cold = True
+        # 2027-01-02: after 17 days without a restart macOS could not load the current model any more (neural engine; its own photo analysis
+        # failed the same way): 15 s for the first picture, then an error for every other one. The older model still worked, and it reads
+        # the game's menus as well (94 of 99 stored map pictures, the current one 164 of 174).
+        self.revision2 = os.environ.get("OPGTA6_OCR_REVISION") == "2"
         self._start()
-        self.read(_warm_up_picture())  # load the Vision model
+        for _ in range(2):  # load the Vision model; two pictures: the broken one still read the first
+            self.read(_warm_up_picture())
 
     def _start(self) -> None:
-        self.proc = subprocess.Popen([str(ensure_binary()), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen([str(ensure_binary()), "--serve", *(["--revision2"] if self.revision2 else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.cold = True
 
@@ -124,14 +129,20 @@ class Ocr:
             arr = json.loads(line)
             # Only text proves that the recognizer is loaded. 2026-12-20: warmed up with a black picture, the first real one took
             # more than 3 s -> killed -> cold again, and a crop without text ended "cold" each time: nothing was read for good
-            self.cold = self.cold and not arr
+            self.cold = self.cold and not (isinstance(arr, list) and arr)
         except (OSError, ValueError, TimeoutError):
             if self.proc is not None:
                 self.proc.kill()
             self.proc = None
             return []
-        if not isinstance(arr, list):
-            return []
+        if not isinstance(arr, list):  # {"error": ...}: not the same as "no text there"
+            if self.revision2:
+                return []
+            print(f"[ocr] {arr.get('error')} -> older recognition model from here on", file=sys.stderr, flush=True)
+            self.revision2 = True
+            self.proc.kill()
+            self._start()
+            return self.read(bgr, roi)
         cw, ch = (c1 - c0) / w, (r1 - r0) / h
         out = []
         for o in arr:

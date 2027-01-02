@@ -2,16 +2,24 @@
 import numpy as np
 import pytest
 
-from opbridge.supervisor import BendAway
+from opbridge.supervisor import BendAway, bend_watch
 
 BEND = [(float(x), 0.0 if x < 4 else 0.12 * (x - 4) ** 2) for x in range(15)]  # 5.9 m to the left at 11 m
 STRAIGHT = [(float(x), 0.2) for x in range(20)]
+K = 3.5  # real metres per metre of the minimap at about 30 km/h (opbridge/mapscale.py)
 
 
-def _run(line, curv=0.0, v=4.0, blind=True, n=12, step=0.25):
+def _plan(curv=0.0, end=80.0):
+    """openpilot's plan in real metres, left positive: a bend of this curvature, `end` metres long"""
+    x = np.linspace(0.0, end, 33)
+    return x, 0.5 * curv * x * x
+
+
+def _run(line, curv=0.0, v=4.0, blind=True, n=12, step=0.25, k=K, plan=None, only=None):
     """-> index of the reading at which route following takes over"""
     rule = BendAway()
-    return next((i for i in range(n) if rule.update(100.0 + i * step, line(i) if callable(line) else line, curv, v, blind)), None)
+    plan = _plan(curv) if plan is None else plan
+    return next((i for i in range(n) if rule.update(100.0 + i * step, line(i) if callable(line) else line, plan, curv, k, v, blind, only)), None)
 
 
 def test_hands_over_half_a_second_after_the_bend_shows():
@@ -21,7 +29,7 @@ def test_hands_over_half_a_second_after_the_bend_shows():
 
 @pytest.mark.parametrize("kw", [
     dict(line=STRAIGHT),
-    dict(line=BEND, curv=2 * 5.9 / 121),  # openpilot takes the bend itself
+    dict(line=BEND, curv=2 * 5.9 / (121 * K)),  # openpilot takes the bend itself
     dict(line=BEND, blind=False),  # a lane is in sight, or a turn is in progress
     dict(line=BEND, v=0.3),  # standing: nothing happens yet
     dict(line=BEND, v=17.5),  # above 60 km/h
@@ -41,49 +49,69 @@ def test_hands_over_at_junction_speed_too():
 
 def test_one_reading_seen_many_times_is_one_reading():
     rule = BendAway()
-    assert not any(rule.update(100.0, BEND, 0.0, 4.0, True) for _ in range(200))
+    assert not any(rule.update(100.0, BEND, _plan(), 0.0, K, 4.0, True) for _ in range(200))
 
 
 def test_a_line_that_leaves_to_the_side_counts_too():
-    assert BendAway.apart([(0.0, 0.0), (0.5, 3.0), (2.0, 9.0)], 0.0) == pytest.approx(9.0)
-    assert BendAway.apart(np.array(STRAIGHT), 0.0) == pytest.approx(0.2)
+    assert BendAway.apart([(0.0, 0.0), (0.5, 3.0), (2.0, 9.0)], _plan(), 0.0, K) == pytest.approx(9.0)
+    assert BendAway.apart(np.array(STRAIGHT), _plan(), 0.0, K) == pytest.approx(0.2)
 
 
-LEAVING = [[(float(x), -k * 0.02 * x * x) for x in range(15)] for k in range(0, 8)]  # 0, 2.4, 4.8, 7.3 ... m to the right at 11 m
+def test_the_plan_is_in_real_metres_and_the_line_in_map_metres():
+    """2026-12-31, D425 at 76 s: openpilot was in the bend, its plan 13.8 m to the left 41 m ahead; read as map metres with the curvature
+    (0.0138) that was 0.8 m, the line 6.3 m to the left "bent away", and route following took the car out of the bend"""
+    line = [(0.0, 0.0), (5.0, 1.0), (11.0, 6.3), (14.0, 9.0)]
+    x = np.linspace(0.0, 77.0, 33)
+    plan = (x, 13.8 * (x / 41.0) ** 2)
+    assert BendAway.apart(line, plan, 0.0138, 3.73) == pytest.approx(2.6, abs=0.1)
+    assert _run(line, curv=0.0138, plan=plan, k=3.73) is None
 
 
-def _weak(lines, weak=True, step=0.25, **kw):
-    rule = BendAway(**kw)
-    return next((i for i, p in enumerate(lines) if rule.update(100.0 + i * step, p, 0.0, 6.0, False, weak)), None)
+def test_a_plan_that_goes_the_other_way_counts():
+    """2026-12-31, D429: the line to the left, the plan straight on over the edge of the ramp"""
+    line = _shape(0.6, 1.6, 3.4, 3.2, 3.0)
+    assert _run(line) is None
+    assert _run(line, curv=-0.02) == 2
 
 
-def test_one_weak_line_and_the_gps_line_leaves_our_path():
-    """2026-12-19, D23: into the oncoming lanes with one line at 0.2-0.5"""
-    assert _weak(LEAVING) == 5  # beyond 5 m from reading 3 on, half a second later
+def test_a_short_plan_goes_on_with_the_curvature():
+    """Plans that end before the place looked at (slow, or about to stop) swing about at their end: 9 wrong hand-overs in 261 drives"""
+    wild = np.linspace(0.0, 20.0, 33)
+    assert BendAway.apart(STRAIGHT, (wild, -0.1 * wild**2), 0.0, K) == pytest.approx(0.2)
+    assert BendAway.apart(STRAIGHT, (wild, 0.0 * wild), 0.01, K) == pytest.approx(0.2 - 0.5 * 0.01 * K * 121)
+    assert BendAway.apart(STRAIGHT, None, 0.0, K) == pytest.approx(0.2)  # no plan yet
+    back = np.concatenate([np.linspace(0.0, 45.0, 20), np.linspace(44.0, 30.0, 13)])  # turns more than 90 deg
+    assert BendAway.apart(STRAIGHT, (back, 0.1 * np.arange(33.0)), 0.0, K) == pytest.approx(0.2 - 0.1 * 38.5 / 45.0 * 19 / K)
 
 
-def test_weak_needs_a_line_that_was_ours_just_before():
-    assert _weak([LEAVING[5]] * 20) is None  # never on our path
-    assert _weak(LEAVING[:2] + [LEAVING[2]] * 18 + LEAVING[3:]) is None  # 4.5 s ago
+def test_keep_left_covers_only_the_next_corner():
+    """"Keep left, 0 m": a line that leaves to the left is the road openpilot misses (2027-01-02, D435: 16 s too late, into a flower bed),
+    one that goes right is the corner after it (D436, same junction: openpilot was in its lane)"""
+    assert _run(BEND, only="left") == 2
+    assert _run([(x, -y) for x, y in BEND], only="left") is None
+    assert _run([(x, -y) for x, y in BEND], only="right") == 2
 
 
-def test_weak_ignores_a_line_a_few_lanes_over():
-    parallel = [(float(x), -6.0) for x in range(15)]
-    assert _weak([LEAVING[0]] * 3 + [parallel] * 10) is None
-    assert _run(parallel) == 2  # without any lane in sight it still counts
+class Instr:
+    def __init__(self, kind, side, dist_m):
+        self.kind, self.side, self.dist_m = kind, side, dist_m
 
 
-def test_weak_off_means_off():
-    assert _weak(LEAVING, weak=False) is None
-
-
-def test_the_line_is_followed_while_the_lane_is_in_sight():
-    """on our path while both lines were seen, then one fades: counts from the first weak reading"""
-    rule = BendAway()
-    for i in range(8):
-        assert not rule.update(100.0 + i * 0.25, LEAVING[0], 0.0, 6.0, False, False)
-    out = [rule.update(102.0 + i * 0.25, LEAVING[5], 0.0, 6.0, False, True) for i in range(4)]
-    assert out == [False, False, True, True]
+@pytest.mark.parametrize("instr, beside, want", [
+    (None, 0.0, (True, None)),
+    (Instr("turn", "left", 12.0), 0.0, (False, None)),  # the business of TurnAssist
+    (Instr("turn", "left", None), 0.0, (False, None)),
+    (Instr("turn", "left", 29.0), 0.0, (True, None)),  # the road may bend before the turn (D21, D202)
+    (Instr("keep", "left", 0.0), 0.5, (True, "left")),  # D435
+    (Instr("keep", "left", None), 0.5, (True, "left")),
+    (Instr("keep", "left", 0.0), -5.0, (True, "left")),
+    (Instr("keep", "left", 60.0), 0.5, (True, "left")),
+    (Instr("keep", "right", 81.0), 3.0, (True, None)),  # D284: the line on the side nobody asked for, the fork still far
+    (Instr("other", "left", 138.0), 0.0, (True, None)),
+])
+def test_what_an_announcement_leaves_to_the_rule(instr, beside, want):
+    """-> (the rule may look, only at lines that leave to this side)"""
+    assert bend_watch(instr, beside, BendAway.turn_m) == want
 
 
 def _shape(*y):

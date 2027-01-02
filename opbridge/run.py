@@ -89,6 +89,7 @@ from opbridge.supervisor import (  # noqa: E402
     StoppedNoLane,
     StopWish,
     YellowAndLine,
+    bend_watch,
     line_beside,
     route_shift,
     keep_explains,
@@ -453,7 +454,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.ww_uturn_said = False  # already printed "wrong-way but route behind → turn around"
         self.ww_behind: bool | None = None  # route behind us at the first route reading after the yellow-line latch (None = not yet)
         self.lane_any_t = -1e9  # last time openpilot saw at least one of the two lines of our lane
-        self.weaker_line: deque = deque()  # (t, probability of the less certain of the two) over the last second
         self.lane_seen_t = -1e9  # last time openpilot could see lane lines (wrong-way verdicts only count on marked roads)
         self.lane_one_t = -1e9  # last time one line of our lane had been seen steadily (only lifts the unmarked speed cap)
         self.steady_line = SteadyLine()
@@ -1075,21 +1075,19 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
                       "not on our road -> route following takes over", flush=True)
             # the same, before it happens: the line bends away and openpilot goes straight on (2026-12-19, D20, D21)
             md = self.sm["modelV2"]
-            soon = ti is not None and ti[1] is not None and now - ti[0] < 3.0 and getattr(ti[1], "side", None) in ("left", "right") \
-                and (ti[1].dist_m is None or ti[1].dist_m < self.bend_away.turn_m)
+            look, only = bend_watch(ti[1] if ti is not None and now - ti[0] < 3.0 else None, by, self.bend_away.turn_m)
             # also while a turn further on is announced: in D21 the road bent right 30 m before the left turn
             approach = self.turn is not None and self.turn.phase == "approach"
-            ours = bool(sd.active) and (approach or not turning) and not exiting and not soon and not self.lost_lane_latched
-            blind = now - self.lane_any_t > 1.0
-            weak = len(self.weaker_line) > 0 and float(np.median([p for _, p in self.weaker_line])) < 0.25
-            if self.bend_away.update(rt, rxy if now - rt < 1.0 else None, -float(md.action.desiredCurvature), v,
-                                     ours and blind, ours and weak):
+            soon = ti is not None and ti[1] is not None and now - ti[0] < 3.0 and getattr(ti[1], "side", None) in ("left", "right") \
+                and (ti[1].dist_m is None or ti[1].dist_m < self.bend_away.turn_m)
+            blind = bool(sd.active) and (approach or not turning) and look and not self.lost_lane_latched and now - self.lane_any_t > 1.0
+            if self.bend_away.update(rt, rxy if now - rt < 1.0 else None, (list(md.position.x), [-y for y in md.position.y]),
+                                     -float(md.action.desiredCurvature), self.map_scale.k, v, blind, only):
                 if approach:
                     self.turn.cancel(now, "the road bends before the turn")
                 self.lost_lane_latched = self.side_off = True
                 self.line_samples.clear()
-                print(f"[opbridge] {'no lane' if blind else 'only one line'} in sight and the GPS line bends "
-                      f"{abs(self.bend_away.diff_m):.1f} m to the "
+                print(f"[opbridge] no lane in sight and the GPS line bends {abs(self.bend_away.diff_m):.1f} m to the "
                       f"{'left' if self.bend_away.diff_m > 0 else 'right'} of openpilot's path -> route following takes over", flush=True)
             # vehicles come towards us on our right = wrong carriageway; needs neither a GPS line nor a yellow line (2026-12-19,
             # D15: 90 s against the traffic and up a motorway ramp)
@@ -1127,10 +1125,6 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             if len(mdl.laneLineProbs) == 4:
                 if self.steady_line.update(now, mdl.laneLineProbs[1], mdl.laneLineProbs[2]):  # lifts the unmarked cap (D156)
                     self.lane_one_t = now
-            if len(mdl.laneLineProbs) == 4:
-                self.weaker_line.append((now, float(min(mdl.laneLineProbs[1], mdl.laneLineProbs[2]))))
-            while self.weaker_line and now - self.weaker_line[0][0] > 1.0:
-                self.weaker_line.popleft()
             # only trusted on marked roads (openpilot saw lane lines in the last 3 s): on dirt roads and in woods, lit
             # leaves and tree trunks get taken for yellow lines (2026-11-20
             # run 6: false wrong-way on a dirt road → drove right into the woods)

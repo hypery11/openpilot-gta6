@@ -5,6 +5,7 @@
 // Usage:
 //   tools/bin/ocr_text a.png b.jpg        prints one JSON line per image: [{"text":…, "conf":…, "box":[x0,y0,x1,y1]}, …]
 //   tools/bin/ocr_text --serve            reads one image path per line from stdin and answers each with one JSON line (for a long-running Python process)
+//   --revision2                           the older recognition model; works when macOS cannot load the current one (see tools/ocr.py)
 //   --fast                                fast mode (inaccurate, reads almost no Chinese; default is accurate)
 // box is in normalized coordinates with a top-left origin (same as OpenCV).
 
@@ -14,11 +15,13 @@ import CoreImage
 
 var fast = false
 var serve = false
+var revision2 = false
 var paths: [String] = []
 for a in CommandLine.arguments.dropFirst() {
     switch a {
     case "--fast": fast = true
     case "--serve": serve = true
+    case "--revision2": revision2 = true
     default: paths.append(a)
     }
 }
@@ -29,6 +32,7 @@ func recognize(_ path: String) -> String {
         return "{\"error\":\"unreadable\"}"
     }
     let req = VNRecognizeTextRequest()
+    if revision2 { req.revision = VNRecognizeTextRequestRevision2 }
     req.recognitionLevel = fast ? .fast : .accurate
     req.recognitionLanguages = ["zh-Hant", "en-US"]
     req.usesLanguageCorrection = true
