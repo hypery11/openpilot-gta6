@@ -33,3 +33,15 @@ def test_the_next_light_gets_the_full_time():
     _, t = _stand(h, t, 5, accel=1.0, v=5.0)
     held, _ = _stand(h, t, 50)
     assert held > 49 and not h.given_up
+
+
+def test_rolling_before_our_first_throttle_is_not_driving():
+    """2027-01-02, D433: the car rolled out at up to 10 km/h before openpilot had it. It counted as driven: 60 s instead of 35, no look for a junction on the minimap
+    (there was none for 250 m), no count of the vehicles that drove past."""
+    h = RedHold()
+    h.update(99.0, 2.7, False, False, 0.0, -1e9, False, ours=False)
+    assert not h.driven
+    held, _ = _stand(h, 100.0, 90)
+    assert 34 < held < 36
+    h.update(200.0, 5.0, True, False, 0.0, -1e9, False, ours=True)
+    assert h.driven

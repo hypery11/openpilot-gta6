@@ -122,12 +122,6 @@ def night_gamma_for(path: Path, gamma: float | None) -> float:
     return gamma if gamma is not None else 1.0 if path.stem == LARGE else 0.6
 
 
-def small_model(model_dir: Path = MODEL_DIR) -> Path | None:
-    """For the many enlarged pieces around red lamps (ObjectDetector.detect_lights)."""
-    p = model_dir / f"{SMALL}.mlpackage"
-    return p if p.exists() else None
-
-
 def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """(N,4) × (M,4) xyxy → (N,M) IoU."""
     if len(a) == 0 or len(b) == 0:
@@ -203,9 +197,7 @@ class ObjectDetector:
         self._geom: tuple | None = None
         self._canvas = np.full((self.in_h, self.in_w, 3), self.cfg.pad_value, np.uint8)
         self.worker = CoreMLWorker(str(path), self.cfg.compute_units)
-        # loaded here and not at the first red light: that would take the emergency brake's eyes away for more than a second
-        small = small_model() if path.stem == LARGE else None
-        self.small = ObjectDetector(small, compute_units=self.cfg.compute_units) if small is not None else None
+        self.large = path.stem == LARGE
 
     # ------------------------------------------------------------ config
     def _set_classes(self) -> None:
@@ -306,11 +298,15 @@ class ObjectDetector:
         return self.process(bgr).detections
 
     def detect_lights(self, bgr: np.ndarray, conf: float = 0.05) -> list[Detection]:
-        """Traffic lights only, down to a low confidence: opbridge/redlight.py asks about an enlarged piece around a red lamp.
+        """Traffic lights only, down to a low confidence. With the small model opbridge/redlight.py asks about enlarged pieces
+        around red lamps, up to 24 per look; redlight.MIN_CONF was measured with it."""
+        return self._lights_only(conf, lambda: self.detect(bgr))
 
-        Always the small model: up to 24 pieces per look, and redlight.MIN_CONF was measured with it."""
-        if self.small is not None:
-            return self.small.detect_lights(bgr, conf)
+    def lights(self, conf: float = 0.05) -> list[Detection]:
+        """Traffic lights down to a low confidence in the picture looked at last, without looking again."""
+        return self._lights_only(conf, lambda: self.postprocess(self._out))
+
+    def _lights_only(self, conf: float, run) -> list[Detection]:
         thr, low = self._thr, self._min_thr
         self._thr = np.full_like(thr, np.inf)
         for cid, name in self.names.items():
@@ -318,7 +314,7 @@ class ObjectDetector:
                 self._thr[int(cid)] = conf
         self._min_thr = conf
         try:
-            return self.detect(bgr)
+            return run()
         finally:
             self._thr, self._min_thr = thr, low
 
@@ -326,7 +322,7 @@ class ObjectDetector:
         t0 = time.perf_counter()
         x = self.preprocess(bgr)
         t1 = time.perf_counter()
-        out = self.infer(x)
+        out = self._out = self.infer(x)
         t2 = time.perf_counter()
         dets = self.postprocess(out)
         t3 = time.perf_counter()

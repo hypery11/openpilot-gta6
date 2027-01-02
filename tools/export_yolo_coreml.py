@@ -1,5 +1,4 @@
-"""Export Ultralytics YOLO to Core ML (FP16 ML Program): without options the two the bridge uses, yolo26m at 544x960 (everything on
-the road) and yolo26n at 384x640 (enlarged pieces around red lamps).
+"""Export Ultralytics YOLO to Core ML (FP16 ML Program): without options the one the bridge uses, yolo26m at 544x960.
 
 Usage (ultralytics/torch are needed only for the export; at runtime only coremltools is used):
 
@@ -34,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "yolo"
-DEFAULT = (("yolo26m", (544, 960)), ("auto", (384, 640)))  # opgta6/vision/detector.py: LARGE, SMALL
+DEFAULT = ("yolo26m", (544, 960))  # opgta6/vision/detector.py: LARGE
 REEXEC_ENV = "OPGTA6_EXPORT_REEXEC"
 PINS = {"torch": "2.15.0", "ultralytics": "8.4.215", "numpy": "2.3.5"}
 
@@ -131,7 +130,7 @@ def _prepare(model, imgsz: tuple[int, int], max_det: int, end2end: bool):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="auto", help="one model, e.g. yolo26n; auto (default) = the two the bridge uses")
+    ap.add_argument("--model", default="auto", help="e.g. yolo26n; auto (default) = the one the bridge uses")
     ap.add_argument("--imgsz", type=int, nargs=2, default=None, metavar=("H", "W"), help="input height width (multiples of 32); default 384 640")
     ap.add_argument("--max-det", type=int, default=100, help="top-k count of the end-to-end head")
     ap.add_argument("--raw", action="store_true", help="output raw predictions (NMS at runtime) even if the model has an end-to-end head")
@@ -144,8 +143,7 @@ def main() -> int:
     if not _pinned() and not os.environ.get(REEXEC_ENV):
         _reexec_pinned()
     if args.model == "auto" and not (args.imgsz or args.name or args.raw):
-        for model, size in DEFAULT:
-            _export(args, model, *size)
+        _export(args, DEFAULT[0], *DEFAULT[1])
     else:
         _export(args, args.model, *(args.imgsz or (384, 640)))
     return 0

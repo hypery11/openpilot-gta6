@@ -32,10 +32,10 @@ fi
 say "Downloading the openpilot driving model"
 uv run python tools/fetch_openpilot_model.py || echo "(openpilot model download failed; re-run tools/fetch_openpilot_model.py later)"
 
-if [[ -d models/yolo/yolo26m_544x960.mlpackage && -d models/yolo/yolo26n_384x640.mlpackage ]]; then
-  say "YOLO Core ML models already exist, skipping export"
+if [[ -d models/yolo/yolo26m_544x960.mlpackage ]]; then
+  say "YOLO Core ML model already exists, skipping export"
 else
-  say "Exporting the YOLO Core ML models (downloads PyTorch and ultralytics, about 1 GB; you can also copy models/yolo/ from another Mac)"
+  say "Exporting the YOLO Core ML model (downloads PyTorch and ultralytics, about 1 GB; you can also copy models/yolo/ from another Mac)"
   uv run python tools/export_yolo_coreml.py || echo "(YOLO export failed: openpilot will not engage without it, because nothing would brake for obstacles. Run this again later: uv run python tools/export_yolo_coreml.py)"
 fi
 

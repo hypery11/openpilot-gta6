@@ -8,7 +8,7 @@ import time
 import numpy as np
 import pytest
 
-from opgta6.vision.detector import ObjectDetector, find_model, small_model
+from opgta6.vision.detector import MODEL_DIR, SMALL, ObjectDetector, find_model
 
 needs_model = pytest.mark.skipif(find_model() is None, reason="no Core ML model in models/yolo (run tools/export_yolo_coreml.py first)")
 IMG = np.random.default_rng(0).integers(60, 200, (1080, 1920, 3), dtype=np.uint8)
@@ -20,7 +20,8 @@ def live():
 
 
 def _quick():
-    return ObjectDetector(small_model() or find_model())
+    p = MODEL_DIR / f"{SMALL}.mlpackage"
+    return ObjectDetector(p if p.exists() else find_model())
 
 
 def _gone(pid, s=5.0):

@@ -9,7 +9,7 @@ import queue
 import time
 import cv2
 from opbridge.aeb import AebConfig, Cam as AebCam, obstacles as aeb_obstacles, own_box, own_car_lengths, whole_ego
-from opbridge.redlight import EVERY_S, MIN_CONF, red_light, still_red
+from opbridge.redlight import EVERY_S, find_red, still_red
 from opbridge.supervisor import VEH_PASSING, PassingTraffic
 from opbridge.egocar import car_box, door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
 from opbridge.egocar import fmt as fmt_rect
@@ -44,7 +44,7 @@ class VisionMixin:
 
                         det = ObjectDetector(conf=0.25)
                     print(f"[opbridge] detector: {det.model_path.stem}"
-                          + ("" if det.small is not None else " (the small one, it sees people and motorbikes late: "
+                          + ("" if det.large else " (the small one, it sees people and motorbikes late: "
                              "run uv run python tools/export_yolo_coreml.py)"), flush=True)
                 dets = det.detect(bgr)
             except Exception as e:  # noqa: BLE001
@@ -75,7 +75,7 @@ class VisionMixin:
                 self.passing.update(t, boxes)
             elif self.passing.tracks or self.passing.passes:
                 self.passing.reset()
-            if self.want_light and time.monotonic() - light_t > EVERY_S:  # only while standing: AEB can wait 20 ms there
+            if self.want_light and time.monotonic() - light_t > EVERY_S:  # the small detector takes up to 62 ms, the large one nothing: it has just looked
                 light_t = time.monotonic()
                 if self.side_road is not None and not self.red_hold.driven:
                     try:
@@ -93,15 +93,17 @@ class VisionMixin:
                         self.green_until = max(self.green_until, light_t + green_s)
                         self.red_light_t, self.red_lamp = -1e9, None
                     if light_t > self.green_until:
-                        conf, lamp = red_light(bgr, det.detect_lights)
+                        conf, lamp = find_red(bgr, det)
                         known = self.red_lamp  # cleared by the main loop as soon as the car moves
                         self.red_conf, self.red_by_colour = conf, False
-                        if conf >= MIN_CONF:
+                        if lamp is not None:
                             self.red_light_t, self.red_lamp = light_t, lamp
                         elif known is not None and still_red(bgr, known):
                             self.red_light_t, self.red_by_colour = light_t, True
-                except Exception:  # noqa: BLE001  a broken light check must not take AEB down
-                    pass
+                except Exception as e:  # noqa: BLE001  a broken light check must not take AEB down
+                    if not self.light_failed:
+                        print(f"[opbridge] the red-light check failed ({e}): red lights do not count", flush=True)
+                    self.light_failed = True
             # Traffic cones / construction barriers (YOLO has no such class): color-detected boxes go only to AEB and
             # the HUD, not to the ego-car or on-foot logic
             cones = []

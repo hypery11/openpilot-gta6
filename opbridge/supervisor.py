@@ -221,16 +221,17 @@ class RedHold:
 
     @property
     def driven(self) -> bool:
-        """The car has driven (faster than again_mps) since the start."""
+        """The car has driven (faster than again_mps) since the start, and not only rolled out before we had it: 2027-01-02, D433 did at
+        up to 10 km/h, and stood 60 s for a far light on a road without a junction."""
         return self._driven
 
     def update(self, now: float, v: float, driving: bool, waits: bool, accel: float, red_t: float, lead_off: bool,
-               passes: int = 0) -> bool:
+               passes: int = 0, ours: bool = True) -> bool:
         """driving: openpilot has the pedals. waits / accel: the model wants to stay stopped / its acceleration. red_t: when a red
         light was last seen. lead_off: the car ahead drives off: close up behind it, the model stops again at the line.
-        passes: vehicles that drove past us and on ahead during this hold (PassingTraffic)."""
+        passes: vehicles that drove past us and on ahead during this hold (PassingTraffic). ours: we have given throttle before."""
         if v > self.again_mps:
-            self._given_up, self._held, self._driven = False, 0.0, True
+            self._given_up, self._held, self._driven = False, 0.0, self._driven or ours
         red = now - red_t < self.red_fresh_s
         if not self.holding:
             if driving and v < self.stand_mps and waits and red and not lead_off and not self._given_up:

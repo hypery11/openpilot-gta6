@@ -506,6 +506,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.stands = StandsUnderBrake()  # braked long enough to be standing: no L2, it would reverse
         self.stop_wish = StopWish()  # openpilot is braking to a stop before a turn: the turn waits
         self.red_hold = RedHold()  # openpilot has stopped at a red light: no throttle
+        self.gas_given = False  # we have pressed the throttle since the start
         self.passing = PassingTraffic()  # vehicles driving past us during a start hold (vision thread)
         # before the first drive: does a road join ours ahead on the minimap? Without a junction no red spot is our light
         self.side_road = None if self.nav_minimap is None else SideRoad(self.nav_minimap, SCALE[0])
@@ -513,6 +514,7 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
         self.start_place = StartPlace(S["ego_finder"])  # our car's place before it was measured driving (on-foot check)
         self.want_light = False  # the vision thread looks for a red light
         self.red_light_t = -1e9  # when it last saw one
+        self.light_failed = False  # the check raised an error: said once
         self.green_light = GreenLight()
         self.green_until = -1e9  # our light is green: until then no red lamp counts
         self.red_lamp = None  # ... and where in the picture, while the car stands
@@ -939,10 +941,11 @@ class GTA6Bridge(CameraMixin, VisionMixin, NavMixin, CalibMixin, GatesMixin, Stu
             lo = self.sm["radarState"].leadOne
             was_red = self.red_hold.holding
             red_t = self._red_seen_t()
+            self.gas_given = self.gas_given or self.out[1] > 0.0
             if now >= self.escape_stop_until and self.red_hold.update(now, v, bool(sd.active) and not self.gas_override and not self.recovery.active, self._model_waits(v),
                                     float(self.sm["modelV2"].action.desiredAcceleration), red_t,
                                     bool(lo.present) and float(lo.dRel) < 40.0 and float(lo.vLead) > 1.5,
-                                    self.passing.count()) != was_red:
+                                    self.passing.count(), self.gas_given) != was_red:
                 print("[opbridge] " + ("red light: staying stopped" if not was_red else "red light: released"
                                        + (f" ({self.red_hold.why})" if self.red_hold.why else "")), flush=True)
             rxv = self.route_xy

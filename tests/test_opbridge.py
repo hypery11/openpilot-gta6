@@ -861,7 +861,7 @@ def test_on_foot_on_saved_motorcycle_frame():
 
     root = Path(__file__).resolve().parents[1]
     im = game_frame("riding_motorcycle.jpg")
-    det = ObjectDetector(str(require_file(root / "models/yolo/yolo26n_384x640.mlpackage", "YOLO model (scripts/setup_mac.sh)")))
+    det = ObjectDetector(str(require_file(root / "models/yolo/yolo26m_544x960.mlpackage", "YOLO model (scripts/setup_mac.sh)")))
     assert not on_foot(det.detect(im), im.shape[1], im.shape[0])
 
 

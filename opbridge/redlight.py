@@ -2,8 +2,9 @@
 where openpilot has stopped: it follows the GPS line and knows nothing about lights.
 
 2026-12-20 (D79): openpilot stopped at a red light, saw no lane lines inside the junction, was disengaged for that, and route
-following drove through the red light. By day such a lamp is about 10 x 8 px of a 1920 px picture: YOLO on the whole picture does
-not see it, so the colour proposes and YOLO confirms on an enlarged piece around it."""
+following drove through the red light. By day such a lamp is about 10 x 8 px of a 1920 px picture. The large detector finds the
+light around it in the whole picture (red_signal). The small one does not: the colour proposes and it confirms on an enlarged
+piece around the lamp (red_light), which takes two of three tower lamps, tail lights and signs for a light."""
 from __future__ import annotations
 
 from collections import deque
@@ -23,7 +24,11 @@ HEALTH_BAR = (340, 70)  # px at 1920 wide, upper left corner: red, taken for a l
 # 2026-12-20, 17 stops looked at by eye, 5 pictures each: red lights 0.14-0.63 (21 of 25 pictures), no light by day always 0.
 # At night aircraft warning lamps, red hands for pedestrians and tail lights count as well: then it only waits longer.
 MIN_CONF = 0.14
-EVERY_S = 0.5  # 18 ms each (62 at most), only while the car stands or comes up to a turn
+# The large detector's own lights in the whole picture, a red lamp inside. 2027-01-02, D178-D440: 96 holds labelled by eye without seeing
+# a score, and 62 older stands, a picture every 0.5 s: seconds held for no light 960 -> 674, and no real one held shorter (at 0.12 a
+# light behind a bus is lost, D211). Looking a second time at an enlarged piece: no better at the same safety.
+LIGHT_CONF = 0.10
+EVERY_S = 0.5  # only while the car stands or comes up to a turn; the limits above were measured at this rate: more looks, more mistakes
 SAME_PX = 8.0  # px at 1920 wide: a recognised lamp in a standing car's picture stays this close to its place
 # Rejected 2026-12-21: dropping a lamp 8 s after YOLO last confirmed it (D104: a building lamp and a light that had turned green
 # held the car 60 s and 57 s). In its first live test (D107) a real red at night was confirmed only now and then (0.10-0.20
@@ -57,15 +62,38 @@ def lamps(bgr: np.ndarray, most: int = MAX_LAMPS) -> list[tuple[float, float, fl
 def still_red(bgr: np.ndarray, lamp: tuple[float, float, float, float]) -> bool:
     """Is the spot that was recognised as a red light still lit? For a standing car only: the camera does not move then.
 
-    2026-12-20, D85: standing at red lights at night, YOLO missed the lamp for 3-4 s at a time, and the car drove off twice."""
+    2026-12-20, D85: standing at red lights at night, YOLO missed the lamp for 3-4 s at a time, and the car drove off twice. By day
+    lamps() loses a lamp with a pale core from picture to picture, signal_lamps() does not (D376)."""
     s = bgr.shape[1] / 1920.0
     x, y, w, h = lamp
     return any(abs(a + c / 2 - x - w / 2) < SAME_PX * s and abs(b + d / 2 - y - h / 2) < SAME_PX * s and 0.5 < c / w < 2.0 and 0.5 < d / h < 2.0
-               for a, b, c, d in lamps(bgr, 200))
+               for a, b, c, d in _red_spots(bgr))
+
+
+def _red_spots(bgr: np.ndarray) -> list[tuple[float, float, float, float]]:
+    return lamps(bgr, 200) + signal_lamps(bgr)[0]
+
+
+def find_red(bgr: np.ndarray, det) -> tuple[float, tuple[float, float, float, float] | None]:
+    """Confidence and lamp of a red light; no lamp: none that counts. bgr: the picture det (ObjectDetector) has just looked at."""
+    conf, lamp = red_signal(bgr, det.lights()) if det.large else red_light(bgr, det.detect_lights)
+    return conf, lamp if conf >= (LIGHT_CONF if det.large else MIN_CONF) else None
+
+
+def red_signal(bgr: np.ndarray, lights) -> tuple[float, tuple[float, float, float, float] | None]:
+    """The surest of these traffic lights (detections in the whole picture) with a red lamp in it, and the lamp."""
+    r = 3.0 * bgr.shape[1] / 1920.0
+    spots = _red_spots(bgr) if lights else []
+    for d in sorted(lights, key=lambda d: -float(d.conf)):
+        x0, y0, x1, y1 = (float(v) for v in d.xyxy)
+        for z in spots:
+            if x0 - r <= _mid(z)[0] <= x1 + r and y0 - r <= _mid(z)[1] <= y1 + r:
+                return float(d.conf), z
+    return 0.0, None
 
 
 def red_light(bgr: np.ndarray, detect) -> tuple[float, tuple[float, float, float, float] | None]:
-    """Highest YOLO confidence for "traffic light" around a red lamp, and the lamp. detect(picture) -> detections."""
+    """With the small detector: highest confidence for "traffic light" around a red lamp, and the lamp. detect(picture) -> detections."""
     h, w = bgr.shape[:2]
     best: tuple[float, tuple[float, float, float, float] | None] = (0.0, None)
     for lamp in lamps(bgr):

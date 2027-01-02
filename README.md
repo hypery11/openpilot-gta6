@@ -136,12 +136,12 @@ Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0).
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 256 recorded test drives on openpilot 1.0 (23 December 2026 to 2 January 2027): **206 reached the destination (80%)**. Read it with
+- 257 recorded test drives on openpilot 1.0 (23 December 2026 to 2 January 2027): **207 reached the destination (81%)**. Read it with
   care: these are short drives (median about 1 km), mostly on marked highways in one country area, and routes through places
   known to go wrong were avoided. It is not a success rate for the whole map.
-- **Outside that area it is much worse: 10 of 18 arrived** (city, suburbs and motorways, most of them with a lifted pickup;
-  part of the 256). Three of the ten arrivals were short drives on one stretch of city motorway, made to try lane changes;
-  without them it is 7 of 15. Three times the car got left of the yellow center line, and once it ran into a motorcyclist ahead
+- **Outside that area it is much worse: 11 of 19 arrived** (city, suburbs and motorways, most of them with a lifted pickup;
+  part of the 257). Three of the eleven arrivals were short drives on one stretch of city motorway, made to try lane changes;
+  without them it is 8 of 16. Three times the car got left of the yellow center line, and once it ran into a motorcyclist ahead
   (see v0.11 below). Three more attempts are not counted:
   one was cut short after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
   parked the car on a lane line in a bend with roadworks: openpilot saw no lane there and the car left the road after 17
@@ -197,10 +197,15 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   before the rider; live it had only let go of the throttle. Over 63 recorded drives (113 minutes) there were 47 brakes while moving
   instead of 42, and none for the car's own cab instead of 7. Tried live in two short drives; nobody was in the way there, so that
   it stops for a person is shown on recordings only. It was measured on an M4 Pro; on an M1 we do not know how fast it is.
+- Since v0.11.1 that detector also decides what a red light is. Before, a small model was asked about an enlarged piece around
+  every red spot, and took tower lamps, tail lights and signs for lights. Played over 52 recorded stops with no red light for the
+  car, they count as red for 674 seconds instead of 960. Of 94 stops at real lights one gets shorter, and there the old version had
+  waited for the wrong lamp. The limit was chosen on these same recordings. Tried live once, at a large light by day: it waited 14
+  seconds and left about 1.5 seconds after green.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
-  drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a
-  red light and wait up to 35 seconds before it starts. Expect interventions.
+  drivers who decide to pick a fight. Near a junction it can still mistake a distant red lamp, a stop sign or the signals of a
+  railway crossing for a red light, and wait for up to 35 seconds before it starts or 60 seconds on the way. Expect interventions.
 
 Every number here comes from an unedited recording of the whole run and its telemetry: speed, steering and pedal
 commands, engagement state and every intervention. The overlay is openpilot's own predicted path and lane lines.
