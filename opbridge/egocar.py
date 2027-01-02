@@ -456,6 +456,15 @@ class StartPlace:
             self.place = est
 
 
+def car_box(mask: Rect, top: float, cfg: EgoFinderConfig) -> Rect:
+    """Our own car inside the occlusion mask (EgoCarFinder.estimate), without the margins around it. top: the mask's top margin above
+    the box YOLO draws. Once the roof is measured the car ends there, not at that box: 2027-01-02 (D437, D421) the box ended at the
+    pickup's roll bar, and the cab above it was "a car 0 m ahead". Replay of 63 drives: 7 brakes for our own cab before, 0 after."""
+    if top != cfg.margin_top:
+        top = min(top, cfg.roof_margin)
+    return (mask[0] + cfg.margin_x, mask[1] + top, mask[2] - cfg.margin_x, mask[3] - cfg.margin_bottom)
+
+
 def fmt(r: Rect | None) -> str:
     return "boxes" if r is None else f"x {r[0]:.3f}-{r[2]:.3f} y {r[1]:.3f}-{r[3]:.3f}"
 

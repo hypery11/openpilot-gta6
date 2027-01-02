@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from opbridge.aeb import AebConfig, Cam, obstacles, own_box, own_car_lengths, whole_ego
-from opbridge.egocar import EgoCarFinder, EgoFinderConfig, pick_ego
+from opbridge.egocar import EgoCarFinder, EgoFinderConfig, car_box, pick_ego
 
 CAM = Cam(focal=1371.0, width=1920, height=1080, height_m=3.1, pitch_deg=6.5)
 CFG = AebConfig()
@@ -150,3 +150,25 @@ def test_cab_and_tailgate_seen_one_at_a_time(ours, k):
     ego = own_box(whole_ego(_dets(ours), ours, cam, cfg), None, cam, cfg)
     for other in (CAB, TAILGATE):
         assert obstacles(_dets(other), ego, cam, cfg) == []
+
+
+def test_the_cab_above_the_detected_box_is_ours_once_the_roof_is_measured():
+    """2027-01-02 (D437, pickup, 174-197 s): YOLO's box of our car ends at the roll bar, the measured roof 0.05 higher. The cab between
+    the two was "a car 0.0 m ahead": we stood three times with an empty lane in front of us."""
+    c = EgoFinderConfig()
+    mask, seen = (0.389, 0.509, 0.606, 0.919), (0.417, 0.579, 0.576, 0.869)
+    k = 1.5
+    cam, cfg = Cam(focal=1371.0, width=1920, height=1080, height_m=3.1 * k, pitch_deg=6.5), own_car_lengths(CFG, k)
+    for cab in ((0.451, 0.535, 0.563, 0.607), (0.459, 0.527, 0.546, 0.590)):
+        ego = own_box(seen, car_box(mask, 0.057, c), cam, cfg)
+        assert obstacles(_dets(cab, conf=0.35), ego, cam, cfg) == []
+    lead = (0.47, 0.44, 0.53, 0.53)  # a real car just beyond the roof stays
+    assert len(obstacles(_dets(lead), ego, cam, cfg)) == 1
+
+
+def test_car_box_without_a_measured_roof_is_the_detected_box():
+    c = EgoFinderConfig()
+    mask = (0.38, 0.49, 0.62, 0.90)
+    assert car_box(mask, c.margin_top, c) == pytest.approx((0.40, 0.52, 0.60, 0.88))
+    assert car_box(mask, 0.012, c)[1] == pytest.approx(0.49 + c.roof_margin)
+    assert car_box(mask, -0.004, c)[1] == pytest.approx(0.486), "the detected box reaches higher than the measured roof: keep it"

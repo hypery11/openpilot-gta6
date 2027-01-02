@@ -103,7 +103,8 @@ class AebConfig:
     # Hard braking at high speed needs corroboration from openpilot's own lead (like radar + camera fusion in real AEB).
     # Measured at 70 km/h on 2026-11-20: in curves the chase camera lags the car's heading and lateral estimates are off;
     # a car 14 m away in the next lane was counted in the path → hard braking at 72 km/h. Close range (lead hidden by our
-    # roof) and low speed still brake directly
+    # roof) and low speed still brake directly. So does a box that grows fast (Aeb.closing): 2027-01-02 (D438) openpilot saw no lead
+    # in a motorcyclist 14 m ahead. Replay of 63 drives: 2 full brakes more, the other one for a person at the roadside
     confirm_v: float = 8.0  # corroboration required only above this speed (m/s)
     confirm_free_m: float = 6.0  # always trust ourselves this close
     confirm_tol_m: float = 5.0  # openpilot's lead distance within max(this, 40%) of ours = the same car
@@ -435,7 +436,7 @@ class Aeb:
         if len(a) < 3 or a[-1][0] - a[0][0] < 0.25:
             return False  # not seen for long enough: openpilot's own estimate decides
         t = np.array([x[0] - a[0][0] for x in a])
-        w = np.log([max(1.0, x[2][2] - x[2][0]) for x in a])
+        w = np.log([max(1e-4, x[2][2] - x[2][0]) for x in a])  # fractions of the picture
         return float(np.polyfit(t, w, 1)[0]) >= 1.0 / self.cfg.follow_ttc_s
 
     def stuck_side(self, now: float) -> float | None:
@@ -458,10 +459,11 @@ class Aeb:
             self._until["brake"] = self.near_t = -1e9
         if o is not None:
             same = op_lead_m is not None and abs(op_lead_m - o.gap_m) <= max(c.confirm_tol_m, 0.4 * o.gap_m)
-            confirmed = v < c.confirm_v or o.gap_m < c.confirm_free_m or same
+            closing = self.closing(now)
+            confirmed = v < c.confirm_v or o.gap_m < c.confirm_free_m or same or closing
             need_p = c.follow_prob_steady if op_lead_v is not None and op_lead_v >= v - c.follow_steady_dv else c.follow_prob
             follows = (same and op_lead_v is not None and op_lead_prob >= need_p and v >= c.confirm_v and o.name in VEHICLES
-                       and not self.closing(now))
+                       and not closing)
             if o.gap_m < max(c.min_gap_m, v * c.ttc_brake_s) and confirmed and not away \
                     and not (follows and o.gap_m >= self.room(v, op_lead_v, c.follow_brake_s)):
                 self._until["brake"] = now + c.hold_s

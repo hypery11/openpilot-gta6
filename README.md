@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/bf499cb3-7b5d-481d-9fdc-d906c2efdd55
 <p align="center">
   <a href="#try-it-without-a-console">Try it without a console</a> · <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> · <a href="#share-your-drive">Share your drive</a> ·
-  <a href="#status-v010-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
+  <a href="#status-v011-on-openpilot-10">Status</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="README.zh-TW.md">中文</a>
 </p>
 
 ## What this is
@@ -130,18 +130,19 @@ music gets them claimed. Keep the watermark and the link: that is how other driv
 Post the Drive Report as an issue (**New issue → Drive report**) with `run.jsonl` attached to put your run on the
 board. Telemetry only: footage stays on your own channels.
 
-## Status (v0.10, on openpilot 1.0)
+## Status (v0.11, on openpilot 1.0)
 
 Runs on [openpilot 1.0](https://github.com/commaai/openpilot/releases/tag/v1.0). Follows marked roads and a minimap
 route at moderate speed (up to about 60 km/h), keeps its distance from the car
 ahead, brakes for obstacles in its path, and backs out when stuck.
 
-- 248 recorded test drives on openpilot 1.0 (23 December 2026 to 1 January 2027): **202 reached the destination (81%)**. Read it with
-  care: these are short drives (median 1.1 km), mostly on marked highways in one country area, and routes through places
+- 256 recorded test drives on openpilot 1.0 (23 December 2026 to 2 January 2027): **206 reached the destination (80%)**. Read it with
+  care: these are short drives (median about 1 km), mostly on marked highways in one country area, and routes through places
   known to go wrong were avoided. It is not a success rate for the whole map.
-- **Outside that area it is much worse: 6 of 10 arrived** (city, suburbs and motorways, eight of them with a lifted pickup;
-  part of the 248). Three of the six arrivals were short drives on one stretch of city motorway, made to try lane changes;
-  without them it is 3 of 7. Three times the car got left of the yellow center line. Three more attempts are not counted:
+- **Outside that area it is much worse: 10 of 18 arrived** (city, suburbs and motorways, most of them with a lifted pickup;
+  part of the 256). Three of the ten arrivals were short drives on one stretch of city motorway, made to try lane changes;
+  without them it is 7 of 15. Three times the car got left of the yellow center line, and once it ran into a motorcyclist ahead
+  (see v0.11 below). Three more attempts are not counted:
   one was cut short after 20 seconds by an overloaded computer, the next one ended at the start because of that stop, and in the third we had
   parked the car on a lane line in a bend with roadworks: openpilot saw no lane there and the car left the road after 17
   seconds.
@@ -191,6 +192,11 @@ ahead, brakes for obstacles in its path, and backs out when stuck.
   ahead, and asks for nothing within 2.5 seconds of a junction or split. Over the same drives it now asks 30 times; 4 of those 5
   are gone. The fifth, with plastic posts between the lanes, is still there. About 7 of the 30 are needless, because the game
   had only redrawn the line.
+- **Since v0.11 a larger detector looks for vehicles and people.** In the drive with the motorcyclist the old one had seen the rider
+  in 4 of 42 pictures; the new one sees the rider in 35 of them. Played over that recording, the car now brakes fully about 14 m
+  before the rider; live it had only let go of the throttle. Over 63 recorded drives (113 minutes) there were 47 brakes while moving
+  instead of 42, and none for the car's own cab instead of 7. Tried live in two short drives; nobody was in the way there, so that
+  it stops for a person is shown on recordings only. It was measured on an M4 Pro; on an M1 we do not know how fast it is.
 - Longest single engagement so far: **10.6 minutes and 7.8 km** (8.5 km drive, 95% of it by openpilot).
 - Not reliable yet: intersections (it also runs red lights now and then), narrow city streets, highway forks, U-turns, unlit or unmarked roads at night, police chases, and other
   drivers who decide to pick a fight. Near a junction it can also mistake a distant red lamp or a stop sign for a

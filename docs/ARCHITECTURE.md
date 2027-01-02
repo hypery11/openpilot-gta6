@@ -54,6 +54,7 @@ opgta6.sim: a full drop-in replacement for rpbridge (same shared memory and UDP 
 | `opgta6/vision/rectify.py` | `ScreenRectifier` | ArUco → homography → screen image; back-projects the overlay |
 | `opgta6/vision/minimap.py` | `MinimapRoute` | Minimap GPS route → heading error, upcoming turns |
 | `opgta6/vision/detector.py` | `ObjectDetector`, `LeadTracker` | YOLO (Core ML) → lead cars, pedestrians, traffic lights; TTC |
+| `opgta6/vision/coreml_worker.py` | `CoreMLWorker` | runs one Core ML model in its own process, so that waiting for it never stops the control loop |
 | `opgta6/vision/flow.py` | `FlowSpeedEstimator` | Optical flow → speed and yaw-rate estimates |
 | `opgta6/vision/lanes.py` | `LaneDetector` | Classical lane lines → lateral offset, heading, curvature |
 | `opgta6/models/openpilot.py` | `OpenpilotDriver` | openpilot driving model → curvature, acceleration, path, lane lines |

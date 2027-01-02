@@ -1,6 +1,8 @@
 """Lead-car tracking / TTC / emergency braking (synthetic boxes) and the YOLO Core ML detector (skipped without a model file)."""
 
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +15,8 @@ from opgta6.vision.detector import (
     LeadTrackerConfig,
     ObjectDetector,
     find_model,
+    night_gamma_for,
+    small_model,
 )
 
 CAM = CameraModel.sim_chase(1280, 720)
@@ -234,3 +238,26 @@ def test_side_by_side_negative_gap_is_not_lead_and_no_aeb():
         else:
             assert res.lead is None
             assert not res.emergency_brake
+
+
+def test_the_larger_detector_comes_first(tmp_path):
+    for stem in ("yolo26n_384x640", "other"):
+        (tmp_path / f"{stem}.mlpackage").mkdir()
+    assert find_model(tmp_path).stem == "yolo26n_384x640", "a folder from before v0.11.0 still works"
+    (tmp_path / "yolo26m_544x960.mlpackage").mkdir()
+    assert find_model(tmp_path).stem == "yolo26m_544x960"
+    assert small_model(tmp_path).stem == "yolo26n_384x640"
+
+
+def test_red_lamps_are_asked_of_the_small_model():
+    """Up to 24 enlarged pieces per look: with the large model the emergency brake would see nothing for 0.4 s, and MIN_CONF is the small one's."""
+    d = ObjectDetector.__new__(ObjectDetector)
+    d.small = SimpleNamespace(detect_lights=lambda img, conf: [("small", conf)])
+    assert d.detect_lights(None) == [("small", 0.05)]
+
+
+@pytest.mark.parametrize("stem, gamma", [("yolo26m_544x960", 1.0), ("yolo26n_384x640", 0.6)])
+def test_dark_pictures_are_brightened_for_the_small_model_only(stem, gamma):
+    """2027-01-02, 1915 night pictures: brightened, the large model finds our own car in 80 % instead of 95 %."""
+    assert night_gamma_for(Path(f"models/yolo/{stem}.mlpackage"), None) == gamma
+    assert night_gamma_for(Path(f"models/yolo/{stem}.mlpackage"), 0.8) == 0.8

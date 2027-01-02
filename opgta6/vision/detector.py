@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from .camera_model import CameraModel, EgoCarBox, ego_car_polygons
+from .coreml_worker import CoreMLWorker
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_DIR = ROOT / "models" / "yolo"
@@ -76,9 +77,10 @@ class DetectorConfig:
     roi_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)  # detect only within this region (normalized)
     min_box_px: float = 3.0
     pad_value: int = 114
-    # At night the whole picture is dark (mean brightness < night_mean): brighten with gamma before YOLO. Night test on 2026-11-21:
-    # a trailer directly behind while reversing went 0.42 -> 0.82, and cars and people missed entirely before were detected (rear AEB, carjacking and exit-vehicle detection all rely on it)
-    night_gamma: float = 0.6
+    # Dark picture (mean brightness < night_mean): brightened with this gamma first. None = 0.6 for the small model (2026-11-21: a
+    # trailer right behind us 0.42 -> 0.82), 1 = not at all for the large one. 2027-01-02, 1915 night pictures: brightened, the large
+    # model finds our own car in 80 % instead of 95 %, near people in 69 instead of 82 %, and makes up 47 boxes instead of 35
+    night_gamma: float | None = None
     night_mean: float = 35.0
 
 
@@ -100,14 +102,30 @@ class DetectorResult:
         return [d for d in self.detections if d.name in s]
 
 
+# The large one since v0.11.0. 2027-01-02, 63 drives (7046 pictures, 113 minutes at 10 per second): of people and two-wheelers as high as
+# 6-12 % of the picture the small one found 36 %; the motorcyclist of D438 in 4 of 42 pictures (large: 35), too late to brake. It also
+# braked three times for an empty road, twice of them at 60 km/h (large: never). 16 ms instead of 2.5 on an M4 Pro.
+LARGE, SMALL = "yolo26m_544x960", "yolo26n_384x640"
+
+
 def find_model(model_dir: Path = MODEL_DIR) -> Path | None:
-    """Default model search order: yolo26n_384x640 -> yolo11n_384x640 -> any .mlpackage in the folder."""
-    for stem in ("yolo26n_384x640", "yolo11n_384x640", "yolo26n_384x640_raw", "yolo11n_384x640_raw"):
+    """Default model: LARGE, without it SMALL -> yolo11n_384x640 -> any .mlpackage in the folder."""
+    for stem in (LARGE, SMALL, "yolo11n_384x640", "yolo26n_384x640_raw", "yolo11n_384x640_raw"):
         p = model_dir / f"{stem}.mlpackage"
         if p.exists():
             return p
     pkgs = sorted(model_dir.glob("*.mlpackage")) if model_dir.exists() else []
     return pkgs[0] if pkgs else None
+
+
+def night_gamma_for(path: Path, gamma: float | None) -> float:
+    return gamma if gamma is not None else 1.0 if path.stem == LARGE else 0.6
+
+
+def small_model(model_dir: Path = MODEL_DIR) -> Path | None:
+    """For the many enlarged pieces around red lamps (ObjectDetector.detect_lights)."""
+    p = model_dir / f"{SMALL}.mlpackage"
+    return p if p.exists() else None
 
 
 def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -139,7 +157,7 @@ def night_boost(img: np.ndarray, gamma: float, mean_thr: float) -> tuple[np.ndar
 
 
 class ObjectDetector:
-    """YOLO (Core ML, CPU_AND_NE) detection of driving-relevant COCO classes."""
+    """YOLO (Core ML, CPU_AND_NE) detection of driving-relevant COCO classes. The model runs in its own process (coreml_worker.py)."""
 
     def __init__(self, cfg: DetectorConfig | str | Path | None = None, **overrides: Any) -> None:
         """cfg can be a DetectorConfig or a model path (str / Path); other settings are overridden by keyword."""
@@ -157,9 +175,8 @@ class ObjectDetector:
                 "YOLO Core ML model not found; run uv run python tools/export_yolo_coreml.py first"
             )
         self.model_path = path
-        cu = getattr(ct.ComputeUnit, self.cfg.compute_units)
-        self.model = ct.models.MLModel(str(path), compute_units=cu)
-        spec = self.model.get_spec()
+        self.night_gamma = night_gamma_for(path, self.cfg.night_gamma)
+        spec = ct.utils.load_spec(str(path))
         meta = dict(spec.description.metadata.userDefined)
         side = path.with_suffix(".json")
         if side.exists():
@@ -184,8 +201,11 @@ class ObjectDetector:
         self.meta = meta
         self._set_classes()
         self._geom: tuple | None = None
-        self._x = np.zeros((1, 3, self.in_h, self.in_w), self.in_dtype)
         self._canvas = np.full((self.in_h, self.in_w, 3), self.cfg.pad_value, np.uint8)
+        self.worker = CoreMLWorker(str(path), self.cfg.compute_units)
+        # loaded here and not at the first red light: that would take the emergency brake's eyes away for more than a second
+        small = small_model() if path.stem == LARGE else None
+        self.small = ObjectDetector(small, compute_units=self.cfg.compute_units) if small is not None else None
 
     # ------------------------------------------------------------ config
     def _set_classes(self) -> None:
@@ -216,15 +236,15 @@ class ObjectDetector:
         _, _, x0, y0, x1, y1, r, nw, nh, px, py = self._geom
         crop = bgr[y0:y1, x0:x1]
         interp = cv2.INTER_AREA if r < 1.0 else cv2.INTER_LINEAR
-        small, self.night = night_boost(cv2.resize(crop, (nw, nh), interpolation=interp), self.cfg.night_gamma,
+        small, self.night = night_boost(cv2.resize(crop, (nw, nh), interpolation=interp), self.night_gamma,
                                         self.cfg.night_mean)
         self._canvas[py : py + nh, px : px + nw] = small
-        np.copyto(self._x[0], self._canvas.transpose(2, 0, 1), casting="unsafe")
-        return self._x
+        return self._canvas
 
     # ------------------------------------------------------------ inference
     def infer(self, x: np.ndarray) -> np.ndarray:
-        return np.asarray(self.model.predict({self.input_name: x})[self.output_name])
+        """x: picture in the model's size (preprocess)."""
+        return self.worker.predict(x)
 
     def postprocess(self, out: np.ndarray) -> list[Detection]:
         _, _, x0, y0, x1, y1, r, nw, nh, px, py = self._geom
@@ -286,7 +306,11 @@ class ObjectDetector:
         return self.process(bgr).detections
 
     def detect_lights(self, bgr: np.ndarray, conf: float = 0.05) -> list[Detection]:
-        """Traffic lights only, down to a low confidence: opbridge/redlight.py asks about an enlarged piece around a red lamp."""
+        """Traffic lights only, down to a low confidence: opbridge/redlight.py asks about an enlarged piece around a red lamp.
+
+        Always the small model: up to 24 pieces per look, and redlight.MIN_CONF was measured with it."""
+        if self.small is not None:
+            return self.small.detect_lights(bgr, conf)
         thr, low = self._thr, self._min_thr
         self._thr = np.full_like(thr, np.inf)
         for cid, name in self.names.items():
@@ -311,7 +335,7 @@ class ObjectDetector:
 
     def warmup(self, n: int = 3) -> None:
         for _ in range(n):
-            self.infer(self._x)
+            self.infer(self._canvas)
 
     # ------------------------------------------------------------ overlay
     @staticmethod

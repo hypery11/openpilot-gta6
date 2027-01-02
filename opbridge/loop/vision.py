@@ -11,7 +11,7 @@ import cv2
 from opbridge.aeb import AebConfig, Cam as AebCam, obstacles as aeb_obstacles, own_box, own_car_lengths, whole_ego
 from opbridge.redlight import EVERY_S, MIN_CONF, red_light, still_red
 from opbridge.supervisor import VEH_PASSING, PassingTraffic
-from opbridge.egocar import door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
+from opbridge.egocar import car_box, door_threat, near_traffic, on_foot, pick_ego, police_lights, riding
 from opbridge.egocar import fmt as fmt_rect
 from opbridge.wrongway import with_far, yellow_left_relaxed, yellow_lines, yellow_lines_dim, yellow_lines_far
 from opbridge.common import box_iou
@@ -43,6 +43,9 @@ class VisionMixin:
                         from opgta6.vision.detector import ObjectDetector
 
                         det = ObjectDetector(conf=0.25)
+                    print(f"[opbridge] detector: {det.model_path.stem}"
+                          + ("" if det.small is not None else " (the small one, it sees people and motorbikes late: "
+                             "run uv run python tools/export_yolo_coreml.py)"), flush=True)
                 dets = det.detect(bgr)
             except Exception as e:  # noqa: BLE001
                 print(f"[opbridge] YOLO failed ({e}): AEB off, ego mask stays as is -> disengaging", flush=True)
@@ -258,9 +261,7 @@ class VisionMixin:
             if self.aeb is not None:
                 mr = None
                 if getattr(self.packer, "ego_rect", None) is not None:
-                    # the occlusion box has extra margin → subtract it to get the YOLO box
-                    x0, y0, x1, y1 = self.packer.ego_rect
-                    mr = (x0 + ego_cfg.margin_x, y0 + self.mask_margin_top, x1 - ego_cfg.margin_x, y1 - ego_cfg.margin_bottom)
+                    mr = car_box(self.packer.ego_rect, self.mask_margin_top, ego_cfg)
                 ego = own_box(ego_now, mr, cam, own_cfg)
                 # The corridor follows the car's heading (minimap arrow angle) and bends with the current path curvature
                 # (openpilot's or route following's)
